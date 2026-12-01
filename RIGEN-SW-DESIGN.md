@@ -241,11 +241,13 @@ Body keys, in this order (only non-`None` optional keys are included):
 
 ```json
 {"model": …, "prompt": …, "size": …?, "n": count, "response_format": "b64_json",
- "steps": …?, "cfg_scale": …?, "seed": …?}
+ "steps": …?, "cfg_scale": …?, "seed": …}
 ```
 
-`seed` is passed verbatim (negative ⇒ backend picks randomly). One request per
-(prompt, model) pair with `n = --count` (spec R6).
+`seed` is **always present** (spec R13): `--seed N` (N ≥ 0) ⇒ `N` verbatim; omitted ⇒
+`secrets.randbelow(2**31)` (stdlib, crypto‑grade), a fresh value per request; N < 0 ⇒ `N`
+verbatim (backend randomiser). One request per (prompt, model) pair with `n = --count`
+(spec R6).
 
 ### 7.3 Response handling
 
@@ -462,6 +464,9 @@ an "Available for Download" section that must be ignored).
 16. ETA: on a 3-image run the first line carries no `remaining` token; every later line
     does (`HH:MM:SS`, tiny values under the mock); with `--start` the ETA is over the
     remaining window.
+17. Seed policy (R13): the mock request log always shows `seed` — `--seed 7` ⇒ 7;
+    `--seed -1` ⇒ -1 verbatim (both existing cases, unchanged); `--seed` omitted ⇒
+    integer ≥ 0, different across two runs (new case).
 
 Plus a live smoke test (manual): `./rigen --list` and one real 1-image generation against
 the running local `lemond` into a scratch dir.

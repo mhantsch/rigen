@@ -333,6 +333,20 @@ class RigTestCase(unittest.TestCase):
         body = json.loads(self.logfile.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(body["seed"], -1)
 
+    def test_omitted_seed_random(self):
+        # R13: --seed omitted ⇒ body carries a random non-negative seed, fresh per run.
+        self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out", "--base-url", self.base)
+        self.run_rigen("-p", "B", "-m", "SD-1.5", "-o", "out2", "--base-url", self.base)
+        bodies = [json.loads(l) for l in
+                  self.logfile.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(bodies), 2)
+        s0, s1 = bodies[0]["seed"], bodies[1]["seed"]
+        self.assertIsInstance(s0, int)
+        self.assertIsInstance(s1, int)
+        self.assertGreaterEqual(s0, 0)
+        self.assertGreaterEqual(s1, 0)
+        self.assertNotEqual(s0, s1, "omitted seed must differ across runs")
+
     def test_short_batch(self):
         self.control.write_text("SHORT")
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-n", "3", "-o", "out",
@@ -344,7 +358,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.0.0", p.stdout)
+        self.assertIn("rigen 1.1.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",

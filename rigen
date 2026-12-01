@@ -13,6 +13,7 @@ import binascii
 import json
 import math
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -21,7 +22,7 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROG = "rigen"
 
 # Exit codes (spec §8)
@@ -153,7 +154,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--cfg", type=float, metavar="F",
                    help="classifier-free guidance scale, cfg_scale (default: model default)")
     p.add_argument("--seed", type=int, metavar="N",
-                   help="RNG seed; negative requests a random seed (default: backend default)")
+                   help="RNG seed: non-negative is sent as-is (reproducible); omitted "
+                        "generates a random non-negative seed; negative is sent verbatim "
+                        "and the backend's own randomiser applies")
     p.add_argument("--ext", default=DEFAULT_EXT, metavar="EXT",
                    help="output file suffix (default: png; '' disables the suffix)")
     p.add_argument("--base-url", default=DEFAULT_BASE_URL, metavar="URL",
@@ -471,8 +474,9 @@ def make_request_body(args: argparse.Namespace, model: str, prompt: str) -> dict
         body["steps"] = args.steps
     if args.cfg is not None:
         body["cfg_scale"] = args.cfg
-    if args.seed is not None:
-        body["seed"] = args.seed
+    # R13: seed is always present — an explicit value (incl. negative, which defers
+    # to the backend's randomiser) is sent verbatim; omitted ⇒ fresh random seed.
+    body["seed"] = args.seed if args.seed is not None else secrets.randbelow(2 ** 31)
     return body
 
 
