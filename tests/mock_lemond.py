@@ -11,6 +11,7 @@ Behavior:
      empty prompt           -> 400
      control file contains FAIL  -> 500
      control file contains SHORT -> return only 1 image even if n > 1
+     control file contains DELAY <ms> -> sleep that many ms before responding
      otherwise              -> 200 with n entries; each b64_json is a real 1x1 PNG
                                whose pixel is a deterministic function of
                                (model, prompt, index) so tests can detect duplicates.
@@ -22,8 +23,10 @@ flip behavior mid-run.
 import base64
 import json
 import os
+import re
 import struct
 import sys
+import time
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -44,6 +47,11 @@ def _control_flags(control_path):
             return f.read()
     except OSError:
         return ""
+
+
+def _delay_ms(control_path):
+    m = re.search(r"DELAY\s+(\d+)", _control_flags(control_path))
+    return int(m.group(1)) if m else 0
 
 
 def png1x1(r: int, g: int, b: int) -> bytes:
@@ -112,6 +120,10 @@ class Handler(BaseHTTPRequestHandler):
             self._send(500, {"error": {"message": "mock backend failure",
                                        "type": "server_error", "code": "mock_fail"}})
             return
+
+        delay_ms = _delay_ms(Handler.control_path)
+        if delay_ms:
+            time.sleep(delay_ms / 1000.0)
 
         n = max(1, int(body.get("n", 1)))
         if "SHORT" in _control_flags(Handler.control_path):
