@@ -1,8 +1,8 @@
 # rigen — Software Design (v1)
 
-**Status:** Implemented — first release (software `rigen` 1.0.0)
-**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.0)
-**Rev:** 1.0 (first release; version-agreement policy per the spec's revision-history note)
+**Status:** Implemented — `rigen` 1.2.0
+**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.2)
+**Rev:** 1.2 (tracks spec rev 1.1 seed policy — §6.2/§7.2/§11 — and rev 1.2 interrupt handling — §4.3/§9.3/§11; version-agreement policy per the spec's revision-history note)
 **Companion:** single-file implementation `./rigen` (Python 3.10+, stdlib only), tests in `tests/`
 
 ---
@@ -126,6 +126,7 @@ Requirement is enforced in validation for generation/dry-run modes (exit 2).
 | 3 | no work planned: stdin mode with zero non-blank prompts, or `--start` ≥ number of prompts |
 | 4 | ≥ 1 model request failed (partial or total); other models were still attempted |
 | 5 | backend unreachable (startup connectivity check **or** a connection-level failure during a run — aborts immediately, per spec §7.3) |
+| 130 | SIGINT during generation — graceful stop (in-flight request finishes, then exit) or immediate abort on the second Ctrl+C (R14, §9.3); also pre-generation Ctrl+C (the `main()` handler, `rigen: interrupted`) |
 | 1 | anything unexpected (uncaught exception, `lemonade list` failing, unwritable out dir) |
 
 Error messages always go to **stderr** and are concise and actionable; `--quiet` suppresses
@@ -379,6 +380,41 @@ counts only the run window. The next resume index is derived from the per-image 
 
 `--json` changes only stdout; progress remains on stderr (see `--quiet`).
 
+### 9.3 Interrupt handling (Ctrl+C, R14)
+
+Messages (spec §4.5):
+
+- First Ctrl+C → `rigen: interrupt requested - exiting after current generation (Ctrl+C again to abort immediately)`
+- Second Ctrl+C → `rigen: aborting immediately, discarding current generation`
+- Graceful stop line (in place of `done:`): `rigen: stopping after interrupt: {succeeded} of {total} planned images written to {out_dir}`
+
+Mechanism (in `main()`, wrapping the connectivity check + `run_generation`):
+
+- `signal.signal(SIGINT, handler)` is installed around the generation phase
+  (connectivity check → end of the request loop); the previous handler is restored in a
+  `finally`. Pre-generation phases keep the default handling (`main()`'s
+  `except KeyboardInterrupt` → `rigen: interrupted`, 130).
+- The handler is a closure over a small mutable state (`{"count": 0, "stop": False}`):
+  - first call: print M1 directly to stderr — unconditionally, not via `Progress`, so
+    `--quiet` never suppresses it — and set `stop = True`;
+  - second (or later) call: print M2 to stderr, then `sys.exit(130)` — raising
+    `SystemExit` in the main thread, even if it is blocked in a socket read.
+- The in-flight HTTP read survives by **PEP 475**: after a non-raising signal handler
+  returns, the interrupted blocking `recv` is retried, so the response is read to
+  completion — no partial JSON, no torn connection. This is exactly why the handler sets
+  a flag instead of raising `KeyboardInterrupt`, which would abort the read mid-response
+  (the pre-1.2 behaviour).
+- The request loop checks `stop` before each (prompt, model) request; when set, both
+  loops exit. After the loop, if `stop`: exit code is **130** (regardless of
+  `failed`), the stop line is printed via `Progress` (honours `--quiet`, like `done:`),
+  and the `--json` summary is emitted as usual with `"exit_code": 130`.
+- Immediate abort: `SystemExit` is not caught by the `except Exception` blocks; no
+  summary line is emitted; the exit code is 130; the `finally` restores the SIGINT
+  handler.
+- Ctrl+C mid-write of the current batch: the handler sets the flag, the remaining writes
+  finish (fast, non-socket), the stop applies before the next request — the request is
+  the unit of "current generation" (§4.5).
+
 ---
 
 ## 10. Dry run (`--dry-run`)
@@ -426,6 +462,8 @@ carries the run window instead of a bare base URL:
     (500 every request).
   - appends each request body (one JSON line) to a log file so tests can assert request
     counts and that dry-run made none.
+  - control flag: `DELAY <ms>` — the next generations request sleeps that many ms before
+    responding (interrupt tests, spec §11 cases 17–18).
 
 `tests/fake_lemonade` — executable Python script printing a canned `lemonade list`
 table (Local section incl. `SD-1.5`, `AmazingRender‑XL‑v14` with U+2011, a `llamacpp` model, and
@@ -467,6 +505,13 @@ an "Available for Download" section that must be ignored).
 17. Seed policy (R13): the mock request log always shows `seed` — `--seed 7` ⇒ 7;
     `--seed -1` ⇒ -1 verbatim (both existing cases, unchanged); `--seed` omitted ⇒
     integer ≥ 0, different across two runs (new case).
+18. Interrupt handling (R14, §9.3): with the mock's `DELAY 3000` control, SIGINT ~400 ms
+    after the request starts → (a) single SIGINT: exit 130 only after the response, the
+    in-flight file is written, the mock log holds exactly that one request, stderr shows
+    M1 and the stopping line but not M2; (b) a second SIGINT ~300 ms later: exit 130
+    well before the 3 s delay elapses, no file, stderr shows M2, no `--json` summary.
+    SIGINT between requests (no `DELAY`, none in flight) → the next request never starts,
+    exit 130.
 
 Plus a live smoke test (manual): `./rigen --list` and one real 1-image generation against
 the running local `lemond` into a scratch dir.

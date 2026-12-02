@@ -8,11 +8,13 @@ import base64
 import json
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -80,6 +82,28 @@ class RigTestCase(unittest.TestCase):
     def files_in(self, d=None):
         d = d or self.outdir
         return sorted(x.name for x in d.iterdir() if x.is_file())
+
+    def _spawn_rigen(self, *args, stdin=None):
+        p = subprocess.Popen(
+            [sys.executable, str(RIGEN), *args],
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=self.tmp)
+        if stdin is not None:
+            p.stdin.write(stdin)
+            p.stdin.close()
+        return p
+
+    def _wait_for_log_lines(self, n=1, timeout=10):
+        """Wait until the mock request log holds at least n lines."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.logfile.exists():
+                lines = self.logfile.read_text(encoding="utf-8").strip()
+                if len(lines.splitlines()) >= n:
+                    return lines.splitlines()
+            time.sleep(0.01)
+        raise AssertionError(f"mock log never reached {n} request(s)")
 
     # -- 1. happy path ------------------------------------------------------
 
@@ -347,6 +371,74 @@ class RigTestCase(unittest.TestCase):
         self.assertGreaterEqual(s1, 0)
         self.assertNotEqual(s0, s1, "omitted seed must differ across runs")
 
+    # -- 17/18. interrupt handling (R14) ---------------------------------------
+
+    def test_interrupt_graceful_mid_request(self):
+        # R14: SIGINT while the (delayed) request is in flight → it completes,
+        # its image is saved, no further requests, exit 130, stop line, no abort msg.
+        self.control.write_text("DELAY 3000", encoding="utf-8")
+        p = self._spawn_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
+                              "--base-url", self.base)
+        self._wait_for_log_lines(1)  # request received; mock now sleeping 3 s
+        p.send_signal(signal.SIGINT)
+        t0 = time.monotonic()
+        out, err = p.communicate(timeout=10)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 130)
+        self.assertGreaterEqual(elapsed, 2.5,
+                                "graceful stop must wait for the in-flight response")
+        self.assertEqual(self.files_in(), ["SD-1.5_0_0.png"],
+                         "in-flight image must be saved")
+        self.assertEqual(len(self.logfile.read_text(encoding="utf-8").splitlines()), 1)
+        self.assertIn("interrupt requested - exiting after current generation", err)
+        self.assertIn("stopping after interrupt: 1 of 1 planned images written", err)
+        self.assertNotIn("aborting immediately", err)
+
+    def test_interrupt_abort_mid_request(self):
+        # R14: second SIGINT → immediate exit 130, response discarded, no file,
+        # abort message, no --json summary.
+        self.control.write_text("DELAY 3000", encoding="utf-8")
+        p = self._spawn_rigen("-p", "A", "-m", "SD-1.5", "-o", "out", "--json",
+                              "--base-url", self.base)
+        self._wait_for_log_lines(1)
+        p.send_signal(signal.SIGINT)
+        time.sleep(0.35)
+        p.send_signal(signal.SIGINT)
+        t0 = time.monotonic()
+        out, err = p.communicate(timeout=10)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 130)
+        self.assertLess(elapsed, 2.0, "second SIGINT must abort before the response")
+        self.assertEqual(self.files_in(), [])
+        self.assertIn("aborting immediately, discarding current generation", err)
+        self.assertNotIn("\"type\": \"summary\"", out)
+
+    def test_interrupt_between_requests(self):
+        # R14: SIGINT after request 1 completed (none in flight) → no further
+        # requests beyond the one possibly in flight, exit 130, stop line.
+        self.control.write_text("DELAY 2000", encoding="utf-8")
+        p = self._spawn_rigen("-m", "SD-1.5", "-o", "out", "--base-url", self.base,
+                              stdin="P0\nP1\nP2\n")
+        target = self.tmp / "out" / "SD-1.5_0_0.png"
+        deadline = time.monotonic() + 10
+        while not target.exists() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(target.exists(), "first image never written")
+        p.send_signal(signal.SIGINT)
+        # stdin was closed by the helper, so read the pipes explicitly
+        err = p.stderr.read()
+        out = p.stdout.read()
+        p.wait(timeout=15)
+        self.assertEqual(p.returncode, 130)
+        lines = self.logfile.read_text(encoding="utf-8").splitlines()
+        # request 1 is certain; request 2 only if it had already started racing us
+        self.assertLessEqual(len(lines), 2, "no further requests after the interrupt")
+        self.assertEqual(len(self.files_in()), len(lines),
+                         "every request that ran was fully saved")
+        self.assertIn("interrupt requested - exiting after current generation", err)
+        self.assertIn("stopping after interrupt:", err)
+        self.assertNotIn("aborting immediately", err)
+
     def test_short_batch(self):
         self.control.write_text("SHORT")
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-n", "3", "-o", "out",
@@ -358,7 +450,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.1.0", p.stdout)
+        self.assertIn("rigen 1.2.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",

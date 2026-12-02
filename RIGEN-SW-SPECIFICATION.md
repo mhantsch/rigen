@@ -20,6 +20,7 @@ do not force a rev bump — they append to the current rev's history entry.
 | 0.5 | Progress lines also carry a remaining-time estimate — `[x/y (z%) HH:MM:SS remaining]` — once at least one image has been generated; omitted before that: R9, §11. |
 | 1.0 | **First release.** Spec ratified at 1.0 with software version `rigen` 1.0.0; the version-agreement policy above adopted. No behaviour changes in this rev. |
 | 1.1 | Seed policy (R13): the request body now **always** carries a `seed`. `--seed N` (N ≥ 0) is sent as `N`; `--seed` omitted ⇒ `rigen` generates a random non‑negative seed; `--seed N` (N < 0) is sent verbatim so the backend's own randomiser applies. Fixes the sd‑cpp/lemond no‑seed case, where the backend's fixed default seed produced byte‑identical images across runs: R13, §4.1, §6.2, §11 (case 16). Software at `rigen` 1.1.0. |
+| 1.2 | Graceful Ctrl+C handling (R14): the first interrupt during generation waits for the in‑flight request to complete and saves its images, then exits (code **130**); a second interrupt aborts immediately (code **130**, in‑flight response discarded). New §4.5, exit‑code row in §8 (130 was previously undocumented), §11 cases 17–18. Software at `rigen` 1.2.0. |
 
 ---
 
@@ -75,6 +76,7 @@ of the list and processes the rest, with filenames identical to those of an unin
 | R11 | If the backend is unreachable, the program fails fast with a clear message and a non‑zero exit code. |
 | R12 | An interrupted run can be resumed: `--start S` (S ≥ 0, default 0) ignores prompts with index < S and processes the rest; all indices keep their full-list positions so filenames are unchanged (§4.4, §5.2). |
 | R13 | Seed policy: `--seed N` (N ≥ 0) is sent to the backend as `N`; `--seed` omitted ⇒ `rigen` generates a random non‑negative seed; `--seed N` (N < 0) is sent verbatim, letting the backend's own randomiser apply. The `seed` key is therefore **always present** in the request body (§6.2). |
+| R14 | Interrupt handling (Ctrl+C): in generation mode, the first Ctrl+C requests a graceful stop — the in‑flight request is allowed to complete and all its images are saved, no further requests are started, and the run exits with code 130. A second Ctrl+C aborts immediately with code 130, discarding the in‑flight response. (§4.5) |
 
 ### 3.1 Non‑functional
 
@@ -189,6 +191,30 @@ plus `--start S`, where S is the 0-based index of the first prompt that still ne
   S is the responsibility of the operator or a wrapper script — e.g. from the stderr progress,
   or from the `--json` records (resume at one more than the `prompt_idx` of the last fully
   completed prompt; per-image records carry the global indices).
+
+### 4.5 Interrupt handling (Ctrl+C)
+
+Applies in generation mode, from the connectivity check through the last request.
+
+- **First Ctrl+C — graceful stop.** The in‑flight request is *not* cancelled: `rigen`
+  waits for the backend response, decodes and saves **all** images of that request (a
+  request may carry several images with `-n N`), then exits with code **130** without
+  starting any further request. If no request is in flight, it exits before the next one
+  starts. Message on stderr (never suppressed by `--quiet`):
+  `rigen: interrupt requested - exiting after current generation (Ctrl+C again to abort immediately)`.
+- **Second Ctrl+C — immediate abort.** `rigen` exits at once with code **130**; any
+  in‑flight response is discarded and no further files are written. Message:
+  `rigen: aborting immediately, discarding current generation`.
+- The graceful path ends with a status line in place of the usual `done:` line:
+  `rigen: stopping after interrupt: {succeeded} of {total} planned images written to {out_dir}`.
+- With `--json`, the graceful path still emits the per‑image records plus the final summary
+  record with `"exit_code": 130`; the immediate‑abort path emits no summary (as with
+  interrupts today).
+- Ctrl+C before generation starts (argument handling, prompt collection, `--list`,
+  `--dry-run`) keeps the current behaviour: immediate exit **130**, message
+  `rigen: interrupted`.
+
+Both interrupt paths use exit code **130**, whether or not all prior images succeeded.
 
 ## 5. Output
 
@@ -360,6 +386,7 @@ and use `--list` for human discovery.
 | `4` | Backend responded with an error for one or more models (partial or total failure). |
 | `5` | Backend unreachable / connectivity error. |
 | `1` | Any other unexpected internal error. |
+| `130` | Interrupted by Ctrl+C — graceful stop after the current generation, or immediate abort on a second Ctrl+C (§4.5). |
 
 Usage/help (`--help`, `--version`) exit `0`.
 
@@ -451,3 +478,10 @@ rigen -p "hello world" -m SD-1.5 --count 2 --dry-run
 16. **Seed policy (R13):** the request body always contains `seed` (mock request log):
     `--seed 7` ⇒ `7`; `--seed -1` ⇒ `-1` verbatim; `--seed` omitted ⇒ integer ≥ 0, and
     different across two consecutive runs.
+17. **Graceful interrupt (R14):** with a delayed mock response, SIGINT mid-request → the
+    request's file(s) are written, no further requests hit the mock (request log), exit
+    130; stderr shows the first message and the stopping line, not the abort message.
+    SIGINT between requests (none in flight) → the next request never starts, exit 130.
+18. **Immediate abort (R14):** two SIGINTs mid-request (delayed mock) → exit 130 well
+    before the response would arrive, no file for the in-flight request, stderr shows the
+    abort message, no `--json` summary.
