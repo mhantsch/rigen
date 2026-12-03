@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Mock lemond for rigen tests.
 
-Usage: mock_lemond.py [port] [request_log_file]
+Usage: mock_lemond.py [port] [request_log_file] [control_file] [metadata_file]
   port 0 => bind an ephemeral port and print it on stdout (first line).
 
 Behavior:
   GET  /v1/models -> 200 (reachable signal)
+  GET  /api/v1/models -> 200 {"object": "list", "data": <metadata_file contents>}
+       (used by rigen --list and --direct-sd pre-flight; empty list when the file
+       is absent)
   POST /api/v1/images/generations ->
      unknown model          -> 400 {"error": {"message": "unknown model: ...", ...}}
      empty prompt           -> 400
@@ -113,6 +116,7 @@ def png_palette(w: int, h: int, index, n_colors=16, color=None) -> bytes:
 class Handler(BaseHTTPRequestHandler):
     log_path = None
     control_path = None
+    metadata_path = None
 
     def log_message(self, fmt, *args):  # silence request logging
         pass
@@ -129,6 +133,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/models"):
             self._send(200, {"object": "list",
                              "data": [{"id": "mock", "object": "model"}]})
+        elif self.path.startswith("/api/v1/models"):
+            data = []
+            if Handler.metadata_path:
+                try:
+                    with open(Handler.metadata_path, encoding="utf-8") as f:
+                        doc = json.load(f)
+                    if isinstance(doc, list):
+                        data = doc
+                    elif isinstance(doc, dict) and isinstance(doc.get("data"), list):
+                        data = doc["data"]
+                except (OSError, ValueError):
+                    data = []
+            self._send(200, {"object": "list", "data": data})
         else:
             self._send(404, {"error": {"message": "not found",
                                        "type": "invalid_request_error", "code": "404"}})
@@ -212,6 +229,8 @@ def main():
         Handler.log_path = sys.argv[2]
     if len(sys.argv) > 3:
         Handler.control_path = sys.argv[3]
+    if len(sys.argv) > 4:
+        Handler.metadata_path = sys.argv[4]
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(srv.server_address[1], flush=True)
     try:
