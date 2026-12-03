@@ -27,7 +27,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 PROG = "rigen"
 
 # Exit codes (spec §8)
@@ -915,6 +915,7 @@ def poll_sdapi_progress(port: str, preview1: str, preview2: str, label: str) -> 
     failures = 0
     last_bucket = None
     last_preview_write = 0.0
+    last_preview_data = None
     buffer_idx = 0
     while True:
         if os.getppid() != parent_ppid:
@@ -942,9 +943,11 @@ def poll_sdapi_progress(port: str, preview1: str, preview2: str, label: str) -> 
             img = doc.get("current_image") if isinstance(doc, dict) else None
             now_mono = time.monotonic()
             if (isinstance(img, str) and img
+                    and img != last_preview_data
                     and now_mono - last_preview_write >= PREVIEW_WRITE_INTERVAL_S):
                 _write_preview((preview1, preview2)[buffer_idx % 2], img)
                 buffer_idx += 1
+                last_preview_data = img
                 last_preview_write = now_mono
         if do_print and steps:
             line = f"{PROG}: {label} sampling {step}/{steps} ({pct}%)"

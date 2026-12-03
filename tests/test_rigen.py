@@ -576,7 +576,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.4.0", p.stdout)
+        self.assertIn("rigen 1.4.1", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
@@ -1023,6 +1023,33 @@ class DirectModeTestCase(RigTestCase):
                            "--base-url", self.base, expect_exit=4)
         self.assertEqual(self.files_in(), [])
         self.assertIn("FAILED:", p.stderr)
+
+    def test_direct_preview_dedup(self):
+        # patch 1.4.1: identical frames are skipped — the preview buffers are
+        # only rewritten when the frame actually changed (spec §6.10).
+        self.sd_control.write_text("DELAY 6000 PREVIEW 1 STATICPREVIEW 1",
+                                   encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out", "--preview",
+                              "--base-url", self.base)
+        paths = [self.outdir / "SD-1.5_0_0.preview-1.jpg",
+                 self.outdir / "SD-1.5_0_0.preview-2.jpg"]
+        versions = set()
+        deadline = time.monotonic() + 20
+        while p.poll() is None and time.monotonic() < deadline:
+            for pp in paths:
+                try:
+                    versions.add((pp.name, os.stat(pp).st_mtime_ns))
+                except FileNotFoundError:
+                    pass
+            time.sleep(0.1)
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        # the frame never changed: exactly one write (unthrottled/undeduped
+        # would be ~11 at the 0.5 s poll cadence, ≥ 2 even with the throttle)
+        self.assertEqual(len(versions), 1,
+                         f"identical frames must not be rewritten ({len(versions)})")
+        self.assertEqual(p.returncode, 0)
 
     def test_direct_preview_throttled(self):
         # riview settles a file after 2 s of quiet (--stable-ms default); the
