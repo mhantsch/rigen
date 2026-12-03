@@ -22,7 +22,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RIGEN = ROOT / "rigen"
 MOCK = Path(__file__).resolve().parent / "mock_lemond.py"
-FAKE_LEMONADE = Path(__file__).resolve().parent / "fake_lemonade"
+FAKE_SD = Path(__file__).resolve().parent / "fake_sd_server.py"
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 AMAZING_RENDER = "AmazingRender\u2011XL\u2011v14"  # display name with U+2011
@@ -146,11 +146,39 @@ class RigTestCase(unittest.TestCase):
         self.outdir = self.tmp / "out"
         self.logfile = self.tmp / "requests.log"
         self.control = self.tmp / "mock-control"
+        self.metadata = self.tmp / "metadata.json"
+        self.checkpoint = self.tmp / "checkpoints" / "dummy.safetensors"
+        self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        self.checkpoint.write_bytes(b"fake-weights")
+        self._write_default_metadata()
         self.srv = subprocess.Popen(
-            [sys.executable, str(MOCK), "0", str(self.logfile), str(self.control)],
+            [sys.executable, str(MOCK), "0", str(self.logfile), str(self.control),
+             str(self.metadata)],
             stdout=subprocess.PIPE, text=True)
         self.port = int(self.srv.stdout.readline().strip())
         self.base = f"http://127.0.0.1:{self.port}"
+
+    def _write_default_metadata(self):
+        """Default /api/v1/models catalog: mirrors the real API's record shape
+        (builtin models carry an `org/repo:file` checkpoint spec, user models an
+        absolute path)."""
+        abs_cp = str(self.checkpoint)
+        catalog = [
+            {"id": "SD-1.5", "recipe": "sd-cpp", "checkpoint": abs_cp,
+             "downloaded": True, "components": [],
+             "recipe_options": {"steps": 20, "cfg_scale": 7.5,
+                                 "width": 512, "height": 512}},
+            {"id": "SD-Turbo", "recipe": "sd-cpp",
+             "checkpoint": "stabilityai/sd-turbo:sd_turbo.safetensors",
+             "downloaded": True, "components": []},
+            {"id": AMAZING_RENDER, "recipe": "sd-cpp", "checkpoint": abs_cp,
+             "downloaded": True, "components": []},
+            {"id": "Qwen-Image-2.1-Turbo", "recipe": "thenoise", "checkpoint": abs_cp,
+             "downloaded": True, "components": []},
+            {"id": "bad/name", "recipe": "sd-cpp", "checkpoint": abs_cp,
+             "downloaded": True, "components": []},
+        ]
+        self.metadata.write_text(json.dumps(catalog), encoding="utf-8")
 
     def tearDown(self):
         self.srv.terminate()
@@ -263,25 +291,28 @@ class RigTestCase(unittest.TestCase):
     # -- 6. --list ---------------------------------------------------------------
 
     def test_list_text(self):
-        p = self.run_rigen("--list", "--lemonade-cmd", str(FAKE_LEMONADE))
+        p = self.run_rigen("--list", "--base-url", self.base)
         self.assertIn("SD-1.5  (sd-cpp)", p.stdout)
         self.assertIn(f"{AMAZING_RENDER}  (sd-cpp)", p.stdout)  # verbatim name
-        self.assertNotIn("Anima-Turbo", p.stdout)        # remote section ignored
+        self.assertIn("Qwen-Image-2.1-Turbo  (thenoise)", p.stdout)
 
     def test_list_recipe_filter(self):
-        p = self.run_rigen("--list", "--lemonade-cmd", str(FAKE_LEMONADE),
-                           "--recipe", "sd-cpp")
+        p = self.run_rigen("--list", "--base-url", self.base, "--recipe", "sd-cpp")
         self.assertIn("SD-1.5  (sd-cpp)", p.stdout)
-        self.assertNotIn("Flint-GGUF", p.stdout)
+        self.assertNotIn("thenoise", p.stdout)
 
     def test_list_json(self):
-        p = self.run_rigen("--list", "--lemonade-cmd", str(FAKE_LEMONADE),
+        p = self.run_rigen("--list", "--base-url", self.base,
                            "--json", "--recipe", "sd-cpp")
         doc = json.loads(p.stdout)
         names = {m["name"] for m in doc["models"]}
-        self.assertEqual(names, {"SD-1.5", "SD-Turbo", AMAZING_RENDER,
-                                 "Qwen-Image-2.1-Turbo"})
+        self.assertEqual(names, {"SD-1.5", "SD-Turbo", AMAZING_RENDER, "bad/name"})
         self.assertTrue(all(set(m) == {"name", "recipe"} for m in doc["models"]))
+
+    def test_list_unreachable(self):
+        p = self.run_rigen("--list", "--base-url", f"http://127.0.0.1:{dead_port()}",
+                           expect_exit=5)
+        self.assertIn("cannot reach Lemonade backend", p.stderr)
 
     # -- 7. --dry-run --------------------------------------------------------------
 
@@ -545,7 +576,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.3.0", p.stdout)
+        self.assertIn("rigen 1.4.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
@@ -736,6 +767,375 @@ class RigTestCase(unittest.TestCase):
         self.assertIn("--exact requires --size", p.stderr)
         self.assertFalse(self.logfile.exists(), "usage error must not hit the backend")
 
+
+
+class DirectModeTestCase(RigTestCase):
+    """--direct-sd (spec §6.6–6.10, §11 cases 21–27)."""
+
+    def setUp(self):
+        super().setUp()
+        self.sdlog = self.tmp / "sd-lifecycle.log"
+        self.sd_control = self.tmp / "sd-control"
+
+    def run_rigen(self, *args, env=None, **kw):
+        env = dict(env or {})
+        env.setdefault("RIGEN_FAKE_SD_LOG", str(self.sdlog))
+        env.setdefault("RIGEN_FAKE_SD_CONTROL", str(self.sd_control))
+        return super().run_rigen(*args, env=env, **kw)
+
+    def _spawn_rigen(self, *args, stdin=None):
+        env = dict(os.environ)
+        env["RIGEN_FAKE_SD_LOG"] = str(self.sdlog)
+        env["RIGEN_FAKE_SD_CONTROL"] = str(self.sd_control)
+        p = subprocess.Popen(
+            [sys.executable, str(RIGEN), *args],
+            stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            cwd=self.tmp, env=env)
+        if stdin is not None:
+            p.stdin.write(stdin)
+            p.stdin.close()
+        return p
+
+    # -- helpers ---------------------------------------------------------------
+
+    def sd_requests(self):
+        """txt2img request bodies from the fake server's log (JSON lines)."""
+        if not self.sdlog.exists():
+            return []
+        out = []
+        for line in self.sdlog.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("{"):
+                out.append(json.loads(line))
+        return out
+
+    def sd_lifecycle(self):
+        if not self.sdlog.exists():
+            return []
+        return [l for l in self.sdlog.read_text(encoding="utf-8").splitlines()
+                if not l.startswith("{")]
+
+    def wait_for_sd_requests(self, n=1, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if len(self.sd_requests()) >= n:
+                return self.sd_requests()
+            time.sleep(0.01)
+        raise AssertionError(f"fake sd-server log never reached {n} request(s)")
+
+    def assert_no_orphans(self):
+        r = subprocess.run(["pgrep", "-f", "fake_sd_server.py"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0,
+                            f"orphan fake sd-server process(es): {r.stdout}")
+
+    def write_hf_fixture(self, root: Path, with_refs=True):
+        """A minimal HuggingFace cache: models--stabilityai--sd-turbo."""
+        repo = root / "hub" / "models--stabilityai--sd-turbo"
+        (repo / "snapshots" / "rev1").mkdir(parents=True, exist_ok=True)
+        (repo / "snapshots" / "rev1" / "sd_turbo.safetensors").write_bytes(b"hf")
+        if with_refs:
+            (repo / "refs").mkdir(parents=True, exist_ok=True)
+            (repo / "refs" / "main").write_text("rev1\n", encoding="utf-8")
+        return repo / "snapshots" / "rev1" / "sd_turbo.safetensors"
+
+    # -- 21. happy path & request mapping --------------------------------------
+
+    def test_direct_happy_path(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-1.5", "-o", "out",
+                           "--count", "2", "--steps", "30", "--cfg", "5.5",
+                           "--size", "640x480", "--seed", "7",
+                           "--json", "--base-url", self.base)
+        self.assertEqual(self.files_in(), ["SD-1.5_0_0.png", "SD-1.5_0_1.png"])
+        reqs = self.sd_requests()
+        self.assertEqual(len(reqs), 1)
+        body = reqs[0]["body"]
+        self.assertEqual(body["prompt"], "A")
+        self.assertEqual(body["batch_size"], 2)
+        self.assertEqual(body["steps"], 30)
+        self.assertEqual(body["cfg_scale"], 5.5)
+        self.assertEqual(body["width"], 640)
+        self.assertEqual(body["height"], 480)
+        self.assertEqual(body["seed"], 7)
+        # NDJSON records: identical shape to lemond mode, generation_info = parameters
+        records = [json.loads(l) for l in p.stdout.splitlines()]
+        self.assertEqual(records[-1]["type"], "summary")
+        self.assertEqual(records[-1]["exit_code"], 0)
+        imgs = [r for r in records if r["type"] == "image"]
+        self.assertEqual(len(imgs), 2)
+        self.assertTrue(all(r["status"] == "ok" for r in imgs))
+        self.assertEqual(imgs[0]["generation_info"]["steps"], 30)
+        self.assertEqual(imgs[0]["generation_info"]["seed"], 7)
+
+    def test_direct_registry_defaults(self):
+        # no --steps/--cfg/--size: the model record's recipe_options fill the body
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-1.5", "-o", "out",
+                           "--base-url", self.base)
+        body = self.sd_requests()[0]["body"]
+        self.assertEqual(body["steps"], 20)
+        self.assertEqual(body["cfg_scale"], 7.5)
+        self.assertEqual(body["width"], 512)
+        self.assertEqual(body["height"], 512)
+
+    # -- 22. model resolution ----------------------------------------------------
+
+    def test_direct_builtin_hf_resolution(self):
+        fixture = self.write_hf_fixture(self.tmp / "hf", with_refs=True)
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-Turbo", "-o", "out",
+                           "--base-url", self.base,
+                           env={"HF_HOME": str(self.tmp / "hf")})
+        self.assertIn("wrote SD-Turbo_0_0.png", p.stderr)
+        starts = [l for l in self.sd_lifecycle() if l.startswith("START")]
+        self.assertEqual(len(starts), 1)
+        self.assertIn(f"-m {fixture}", starts[0])
+
+    def test_direct_hf_resolution_refsless_fallback(self):
+        fixture = self.write_hf_fixture(self.tmp / "hf", with_refs=False)
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-Turbo", "-o", "out",
+                           "--base-url", self.base,
+                           env={"HF_HOME": str(self.tmp / "hf")})
+        self.assertIn("wrote SD-Turbo_0_0.png", p.stderr)
+        self.assertIn(f"-m {fixture}", self.sd_lifecycle()[0])
+
+    def test_direct_user_prefix_stripped(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "user.SD-1.5", "-o", "out",
+                           "--base-url", self.base)
+        # resolution strips the `user.` prefix; the typed name stays the display
+        # name for filenames (as in lemond mode)
+        self.assertEqual(self.files_in(), ["user.SD-1.5_0_0.png"])
+        self.assertIn("-m " + str(self.checkpoint), self.sd_lifecycle()[0])
+
+    def test_direct_resolution_failures(self):
+        # extend the catalog with failure cases, then run good+bad mixed
+        catalog = json.loads(self.metadata.read_text())
+        abs_cp = str(self.checkpoint)
+        catalog += [
+            {"id": "NotSD", "recipe": "llamacpp", "checkpoint": abs_cp,
+             "downloaded": True},
+            {"id": "NotDownloaded", "recipe": "sd-cpp", "checkpoint": abs_cp,
+             "downloaded": False},
+            {"id": "MultiComp", "recipe": "sd-cpp", "checkpoint": abs_cp,
+             "downloaded": True, "components": ["a", "b"]},
+            {"id": "MissingFile", "recipe": "sd-cpp",
+             "checkpoint": str(self.tmp / "nope.safetensors"),
+             "downloaded": True},
+        ]
+        self.metadata.write_text(json.dumps(catalog))
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "NotSD", "-m", "NotDownloaded",
+                           "-m", "MultiComp", "-m", "MissingFile",
+                           "-m", "Ghost", "-m", "SD-1.5", "-o", "out",
+                           "--base-url", self.base, expect_exit=4)
+        self.assertIn("[NotSD] FAILED: not an sd-cpp model", p.stderr)
+        self.assertIn("[NotDownloaded] FAILED: model not downloaded", p.stderr)
+        self.assertIn("[MultiComp] FAILED: multi-component recipe", p.stderr)
+        self.assertIn("[MissingFile] FAILED: checkpoint file not found", p.stderr)
+        self.assertIn("[Ghost] FAILED: not found in lemond's model records", p.stderr)
+        self.assertIn("wrote SD-1.5_0_0.png", p.stderr)
+        self.assertIn("done: 1/6 images written to", p.stderr)
+        self.assert_no_orphans()
+
+    def test_direct_unreachable_metadata(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-1.5", "-o", "out",
+                           "--base-url", f"http://127.0.0.1:{dead_port()}",
+                           expect_exit=5)
+        self.assertIn("direct mode pre-flight failed", p.stderr)
+
+    # -- 23. server lifecycle ------------------------------------------------------
+
+    def test_direct_lifecycle_one_instance_per_model(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-m", "SD-1.5", "-m", AMAZING_RENDER,
+                           "-o", "out", "--base-url", self.base, stdin="P0\nP1\n")
+        life = self.sd_lifecycle()
+        starts = [l for l in life if l.startswith("START")]
+        stops = [l for l in life if l.startswith("STOP")]
+        self.assertEqual(len(starts), 2)
+        self.assertEqual(len(stops), 2)
+        self.assertIn("-m " + str(self.checkpoint), starts[0])
+        self.assertIn("--listen-port", starts[0])
+        # model-major: both SD-1.5 requests precede both AmazingRender requests
+        reqs = self.sd_requests()
+        self.assertEqual(len(reqs), 4)
+        models_order = [r["body"]["prompt"] for r in reqs]
+        self.assertEqual(models_order, ["P0", "P1", "P0", "P1"])
+        self.assert_no_orphans()
+
+    def test_direct_missing_binary(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", "/nonexistent/sd-server",
+                           "-p", "A", "-m", "SD-1.5", "-o", "out",
+                           "--base-url", self.base, expect_exit=5)
+        self.assertIn("--sd-server binary not found", p.stderr)
+        self.assertEqual(len(self.sd_requests()), 0, "no request may be sent")
+
+    # -- 24. sampling progress ---------------------------------------------------
+
+    def test_direct_sampling_progress_pipe_cadence(self):
+        self.sd_control.write_text("DELAY 3000 STEPS 30", encoding="utf-8")
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-1.5", "-o", "out",
+                           "--base-url", self.base)
+        sampling = [l for l in p.stderr.splitlines() if "sampling " in l]
+        self.assertTrue(any("sampling " in l and "SD-1.5" in l for l in sampling))
+        self.assertLessEqual(len(sampling), 12,
+                             "on a pipe, lines must be limited to 10%-point crossings")
+        self.assertIn("wrote SD-1.5_0_0.png", p.stderr)
+
+    def test_direct_sampling_progress_quiet(self):
+        self.sd_control.write_text("DELAY 1500 STEPS 30", encoding="utf-8")
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-1.5", "-o", "out", "--quiet",
+                           "--base-url", self.base)
+        self.assertNotIn("sampling ", p.stderr)
+        self.assertTrue((self.outdir / "SD-1.5_0_0.png").exists())
+
+    # -- 25. preview ---------------------------------------------------------------
+
+    def test_direct_preview_lifecycle(self):
+        self.sd_control.write_text("DELAY 2500 PREVIEW 1", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out", "--preview",
+                              "--base-url", self.base)
+        deadline = time.monotonic() + 8
+        seen = set()
+        while time.monotonic() < deadline and len(seen) < 2:
+            for f in self.outdir.glob("SD-1.5_0_0.preview-*.jpg"):
+                seen.add(f.name)
+            time.sleep(0.02)
+        self.assertTrue(seen, "preview buffer(s) must exist while the request is in flight")
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(self.files_in(), ["SD-1.5_0_0.png"],
+                         "both preview buffers must be removed when the request settles")
+        self.assertFalse(list(self.outdir.glob("*.preview-*.jpg")))
+
+    def test_direct_preview_removed_on_failure(self):
+        self.sd_control.write_text("FAIL", encoding="utf-8")
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "SD-1.5", "-o", "out", "--preview",
+                           "--base-url", self.base, expect_exit=4)
+        self.assertEqual(self.files_in(), [])
+        self.assertIn("FAILED:", p.stderr)
+
+    def test_direct_preview_throttled(self):
+        # riview settles a file after 2 s of quiet (--stable-ms default); the
+        # poller must therefore write the preview at most once per 3 s (spec
+        # §6.10), else the preview is never displayed.
+        self.sd_control.write_text("DELAY 7000 PREVIEW 1", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out", "--preview",
+                              "--base-url", self.base)
+        paths = [self.outdir / "SD-1.5_0_0.preview-1.jpg",
+                 self.outdir / "SD-1.5_0_0.preview-2.jpg"]
+        versions = set()   # (path, mtime_ns): one entry per distinct write
+        settled_pairs = 0  # samples where the newest write is ≥ 2 s old (riview-settleable)
+        newest = None
+        deadline = time.monotonic() + 20
+        while p.poll() is None and time.monotonic() < deadline:
+            for pp in paths:
+                try:
+                    st = os.stat(pp)
+                except FileNotFoundError:
+                    continue
+                versions.add((pp.name, st.st_mtime_ns))
+            if versions:
+                newest = max(versions, key=lambda v: v[1])
+            if newest is not None:
+                age = time.time() - newest[1] / 1e9
+                if age >= 2.0:
+                    settled_pairs += 1
+            time.sleep(0.1)
+        p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse(any(pp.exists() for pp in paths))
+        # ~7 s of sampling: first frame immediate, then one per ≥ 3 s ⇒ ≤ 4
+        # writes total across both buffers (unthrottled: ~13)
+        self.assertLessEqual(len(versions), 4,
+                             f"preview rewritten too often ({len(versions)} writes)")
+        self.assertGreaterEqual(len(versions), 3, "expected alternating buffers")
+        used = {name for name, _ in versions}
+        self.assertEqual(used, {"SD-1.5_0_0.preview-1.jpg", "SD-1.5_0_0.preview-2.jpg"},
+                         "writes must alternate between the two buffers")
+        # double-buffer guarantee: repeatedly, the newest write is ≥ 2 s old while
+        # the file still exists — i.e. riview always has a settled preview
+        self.assertGreater(settled_pairs, 0,
+                           "no settleable window observed; buffers never alternate")
+
+    def test_direct_preview_requires_direct(self):
+        p = self.run_rigen("--preview", "-p", "A", "-m", "SD-1.5",
+                           "--base-url", self.base, expect_exit=2)
+        self.assertIn("--preview and --sd-server require --direct-sd", p.stderr)
+
+    # -- 26. interrupts ------------------------------------------------------------
+
+    def test_direct_interrupt_graceful(self):
+        self.sd_control.write_text("DELAY 3000", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out",
+                              "--base-url", self.base)
+        self.wait_for_sd_requests(1)
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=20)
+        self.assertEqual(p.returncode, 130)
+        self.assertEqual(self.files_in(), ["SD-1.5_0_0.png"],
+                         "graceful stop must save the in-flight image")
+        self.assertIn("interrupt requested - exiting after current generation", err)
+        self.assertIn("stopping after interrupt: 1 of 1 planned", err)
+        self.assertIn("STOP", "\n".join(self.sd_lifecycle()))
+        self.assert_no_orphans()
+
+    def test_direct_interrupt_abort(self):
+        self.sd_control.write_text("DELAY 6000", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out", "--json",
+                              "--base-url", self.base)
+        self.wait_for_sd_requests(1)
+        p.send_signal(signal.SIGINT)
+        time.sleep(0.4)
+        p.send_signal(signal.SIGINT)
+        t0 = time.monotonic()
+        out, err = p.communicate(timeout=15)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(p.returncode, 130)
+        self.assertLess(elapsed, 3.0, "second SIGINT must abort promptly")
+        self.assertEqual(self.files_in(), [])
+        self.assertIn("aborting immediately, discarding current generation", err)
+        self.assertNotIn('"type": "summary"', out)
+        self.assert_no_orphans()
+
+    # -- 27. model-major ordering / filenames ---------------------------------------
+
+    def test_direct_filenames_full_list_positions(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-m", AMAZING_RENDER, "-o", "out",
+                           "--start", "1", "--base-url", self.base,
+                           stdin="P0\nP1\nP2\n", expect_exit=0)
+        self.assertEqual(self.files_in(), [f"{AMAZING_RENDER.replace(chr(0x2011), '-')}_1_0.png",
+                                           f"{AMAZING_RENDER.replace(chr(0x2011), '-')}_2_0.png"])
+        reqs = self.sd_requests()
+        self.assertEqual([r["body"]["prompt"] for r in reqs], ["P1", "P2"])
+
+    # -- direct dry-run --------------------------------------------------------------
+
+    def test_direct_dry_run(self):
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "hello", "-m", "SD-1.5", "-n", "2",
+                           "--dry-run", "--base-url", self.base)
+        self.assertIn("# dry-run: 1 request(s), 2 image(s) planned (direct mode", p.stdout)
+        self.assertIn("## sd-server:", p.stdout)
+        self.assertIn(f"-m {self.checkpoint}", p.stdout)
+        self.assertIn("POST http://127.0.0.1:<auto>/sdapi/v1/txt2img", p.stdout)
+        self.assertIn('"batch_size": 2', p.stdout)
+        self.assertIn('"steps": 20', p.stdout)
+        self.assertFalse(self.sdlog.exists(), "dry-run must not start a server")
+        self.assertFalse(self.logfile.exists(), "dry-run must not touch the generation API")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -1,8 +1,8 @@
 # rigen — Software Design (v1)
 
-**Status:** Implemented — `rigen` 1.3.0
-**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.3)
-**Rev:** 1.3 (tracks spec rev 1.2 interrupt handling — §4.3/§9.3/§11 — and rev 1.3 exact size — D11/§7.5/§9.2/§11; version-agreement policy per the spec's revision-history note)
+**Status:** Implemented — `rigen` 1.4.0
+**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.4)
+**Rev:** 1.4 (adds §12 direct mode — D12–D18 — tracking spec rev 1.4 §4.6/§6.6–6.10/§11 cases 21–27; version-agreement policy per the spec's revision-history note)
 **Companion:** single-file implementation `./rigen` (Python 3.10+, stdlib only), tests in `tests/`
 
 ---
@@ -11,6 +11,9 @@
 
 `rigen` is a thin, robust HTTP client over a running `lemond` (Lemonade) service. It never
 loads models, keeps no state, and has no dependencies beyond the Python standard library.
+The opt-in direct mode (`--direct-sd`, §12) is the one exception: there `rigen` starts and
+stops the already-installed `sd-server` itself — still stateless, still stdlib-only, with
+models and the launch recipe taken read-only from lemond's install.
 
 Decisions confirmed with the spec owner (deltas vs. the draft spec, all applied):
 
@@ -26,7 +29,14 @@ Decisions confirmed with the spec owner (deltas vs. the draft spec, all applied)
 | D8 | `--start` is **0-based** and all indices keep **full-list positions**: the run window is `prompts[start:]`, but `prompt_idx`/`{prompt}` continue from S and the `image_idx` sequence starts at `S × #models × count` (skipped prompts reserve their slots). | Filenames of a resumed run are identical to an uninterrupted run's — no collisions, no clobbering of already-written files — and the next resume index reads straight off the `--json` records (last fully completed `prompt_idx` + 1) with no off-by-one translation. |
 | D9 | No persistent resume state: `--start` is always supplied explicitly by the user or a wrapper script; the NDJSON summary record gains a `start` field so scripts can log the run window. | Keeps the "no state/config files" goal (spec §3.1/§10); the JSON stream is already the natural, auditable progress source. |
 | D10 | `--quiet --verbose` still prints the prompt text: `say_wrapped` deliberately does **not** check `quiet`, so `--quiet` hides the progress lines while `--verbose` prompts remain visible. | Intended use: keep the console free of progress chatter, but still see which prompt is being generated. |
-| D11 | `--exact` is purely **post-generation**: `size` is sent to the backend exactly as the user typed it (no `ceil64` padding in `rigen`); if the returned image is larger on both edges it is center‑cropped to the requested size, if it is too small on either edge — or in an uncroppable PNG flavor — the image is saved as‑is with a warning (not a failure). | Keeps `rigen` backend‑agnostic (each backend's alignment policy applies to the request; the crop guarantees the *file* size), and a size‑clamping backend degrades gracefully instead of failing the run. The crop's re‑encode preserves the source's non‑pixel chunks (e.g. sd‑cpp's `parameters` `tEXt`) verbatim, so prompt/metadata views such as `riview`'s `i` keep working on cropped files. |
+| D11 | `--exact` is purely **post-generation**: `size` is sent to the backend exactly as the user typed it (no `ceil64` padding in `rigen`); if the returned image is larger on both edges it is center-cropped to the requested size, if it is too small on either edge - or in an uncroppable PNG flavor - the image is saved as-is with a warning (not a failure). | Keeps `rigen` backend-agnostic (each backend's alignment policy applies to the request; the crop guarantees the *file* size), and a size-clamping backend degrades gracefully instead of failing the run. The crop's re-encode preserves the source's non-pixel chunks (e.g. sd-cpp's `parameters` `tEXt`) verbatim, so prompt/metadata views such as `riview`'s `i` keep working on cropped files. |
+| D12 | `--direct-sd` submits via the **SDAPI** (`POST /sdapi/v1/txt2img`) and polls `GET /sdapi/v1/progress` from a **subprocess poller** (re-exec of rigen with a private flag), never a thread. | The A1111 progress state is fed only by SDAPI-family requests — verified live on the installed build (lemond's OpenAI route never populates it; the build's async-jobs API carries no progress). The long blocking POST stays on the main thread, so R14/PEP 475 semantics are untouched; the subprocess keeps the "threadless" invariant literally true and gives crash isolation (a wedged poller cannot hang rigen's exit). |
+| D13 | In direct mode execution is **model-major** (start server → all prompts → stop server, per model), unlike lemond mode's prompt-major loop. | `sd-server` loads its checkpoint at startup (`-m`); restarting per prompt would pay a full model load per prompt. Filenames/indices are positional and unaffected (spec §5.2). |
+| D14 | `--preview` writes **two alternating double-buffer files** per in-flight request — `<first-image-name>.preview-1.jpg` / `.preview-2.jpg` — **overwritten in place at most once per 3.0 s** (first frame immediate; temp file + `os.replace`), **both removed when the request settles** (after the final image is written, and on failure/abort). | User decision ("double buffer"), after live testing. Two requirements from riview's design: it displays a file only after `--stable-ms` (default 2.0 s) of quiet, and its live mode follows the newest *settled* candidate — so a single overwritten file is (a) never displayed and (b) absent from the candidate set during every settle window, making the display jump back to older stable files (both observed). Alternating buffers guarantee one settled, newest preview at all times; 3.0 s gives each frame a ≥ 1 s settle margin. |
+| D15 | Direct mode resolves models read-only from **lemond's model records**: one `GET {base-url}/api/v1/models` metadata query covering lemonade-supplied models (builtin HF specs) and user-installed models (absolute paths) alike; builtin specs are located in the HuggingFace cache by mirroring lemond's own lookup (`models--<org>--<repo>`, `refs/main` snapshot, cache-root candidates `$HF_HUB_CACHE`/`$HF_HOME/hub`/platform default/lemond's service cache). No rigen-side model config exists. Parsing is defensive; an unresolvable model ⇒ that model fails pre-flight (exit-4 semantics); multi-component entries are unsupported in v1. | User decision (no separate configuration). The models API is the one source that already knows both builtin and user models with their defaults — replicating lemond's builtin catalog in rigen would drift. lemond must be running for this metadata query (it normally is, as a service); generation still bypasses it entirely. |
+| D16 | The sd-server binary and its environment are **discovered from lemond's install**, replicating lemond's own launch recipe: flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` → `rocm-stable`), fallback probe `rocm-stable`/`vulkan`/`cpu`; `LD_LIBRARY_PATH` = dirs of `…/therock-wheels/*/runtime_paths.txt` + the binary dir; flags `--listen-port <port> -m <checkpoint>`. `--sd-server PATH` overrides the binary (testing/escape hatch). | Verified live: with that env the installed binary comes up on the 890M (gfx1150) at ~1.6 s/step vs ~10 s/step CPU fallback; user models carry absolute `checkpoint` paths (builtins get the HF-spec resolution of D15), so no path translation is needed. |
+| D17 | Direct mode reuses the existing exit codes (no new ones): infrastructure failures to start the server ⇒ **5** (fatal), unresolvable models and SDAPI errors ⇒ **4** semantics, everything else as in lemond mode. | Keeps the exit-code contract (spec §8) stable for scripts. |
+| D18 | `--list` enumerates via the models API (`GET {base-url}/api/v1/models?show_all=false`) instead of the `lemonade list` CLI; `--lemonade-cmd` is removed. | The CLI's `list` command is itself an HTTP client to that endpoint (`LemonadeClient::get_models` → `/api/v1/models?show_all=`), and its text table is just `std::setw` rendering of the API JSON — the display-width padding that forced rigen's fragile whitespace parser disappears with the indirection. One enumeration source for `--list` and direct-mode pre-flight, so names match by construction; `show_all=false` keeps the old Local-section semantics (downloaded only). |
 
 ---
 
@@ -40,8 +50,9 @@ sdcpp-setup-lemonade/
 ├── RIGEN-SW-SPECIFICATION.md
 ├── RIGEN-SW-DESIGN.md     # this document
 └── tests/
-    ├── mock_lemond.py     # fake lemond HTTP server (for tests + manual smoke tests)
-    ├── fake_lemonade      # fake `lemonade` CLI printing a canned `list` table
+    ├── mock_lemond.py     # fake lemond HTTP server (tests + manual smoke tests; also
+    │                      #   serves the /api/v1/models metadata catalog)
+    ├── fake_sd_server.py  # fake sd-server (SDAPI + progress) for direct-mode tests (§12)
     └── test_rigen.py      # unittest suite mirroring spec §11
 ```
 
@@ -58,15 +69,17 @@ Single file, top to bottom:
 4. **Prompt collection** — `collect_prompts(args, stdin_isatty)` (D1 semantics, §5 here);
    `apply_start(prompts, start)` slices the run window and carries the `--start` offset
    (exit 3 if `start ≥ len(prompts)`, §5.1).
-5. **Model enumeration** — `run_lemonade_list(cmd)`, `parse_lemonade_list(text)`,
-   `cmd_list(args)`.
+5. **Model enumeration** — `cmd_list(args)` via `fetch_model_records` (the models API; the
+   same records direct-mode pre-flight consumes, §12.2).
 6. **Filename layer** — `parse_fmt(pattern)`, `sanitize_component(s)`,
    `make_renderer(segs)`, `render_filename(render, ctx)`.
 7. **HTTP layer** — `check_connectivity(base, timeout)`, `post_generation(base, body, timeout)`,
    exception types `BackendUnreachable`, `BackendError`.
 8. **Execution** — `progress_label(done, total, eta)`, `format_hms(seconds)`, `run_generation(...)` (orchestration, §9), `cmd_dry_run(...)`.
-9. **`main()`** — dispatch (`--version`/`--help` handled by argparse; then `--list`,
-   validation, `--dry-run`, generation), top-level exception → exit-code mapping.
+9. **Direct mode** — `resolve_direct_models(...)`, `discover_sd_server(...)`, `build_sd_env(...)`, `start_sd_server(...)` / `stop_sd_server(...)`, `spawn_progress_poller(...)`, `settle_request(...)` (preview cleanup), and the private poller entry `poll_sdapi_progress(...)` reached via the hidden `--_sd-poll` flag (§12).
+10. **`main()`** — dispatch (`--version`/`--help` handled by argparse; then `--list`,
+   validation, `--dry-run`, generation — with the poller-mode early dispatch of §12.4),
+   top-level exception → exit-code mapping.
 
 ---
 
@@ -91,11 +104,13 @@ Single file, top to bottom:
 | `--timeout` | float | `0.0` (0 ⇒ no timeout) |
 | `--list` | flag | off |
 | `--recipe` | str | `None` |
-| `--lemonade-cmd` | str | `lemonade` |
 | `--json` | flag | off |
 | `--quiet` | flag | off |
 | `--verbose` | flag | off |
 | `--dry-run` | flag | off |
+| `--direct-sd` | flag | off |
+| `--preview` | flag | off (requires `--direct-sd`) |
+| `--sd-server` | path | `None` (auto-discovered, §12.3) |
 | `--version` | flag (argparse `version` action, prints `rigen 1.0.0`) | — |
 | `--help` | flag (argparse) | — |
 
@@ -117,6 +132,8 @@ Requirement is enforced in validation for generation/dry-run modes (exit 2).
     value after trimming → exit 2.
 11. `--start` ≥ (number of collected prompts) → exit 3 (no work), checked after prompt
     collection (§5.1).
+12. `--preview`/`--sd-server` require `--direct-sd` (else exit 2); `--base-url` is ignored in
+    direct mode (§12).
 
 ### 4.3 Exit codes
 
@@ -132,6 +149,10 @@ Requirement is enforced in validation for generation/dry-run modes (exit 2).
 
 Error messages always go to **stderr** and are concise and actionable; `--quiet` suppresses
 progress only, never errors.
+
+Direct mode reuses these codes (D17): **5** additionally means the `sd-server` infrastructure
+could not be set up or lemond's model records are unreachable (§12.2/§12.3); **4**
+additionally covers models that could not be resolved (§12.2).
 
 ---
 
@@ -320,19 +341,17 @@ bytes are decoded (before writing):
 
 ## 8. Model enumeration (`--list`)
 
-- Executes `[lemonade-cmd, "list"]` via subprocess, captures stdout (UTF-8), does **not**
-  touch the HTTP backend (spec §7.2 note: `/v1/models` only lists LLM models).
-- Binary missing ⇒ exit 2 with a clear message; non-zero exit ⇒ exit 1, message includes
-  lemonade's stderr tail.
-- Parser (verified against live output, incl. a live bug found in smoke testing): finds the
-  `Local` section (a line whose stripped content is exactly `Local`), skips to the first
-  all-dash underline, then reads table rows until the next all-dash line / end of input.
-  Each row is split on whitespace into `<name> <Yes|No> <size> <recipe>`; a row is accepted
-  only if field 2 is `Yes`/`No`. Name = field 1, recipe = last field. Fixed column slicing
-  is deliberately avoided: lemonade pads the name column by *display* width (unicode dashes
-  count double), so the character offset of the following columns varies per row.
-- `--recipe` filters rows to an exact recipe match. No matches ⇒ empty list (text: no
-  lines; JSON: `{"models": []}`), exit 0.
+- Queries `GET {base-url}/api/v1/models?show_all=false` via `fetch_model_records` — the
+  same models API the direct-mode pre-flight uses (§12.2), so `--list` names are by
+  construction the names `--direct-sd` resolves. `show_all=false` returns exactly the
+  downloaded models (the old `lemonade list` Local section was this API's data rendered
+  by the CLI with `std::setw` — the display-width padding that made text parsing fragile
+  disappears with the indirection).
+- Per record: `name` = `id`, `recipe` = the record's `recipe` field (`-` when absent).
+  `--recipe` filters on an exact match. No matches ⇒ empty list (text: no lines;
+  JSON: `{"models": []}`), exit 0.
+- Unreachable service ⇒ exit **5** (same as generation mode). The `--lemonade-cmd` option
+  is removed — the CLI binary itself was only an HTTP client to this same endpoint.
 - Text output, one line per model: `<display-name>  (<recipe>)` (two spaces, per spec).
 - `--list --json` output (single JSON object on stdout):
   `{"models": [{"name": "…", "recipe": "…"}, …]}`.
@@ -518,10 +537,12 @@ carries the run window instead of a bare base URL:
     `mock 8x6`) so tests can assert the chunk survives cropping verbatim.
   - control flag: `PALETTE` — with `SIZE`, the PNG is encoded with color type 3 (palette)
     instead of RGB, to exercise the uncroppable‑flavor path.
+  - direct-mode support: `GET /api/v1/models` serves a configurable metadata catalog
+    (builtin entries with `org/repo:file` checkpoints, user entries with absolute paths,
+    `downloaded`/`components` flags) so direct-mode pre-flight (§12.2) and `--list` (§8)
+    can be exercised against the same source.
 
-`tests/fake_lemonade` — executable Python script printing a canned `lemonade list`
-table (Local section incl. `SD-1.5`, `AmazingRender‑XL‑v14` with U+2011, a `llamacpp` model, and
-an "Available for Download" section that must be ignored).
+`tests/fake_sd_server.py` — stdlib `http.server` fake sd-server for direct-mode tests (§12): accepts (and logs) `--listen-port P -m PATH`; `GET /` → 200; `POST /sdapi/v1/txt2img` validates the body (steps/cfg/size/seed echoed into `parameters`); control flags: `DELAY <ms>` sleeps before responding, `STEPS N` sets the progress-ramp length, `PREVIEW 1` serves a tiny deterministic JPEG as `current_image` while delayed, `FAIL 1` → 500; during a delay `GET /sdapi/v1/progress` reports a live `k/N` ramp derived from elapsed time; the response carries one `images[]` entry per `batch_size` (1×1 PNGs, distinct per (model, prompt, index) like the lemond mock). Its request log gains `START <model>`/`STOP <model>` lifecycle lines so tests can assert model-major ordering and per-model server restarts.
 
 `tests/test_rigen.py` — `unittest`, invokes `./rigen` as a subprocess against the mock:
 
@@ -578,14 +599,178 @@ an "Available for Download" section that must be ignored).
     byte‑identical to the palette PNG (color type 3 preserved), stderr shows the
     “unsupported PNG” warning, no failure.
 
+Direct-mode cases (spec §11 cases 21–27): happy path and request mapping (§12.4);
+model resolution (§12.2, against a mock `/api/v1/models` metadata payload served by
+`mock_lemond.py` — builtin entries with `org/repo:file` checkpoints resolved in an
+`HF_HOME` fixture cache, user entries with absolute paths, plus non-`sd-cpp` / not-
+downloaded / multi-component / unreachable-API failure cases); server lifecycle
+(`--listen-port` + `-m` argv, `LD_LIBRARY_PATH` contents, one instance per model with
+`START`/`STOP` lifecycle lines, SIGTERM reaped, no orphans; missing binary ⇒ exit 5);
+sampling progress cadence (TTY vs pipe, `--quiet`, `--json` unchanged); preview
+overwrite-in-place and removal on settle/failure/abort; `--preview` without
+`--direct-sd` ⇒ exit 2; interrupt paths (graceful/abort, no orphan processes); model-
+major ordering with unchanged filenames/indices; dry-run in direct mode shows the
+resolved `sd-server` command line and SDAPI request bodies without starting anything.
+
 Plus a live smoke test (manual): `./rigen --list` and one real 1-image generation against
-the running local `lemond` into a scratch dir.
+the running local `lemond` into a scratch dir — plus, once implemented, one real
+`--direct-sd --preview` generation against the installed `sd-server` (verified manually
+during the design phase: ROCm device detected, ~1.6 s/step, progress ramp and preview
+file observed).
 
 ---
 
-## 12. Out of scope (v1)
+## 12. Direct mode (`--direct-sd`, spec §6.6–6.10)
+
+Goal: per-image sampling progress (R17) and live preview files (R18) on the **installed**
+lemond software, without waiting for upstream. The lemond HTTP path stays the default and
+is untouched; direct mode is opt-in and self-contained (no new config, no threads).
+
+### 12.1 Verified facts this design rests on
+
+All verified live against the installed `sd-server` (`master-957-90e86d1`, AMD 890M /
+gfx1150, 2026-12-03):
+
+- `GET /sdapi/v1/progress` reports a clean `0→1` ramp (`state.sampling_step/steps`,
+  `state.job_no/job_count`) for a **synchronously submitted SDAPI** request — and reports
+  zeros when the generation was submitted via the OpenAI route (what lemond drives). The
+  build's async-jobs API carries no progress at all (`progress: null`), and there is no
+  `/sdapi/v1/interrupt`. ⇒ SDAPI submit + progress polling is the only working
+  combination on the current binary.
+- The submit is blocking, so the poller must be a separate execution context. A
+  **subprocess** poller (re-exec of rigen with a private flag) keeps rigen threadless
+  (D12): the main thread still owns the long POST, so R14's PEP 475 interrupt behaviour
+  is unchanged.
+- The binary runs standalone once `LD_LIBRARY_PATH` contains the TheRock runtime dirs
+  (`runtime_paths.txt`) plus its own directory: `ggml_cuda_init: found 1 ROCm devices …
+  gfx1150`, ~1.6 s/step vs ~10 s/step CPU fallback without the env.
+- lemond's models API (`GET /api/v1/models`) returns full records for **both** builtin
+  sd-cpp models (`checkpoint` = HuggingFace spec `org/repo:file`, e.g.
+  `stabilityai/sd-turbo:sd_turbo.safetensors`) and user-installed ones (`checkpoint` =
+  absolute path), each with `recipe_options` (steps/cfg/size) and a `downloaded` flag —
+  exactly the inputs direct mode needs. lemond's own HF-cache lookup
+  (`models--<org>--<repo>`, active snapshot from `refs/main`) is small and documented
+  (`hf_cache_util.h`), so mirroring it is low-risk.
+
+### 12.2 Pre-flight (model records + binary/env discovery)
+
+1. Model records (D15): `GET {base-url}/api/v1/models` — the only lemond contact in
+   direct mode (read-only metadata). Resolve each requested model (exact id, then with
+   a leading `user.` stripped); require `recipe == "sd-cpp"`, `downloaded`, and an empty
+   `components` list. `checkpoint` is either an absolute path (user models — used
+   verbatim) or an HF spec `org/repo:file` (builtins — resolved below). Unresolvable
+   models are reported as failed for that model (exit-4 semantics) before anything
+   starts; an unreachable models API is fatal (exit 5).
+2. Builtin HF-spec resolution (mirroring lemond's `hf_cache`): split the spec at the
+   last `:` into repo id and filename; cache dir `models--<org>--<repo>`; active
+   snapshot from `<dir>/refs/main` (`snapshots/<rev>/<file>`), falling back to the
+   newest snapshot containing the file. Cache-root candidates — the first containing
+   the model dir wins: `$HF_HUB_CACHE`, `$HF_HOME/hub`, `~/.cache/huggingface/hub`,
+   `/var/cache/huggingface/hub` (lemond's service cache on this install). No hit ⇒ that
+   model fails with a "not found in the HuggingFace cache" message. (If lemond is
+   configured with a custom models dir, the operator can point `HF_HUB_CACHE` at it.)
+3. Binary discovery (D16): flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` →
+   `rocm-stable`), probe `…/bin/sd-cpp/<flavor>/build/bin/sd-server` in order
+   [configured, `rocm-stable`, `vulkan`, `cpu`]; `--sd-server` overrides. Not found ⇒
+   exit 5.
+4. Environment (D16): prepend every existing directory from
+   `…/bin/therock-wheels/*/runtime_paths.txt` (glob — arch/version-agnostic) plus the
+   binary's directory to `LD_LIBRARY_PATH`; nothing extra for `vulkan`/`cpu`.
+5. Port: bind `127.0.0.1:0`, read the assigned port, close the socket (small race
+   accepted).
+
+### 12.3 Server lifecycle (model-major, D13)
+
+Per model, in `--model` order: `Popen([sd_server, "--listen-port", str(port), "-m",
+checkpoint], env=…, start_new_session=True)` — the server is deliberately **shielded**
+from the terminal's process group so a Ctrl+C cannot kill it out from under the R14
+graceful path (§12.5); rigen stops it explicitly on every exit path. Readiness: poll
+`GET /` until any HTTP status, 600 s cap, checking child liveness; failure ⇒ exit 5
+(SIGTERM best-effort). After the model's last prompt: `SIGTERM` → `wait(timeout)` →
+`SIGKILL` fallback → reap.
+No idle handling: the instance lives exactly as long as its model's prompts (sequential
+execution, spec §3.1, makes this safe). `run_generation`'s existing `finally` sweeps up
+a still-running instance on error paths.
+
+### 12.4 Request, poller, preview, settle
+
+- Request body per spec §6.9 (`urllib` POST; `--timeout` applies, 0 ⇒ no limit).
+- Poller: `Popen([sys.executable, os.path.abspath(argv[0]), "--_sd-poll", str(port),
+  preview1_or_dash, preview2_or_dash, label])`. `label` is the current `[x/y (z%) …]` prefix string,
+  recomputed by the parent per request — the poller stays stateless. The hidden flag is
+  recognized by the parser but suppressed from `--help`; in poller mode `main()`
+  dispatches straight to `poll_sdapi_progress()` and never runs the normal flow.
+- Poll loop: every 0.5 s, `GET /sdapi/v1/progress` (`skip_current_image=true` unless
+  `--preview`); line format per spec §6.10 — on a TTY, `\r` in-place update; on a pipe,
+  only when the integer percentage crosses a multiple of 10 or `job_no` changes.
+  Preview: decode `current_image` (base64 → JPEG bytes) → write to the
+  **alternating double-buffer files** `<out>/<first>.preview-1.jpg` /
+  `.preview-2.jpg` (temp file + `os.replace`, the one place direct mode writes via
+  replace), **throttled to ≥ 3.0 s between writes** (`PREVIEW_WRITE_INTERVAL_S`; first
+  frame immediate): riview displays a file only after `--stable-ms` (default 2 s) of
+  quiet, and its live mode follows the newest settled candidate — the double buffer
+  keeps one settled, newest preview on display while the other buffer is rewritten.
+  Exit
+  conditions: parent kill (the normal case, right after the response arrives), the
+  parent disappearing entirely (`os.getppid` change — an orphaned poller therefore
+  exits by itself and never writes anything but the preview file), or ≥ 30 consecutive
+  connection failures (server gone).
+- Settle: response arrives → stop poller (`terminate`/`kill` + reap) → decode/write the
+  image files (§7.4 unchanged; SDAPI `images[i]` ≡ lemond `data[i].b64_json`) →
+  `generation_info` = the SDAPI `parameters` echo (or `null`) → unlink the preview file
+  (`missing_ok`). Every failure path unlinks it too (best effort).
+
+### 12.5 Signals & interrupts
+
+The poller stays in rigen's process group (a terminal Ctrl+C ends it with its default
+handler — its output is best-effort), while `sd-server` runs in its own session so the
+terminal signal cannot kill it out from under the graceful path. rigen's R14 handler
+still governs the outcome: graceful ⇒ let the in-flight POST finish (PEP 475), settle
+(§12.4), stop line + `--json` summary, exit 130; immediate abort (second Ctrl+C,
+`SystemExit`) ⇒ the `finally` cleanup stops the server (`SIGTERM`), so the in-flight
+generation dies with it, the preview is removed, exit 130. Because the installed build
+lacks an interrupt endpoint, an aborted generation is lost — acceptable for a CLI
+stop-gap, and in keeping with lemond mode's "discard the in-flight response" rule (there
+the backend wastes the work; here it is actually stopped). A terminal hangup (SIGHUP)
+is wired to the same cleanup (exit code 130, no message).
+
+### 12.6 Forward compatibility (not implemented in v1)
+
+When lemond ships a newer sd-server pin, the same `--direct-sd` mode can probe
+`GET /sdcpp/v1/capabilities` at startup and, if the jobs API advertises the progress
+object (upstream #2303), switch to threadless `POST /sdcpp/v1/img_gen` +
+`GET /sdcpp/v1/jobs/{id}` polling — gaining interruptible cancellation (#2190) without a
+poller. When lemond itself gains progress passthrough (upstream issue #3121), lemond
+mode regains parity and direct mode remains as the escape hatch. v1 implements neither
+switch; the design merely avoids painting us into a corner.
+
+### 12.7 Host access requirements (invoking user)
+
+Direct mode runs `sd-server` as the invoking user — unlike lemond mode, where the
+service does the GPU work and the client needs no special access. Verified on this
+machine (`pi` ∈ `render` + `lemonade`):
+
+- **`render` group: required.** The GPU device nodes are `root:render 0660`
+  (`/dev/dri/renderD128`, `/dev/kfd`); `/dev/kfd` — the ROCm compute node — has no
+  desktop-session (uaccess) ACL fallback, so group membership is the reliable grant.
+  Without it, HIP init fails and sd-server may fall back to CPU inference silently
+  (~10 s/step vs ~1.6 s/step observed).
+- **Backend cache + model files: world-readable on standard installs**
+  (`/var/cache/lemonade/bin` tree, `/var/cache/huggingface/hub`,
+  `/var/cache/local-models`) — no extra group needed for binary, ROCm runtime, or
+  checkpoint access.
+- **`lemonade` group: optional.** Only `/var/lib/lemonade/config.json` (the
+  `sdcpp.backend` flavor hint) lives behind a `0750 lemonade:lemonade` directory;
+  an unreadable config degrades gracefully to the §12.2 probe order.
+- The models API is plain localhost HTTP — no filesystem access involved.
+
+## 13. Out of scope (v1)
 
 Per spec §10: no img2img/inpaint, no cross-model concurrency, no model management, no
 GUI/config, no streaming. A `--end` stop index and automatic resume (progress file) are
 likewise out of scope — `--start` is always explicit (D9). Temp-file+rename atomicity and
 a cross-model `--concurrency` flag are natural v2 follow-ups.
+
+Direct mode additionally defers (§12.6): the jobs-API transport upgrade for newer
+sd-server builds, running-job cancellation, multi-component recipes, and model switching
+via `/sdapi/v1/options`.

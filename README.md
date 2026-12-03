@@ -26,13 +26,41 @@ printf 'A\nB\nC\n' | ./rigen -m SD-1.5 --count 2 --out ./out
 # Machine-readable NDJSON on stdout (progress stays on stderr).
 ./rigen -m SD-1.5 --count 3 < prompts.txt --json > run.json
 
-# Discover models (via `lemonade list`).
+# Discover models (via the lemond models API).
 ./rigen --list
 ./rigen --list --recipe sd-cpp --json
 
 # Preview the requests without touching the backend.
 ./rigen -p "hello world" -m SD-1.5 --count 2 --dry-run
 ```
+
+### Direct mode (`--direct-sd`) — stop-gap with progress & previews
+
+The default lemond mode returns no per-image progress (a lemond limitation). The
+opt-in `--direct-sd` mode bypasses `lemond` for generation: `rigen` starts the
+**installed** `sd-server` itself (same binary, models and launch environment lemond
+uses — no extra configuration), generates via the sd-cpp SDAPI, and shows per-image
+sampling progress on stderr:
+
+```bash
+# Per-image sampling progress (sampling k/N (pct%)) on stderr.
+./rigen --direct-sd -p "A fox reading a book" -m "Intrepid‑XL‑v8" -o shots
+
+# With --preview: a live <first-image>.preview.jpg lands in --out while the
+# request runs (riview picks it up automatically) and is removed on settle.
+./rigen --direct-sd --preview -m SD-1.5 --count 3 < prompts.txt -o shots
+```
+
+Notes: `lemond` must be running for the read-only model lookup (its generation API is
+not used); execution is model-major (one server instance per model); a first Ctrl+C
+still saves the in-flight image, a second aborts immediately and kills the server;
+the invoking user needs the `render` group (GPU device access — lemond mode has no such
+requirement); preview frames alternate between two buffer files
+(`<image>.preview-1.jpg`/`-2.jpg`) and refresh about every 3 s, because riview only
+displays a file once it has been quiet for its settle window (2 s default) — the
+second buffer keeps a settled frame on display while the other is rewritten.
+Everything else
+(`--start`, `--json`, `--exact`, seeds, `--fmt`) behaves as usual.
 
 ### Filename patterns (`--fmt`)
 
