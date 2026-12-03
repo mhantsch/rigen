@@ -12,6 +12,10 @@ Behavior:
      control file contains FAIL  -> 500
      control file contains SHORT -> return only 1 image even if n > 1
      control file contains DELAY <ms> -> sleep that many ms before responding
+     control file contains SIZE WxH   -> each b64_json is a real W x H PNG with a
+                               deterministic per-pixel color (test --exact crop)
+     control file contains PALETTE    -> with SIZE: palette PNG (color type 3,
+                               uncroppable, test the saved-as-is warning path)
      otherwise              -> 200 with n entries; each b64_json is a real 1x1 PNG
                                whose pixel is a deterministic function of
                                (model, prompt, index) so tests can detect duplicates.
@@ -54,15 +58,56 @@ def _delay_ms(control_path):
     return int(m.group(1)) if m else 0
 
 
-def png1x1(r: int, g: int, b: int) -> bytes:
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return (struct.pack(">I", len(data)) + tag + data
-                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
 
+
+def png1x1(r: int, g: int, b: int) -> bytes:
     ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
     raw = b"\x00" + bytes((r, g, b))
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
-            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"IDAT", zlib.compress(raw)) + _png_chunk(b"IEND", b""))
+
+
+def png_rgb(w: int, h: int, pixel) -> bytes:
+    """w x h 8-bit RGB PNG (filter 0 on every scanline); pixel(x, y) -> (r, g, b).
+
+    Carries a `parameters` tEXt chunk (value 'mock WxH') so tests can assert
+    that text metadata survives ragen's --exact crop.
+    """
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(pixel(x, y))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    text = ("parameters\x00mock %dx%d" % (w, h)).encode("latin-1")
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"tEXt", text)
+            + _png_chunk(b"IDAT", zlib.compress(bytes(raw))) + _png_chunk(b"IEND", b""))
+
+
+def png_palette(w: int, h: int, index, n_colors=16, color=None) -> bytes:
+    """w x h 8-bit palette PNG (color type 3, uncroppable by rigen --exact).
+
+    index(x, y) gives the palette index (mod n_colors); color(i) the RGB entry.
+    """
+    if color is None:
+        color = lambda i: ((i * 11) % 256, (i * 55) % 256, (i * 171) % 256)
+    plte = bytearray()
+    for i in range(n_colors):
+        plte.extend(color(i))
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.append(index(x, y) % n_colors)
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 3, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + _png_chunk(b"IHDR", ihdr)
+            + _png_chunk(b"PLTE", bytes(plte))
+            + _png_chunk(b"IDAT", zlib.compress(bytes(raw)))
+            + _png_chunk(b"IEND", b""))
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -128,14 +173,30 @@ class Handler(BaseHTTPRequestHandler):
         n = max(1, int(body.get("n", 1)))
         if "SHORT" in _control_flags(Handler.control_path):
             n = 1
+        flags = _control_flags(Handler.control_path)
+        size_m = re.search(r"SIZE\s+(\d+)x(\d+)", flags)
+        model_sum = sum(ord(c) for c in str(model))
+        prompt_sum = sum(ord(c) for c in str(prompt))
         data = []
         for i in range(n):
-            r = (10 + 37 * (i + 1) + sum(ord(c) for c in str(model))) % 256
-            g = (20 + 53 * (i + 1) + sum(ord(c) for c in str(prompt))) % 256
-            b = (30 + 71 * (i + 1)) % 256
+            if size_m:
+                sw, sh = int(size_m.group(1)), int(size_m.group(2))
+                if "PALETTE" in flags:
+                    img = png_palette(sw, sh,
+                                      lambda x, y, i=i: x * 7 + y * 13 + i * 37)
+                else:
+                    img = png_rgb(sw, sh, lambda x, y, i=i: (
+                        (10 + 37 * (i + 1) + x * 7 + y * 13 + model_sum) % 256,
+                        (20 + 53 * (i + 1) + x * 11 + y * 5 + prompt_sum) % 256,
+                        (30 + 71 * (i + 1) + x * 3 + y * 17) % 256))
+            else:
+                r = (10 + 37 * (i + 1) + model_sum) % 256
+                g = (20 + 53 * (i + 1) + prompt_sum) % 256
+                b = (30 + 71 * (i + 1)) % 256
+                img = png1x1(r, g, b)
             data.append({
                 "index": i,
-                "b64_json": base64.b64encode(png1x1(r, g, b)).decode("ascii"),
+                "b64_json": base64.b64encode(img).decode("ascii"),
                 "generation_info": {
                     "model": model, "prompt": prompt, "n": n,
                     "seed": body.get("seed"), "steps": body.get("steps"),

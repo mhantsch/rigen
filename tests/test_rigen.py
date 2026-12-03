@@ -37,6 +37,101 @@ def pixel_of(png: bytes) -> tuple:
     return tuple(raw[1:4])
 
 
+def png_decode(png: bytes):
+    """Decode an 8-bit non-interlaced PNG (color type 0/2/3/4/6).
+
+    Returns (width, height, color_type, rows) where rows is a list of bytes,
+    one per scanline, each of length width * bpp.
+    """
+    assert png.startswith(PNG_SIG), "not a PNG"
+    pos, n = 8, len(png)
+    info, idat = None, bytearray()
+    while pos + 8 <= n:
+        (length,) = struct.unpack(">I", png[pos:pos + 4])
+        tag = png[pos + 4:pos + 8]
+        payload = png[pos + 8:pos + 8 + length]
+        if tag == b"IHDR":
+            info = struct.unpack(">IIBBBBB", payload)
+        elif tag == b"IDAT":
+            idat += payload
+        elif tag == b"IEND":
+            break
+        pos += 12 + length
+    width, height, bit_depth, color_type, _c, _f, interlace = info
+    assert bit_depth == 8 and interlace == 0
+    bpp = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[color_type]
+    stride = width * bpp
+    data = zlib.decompress(bytes(idat))
+    rows, prev = [], bytearray(stride)
+    for y in range(height):
+        off = y * (stride + 1)
+        f, cur = data[off], bytearray(data[off + 1:off + 1 + stride])
+        if f == 1:  # Sub
+            for x in range(bpp, stride):
+                cur[x] = (cur[x] + cur[x - bpp]) & 0xFF
+        elif f == 2:  # Up
+            for x in range(stride):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif f == 3:  # Average
+            for x in range(stride):
+                a = cur[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + ((a + prev[x]) >> 1)) & 0xFF
+        elif f == 4:  # Paeth
+            for x in range(stride):
+                a = cur[x - bpp] if x >= bpp else 0
+                b, c = prev[x], prev[x - bpp] if x >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                if pa <= pb and pa <= pc:
+                    pr = a
+                elif pb <= pc:
+                    pr = b
+                else:
+                    pr = c
+                cur[x] = (cur[x] + pr) & 0xFF
+        elif f != 0:  # None
+            raise ValueError(f"unknown filter {f}")
+        rows.append(bytes(cur))
+        prev = cur
+    return width, height, color_type, rows
+
+
+def png_encode_rgb(w: int, h: int, pixel, level=6, texts=None):
+    """Encode a WxH 8-bit RGB PNG, filter 0 on every scanline.
+
+    texts: optional list of (key, value) pairs emitted as tEXt chunks after IHDR.
+    """
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+    raw = bytearray()
+    for y in range(h):
+        raw.append(0)
+        for x in range(w):
+            raw.extend(pixel(x, y))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
+    out = PNG_SIG + chunk(b"IHDR", ihdr)
+    for key, value in (texts or []):
+        out += chunk(b"tEXt", (key + "\x00" + value).encode("latin-1"))
+    return out + chunk(b"IDAT", zlib.compress(bytes(raw), level)) + chunk(b"IEND", b"")
+
+
+def png_texts(png: bytes):
+    """Map tEXt chunk keys -> values for a PNG; stops at IEND."""
+    texts = {}
+    pos, n = 8, len(png)
+    while pos + 8 <= n:
+        (length,) = struct.unpack(">I", png[pos:pos + 4])
+        tag = png[pos + 4:pos + 8]
+        if tag == b"tEXt":
+            key, _, value = png[pos + 8:pos + 8 + length].partition(b"\x00")
+            texts[key.decode("latin-1")] = value.decode("latin-1")
+        elif tag == b"IEND":
+            break
+        pos += 12 + length
+    return texts
+
+
 def dead_port() -> int:
     s = socket.socket()
     s.bind(("127.0.0.1", 0))
@@ -450,7 +545,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.2.0", p.stdout)
+        self.assertIn("rigen 1.3.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
@@ -573,6 +668,73 @@ class RigTestCase(unittest.TestCase):
                          ["1/2 (50%)", "1/2 (50%)", "2/2 (100%)", "2/2 (100%)"])
         self.assertIsNone(toks[0][1])
         self.assertTrue(all(t[1] is not None for t in toks[1:]))
+
+    # -- 19. exact size (R15) -----------------------------------------------------------
+
+    def _mock_pixel(self, x, y, i=0, model="SD-1.5", prompt="A"):
+        return ((10 + 37 * (i + 1) + x * 7 + y * 13 + sum(ord(c) for c in model)) % 256,
+                (20 + 53 * (i + 1) + x * 11 + y * 5 + sum(ord(c) for c in prompt)) % 256,
+                (30 + 71 * (i + 1) + x * 3 + y * 17) % 256)
+
+    def test_exact_crop_center(self):
+        self.control.write_text("SIZE 8x6")
+        p = self.run_rigen("-p", "A", "-m", "SD-1.5", "--size", "6x4", "--exact",
+                           "-o", "out", "--base-url", self.base, "--json")
+        w, h, ct, rows = png_decode((self.outdir / "SD-1.5_0_0.png").read_bytes())
+        self.assertEqual((w, h, ct), (6, 4, 2))
+        for y in range(4):
+            for x in range(6):
+                self.assertEqual(tuple(rows[y][x * 3:x * 3 + 3]),
+                                 self._mock_pixel(x + 1, y + 1),
+                                 "pixel must come from source (x+1, y+1) — center crop")
+        body = json.loads(self.logfile.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(body["size"], "6x4", "size sent verbatim, no client rounding")
+        self.assertIn("(6x4, cropped from 8x6)", p.stderr)
+        texts = png_texts((self.outdir / "SD-1.5_0_0.png").read_bytes())
+        self.assertEqual(texts.get("parameters"), "mock 8x6",
+                         "parameters tEXt chunk must survive the crop verbatim")
+        rec = json.loads(p.stdout.strip().splitlines()[0])
+        self.assertTrue(rec["cropped"])
+
+    def test_exact_passthrough_same_size(self):
+        self.control.write_text("SIZE 6x4")
+        p = self.run_rigen("-p", "A", "-m", "SD-1.5", "--size", "6x4", "--exact",
+                           "-o", "out", "--base-url", self.base, "--json")
+        expected = png_encode_rgb(6, 4, lambda x, y: self._mock_pixel(x, y),
+                                  texts=[("parameters", "mock 6x4")])
+        self.assertEqual((self.outdir / "SD-1.5_0_0.png").read_bytes(), expected,
+                         "exact-size match must pass through byte-identical")
+        self.assertNotIn("cropped from", p.stderr)
+        rec = json.loads(p.stdout.strip().splitlines()[0])
+        self.assertFalse(rec["cropped"])
+
+    def test_exact_too_small_warns_and_saves(self):
+        self.control.write_text("SIZE 8x6")
+        p = self.run_rigen("-p", "A", "-m", "SD-1.5", "--size", "12x12", "--exact",
+                           "-o", "out", "--base-url", self.base)
+        self.assertEqual(p.returncode, 0, "too-small is not a failure")
+        w, h, _, _ = png_decode((self.outdir / "SD-1.5_0_0.png").read_bytes())
+        self.assertEqual((w, h), (8, 6), "saved as-is")
+        self.assertIn("backend returned 8x6, smaller than exact 12x12", p.stderr)
+        self.assertIn("saved as-is", p.stderr)
+
+    def test_exact_uncroppable_warns_and_saves(self):
+        self.control.write_text("SIZE 8x6\nPALETTE")
+        p = self.run_rigen("-p", "A", "-m", "SD-1.5", "--size", "6x4", "--exact",
+                           "-o", "out", "--base-url", self.base, "--json")
+        self.assertEqual(p.returncode, 0, "uncroppable flavor is not a failure")
+        w, h, ct, _ = png_decode((self.outdir / "SD-1.5_0_0.png").read_bytes())
+        self.assertEqual((w, h, ct), (8, 6, 3), "palette PNG saved as-is")
+        self.assertIn("unsupported PNG for --exact", p.stderr)
+        self.assertIn("saved as-is", p.stderr)
+        rec = json.loads(p.stdout.strip().splitlines()[0])
+        self.assertFalse(rec["cropped"])
+
+    def test_exact_requires_size(self):
+        p = self.run_rigen("-p", "A", "-m", "SD-1.5", "--exact",
+                           "-o", "out", "--base-url", self.base, expect_exit=2)
+        self.assertIn("--exact requires --size", p.stderr)
+        self.assertFalse(self.logfile.exists(), "usage error must not hit the backend")
 
 
 if __name__ == "__main__":

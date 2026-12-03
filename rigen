@@ -15,15 +15,17 @@ import math
 import re
 import secrets
 import signal
+import struct
 import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 PROG = "rigen"
 
 # Exit codes (spec §8)
@@ -152,6 +154,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="output directory (created if missing; default: current dir)")
     p.add_argument("-s", "--size", metavar="WxH",
                    help="image size as WIDTHxHEIGHT (default: model native size)")
+    p.add_argument("--exact", action="store_true",
+                   help="crop each returned image to exactly --size (center crop) when the "
+                        "backend returned something larger; too-small or uncroppable images "
+                        "warn and are saved as-is; requires --size")
     p.add_argument("--steps", type=int, metavar="N", help="sampling steps (default: model default)")
     p.add_argument("--cfg", type=float, metavar="F",
                    help="classifier-free guidance scale, cfg_scale (default: model default)")
@@ -203,6 +209,8 @@ def validate_args(args: argparse.Namespace) -> None:
         if not m or int(m.group(1)) < 1 or int(m.group(2)) < 1:
             raise UsageError(
                 f"--size must be WIDTHxHEIGHT with positive dimensions (got {args.size!r})")
+    if args.exact and args.size is None:
+        raise UsageError("--exact requires --size")
     if args.steps is not None and args.steps < 1:
         raise UsageError(f"--steps must be >= 1 (got {args.steps})")
     if args.cfg is not None and not math.isfinite(args.cfg):
@@ -483,11 +491,175 @@ def make_request_body(args: argparse.Namespace, model: str, prompt: str) -> dict
 
 
 # ---------------------------------------------------------------------------
+# Exact-size crop (R15, design §7.5) — stdlib-only PNG decode / re-encode
+# ---------------------------------------------------------------------------
+
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_PNG_BPP = {0: 1, 2: 3, 4: 2, 6: 4}  # 8-bit color type -> bytes per pixel
+
+
+def _iter_png_chunks(raw: bytes):
+    """Yield (tag, payload) per PNG chunk; raises ValueError on bad signature
+    or a truncated chunk."""
+    if not raw.startswith(_PNG_SIG):
+        raise ValueError("not a PNG (bad signature)")
+    pos, n = 8, len(raw)
+    while pos + 8 <= n:
+        (length,) = struct.unpack(">I", raw[pos:pos + 4])
+        tag = raw[pos + 4:pos + 8]
+        if pos + 12 + length > n:
+            raise ValueError(f"truncated {tag.decode('ascii', 'replace')} chunk")
+        yield tag, raw[pos + 8:pos + 8 + length]
+        pos += 12 + length
+
+
+def _png_header_dims(raw: bytes) -> tuple:
+    """(width, height) from the IHDR; raises ValueError if absent. Works even
+    for PNGs the decoder below cannot crop (e.g. palette)."""
+    for tag, payload in _iter_png_chunks(raw):
+        if tag == b"IHDR":
+            return struct.unpack(">II", payload[:8])
+        if tag == b"IEND":
+            break
+    raise ValueError("no IHDR chunk")
+
+
+def _png_decode_croppable(raw: bytes) -> tuple:
+    """Fully decode a croppable PNG (8-bit, non-interlaced, color type 0/2/4/6).
+
+    Returns (width, height, bit_depth, color_type, bpp, rows, carried) where rows
+    is a list of bytes, one per scanline, each length width * bpp, and carried is
+    the raw bytes of every chunk other than IHDR/IDAT/IEND, in original order
+    (rebuilt as length+type+data+CRC — byte-identical to the source chunk).
+    """
+    info = None
+    idat = bytearray()
+    carried = []
+    for tag, payload in _iter_png_chunks(raw):
+        if tag == b"IHDR":
+            info = struct.unpack(">IIBBBBB", payload)
+        elif tag == b"IDAT":
+            idat += payload
+        elif tag != b"IEND":
+            carried.append(_png_chunk(tag, payload))
+    if info is None:
+        raise ValueError("no IHDR chunk")
+    width, height, bit_depth, color_type, _comp, _filt, interlace = info
+    if interlace:
+        raise ValueError("interlaced PNG")
+    if bit_depth != 8:
+        raise ValueError(f"bit depth {bit_depth} (only 8-bit is croppable)")
+    if color_type not in _PNG_BPP:
+        raise ValueError(f"color type {color_type} (only 0/2/4/6 are croppable)")
+    bpp = _PNG_BPP[color_type]
+    stride = width * bpp
+    try:
+        data = zlib.decompress(bytes(idat))
+    except zlib.error as e:
+        raise ValueError(f"corrupt IDAT: {e}")
+    if len(data) < (stride + 1) * height:
+        raise ValueError("compressed pixel data is too short")
+    rows = []
+    prev = bytearray(stride)
+    for y in range(height):
+        off = y * (stride + 1)
+        f = data[off]
+        cur = bytearray(data[off + 1:off + 1 + stride])
+        if f == 1:  # Sub
+            for x in range(bpp, stride):
+                cur[x] = (cur[x] + cur[x - bpp]) & 0xFF
+        elif f == 2:  # Up
+            for x in range(stride):
+                cur[x] = (cur[x] + prev[x]) & 0xFF
+        elif f == 3:  # Average
+            for x in range(stride):
+                a = cur[x - bpp] if x >= bpp else 0
+                cur[x] = (cur[x] + ((a + prev[x]) >> 1)) & 0xFF
+        elif f == 4:  # Paeth
+            for x in range(stride):
+                a = cur[x - bpp] if x >= bpp else 0
+                b = prev[x]
+                c = prev[x - bpp] if x >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                if pa <= pb and pa <= pc:
+                    pr = a
+                elif pb <= pc:
+                    pr = b
+                else:
+                    pr = c
+                cur[x] = (cur[x] + pr) & 0xFF
+        elif f != 0:  # None
+            raise ValueError(f"unknown scanline filter {f}")
+        rows.append(bytes(cur))
+        prev = cur
+    return width, height, bit_depth, color_type, bpp, rows, carried
+
+
+def _png_chunk(tag: bytes, payload: bytes) -> bytes:
+    return (struct.pack(">I", len(payload)) + tag + payload
+            + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+
+def _png_encode(width: int, height: int, bit_depth: int, color_type: int,
+                rows: list, bpp: int, carried: list = None) -> bytes:
+    """Encode decoded rows as a PNG: filter 0 on every scanline, zlib level 6.
+
+    Carried ancillary chunks (non-IHDR/IDAT/IEND) are re-emitted verbatim, in
+    their original order, between IHDR and IDAT.
+    """
+    ihdr = struct.pack(">IIBBBBB", width, height, bit_depth, color_type, 0, 0, 0)
+    out = _PNG_SIG + _png_chunk(b"IHDR", ihdr)
+    for chunk in (carried or []):
+        out += chunk
+    raw = b"".join(b"\x00" + row for row in rows)
+    return (out
+            + _png_chunk(b"IDAT", zlib.compress(raw, 6))
+            + _png_chunk(b"IEND", b""))
+
+
+def _parse_size(size: str) -> tuple:
+    m = re.fullmatch(r"(\d+)x(\d+)", size)
+    return int(m.group(1)), int(m.group(2))
+
+
+def apply_exact_size(raw: bytes, w: int, h: int) -> tuple:
+    """R15 post-generation exact-size step.
+
+    Returns (out_bytes, cropped, warn, src_wh):
+      out_bytes  the bytes to write (original `raw` on the warn paths)
+      cropped    True when a center crop was applied
+      warn       None, or the '<reason>' text for the "— saved as-is" warning
+      src_wh     (Aw, Ah) of the backend image when known, else None
+
+    Too-small and uncroppable images are never failures (spec §5.4).
+    """
+    try:
+        aw, ah = _png_header_dims(raw)
+    except ValueError:
+        return raw, False, "unsupported PNG for --exact (not a PNG)", None
+    if aw < w or ah < h:
+        return raw, False, (f"backend returned {aw}x{ah}, "
+                            f"smaller than exact {w}x{h}"), (aw, ah)
+    try:
+        width, height, bit_depth, color_type, bpp, rows, carried = _png_decode_croppable(raw)
+    except ValueError as e:
+        return raw, False, f"unsupported PNG for --exact ({e})", (aw, ah)
+    if width == w and height == h:
+        return raw, False, None, (aw, ah)
+    x0 = (width - w) // 2
+    y0 = (height - h) // 2
+    kept = [rows[y][x0 * bpp:(x0 + w) * bpp] for y in range(y0, y0 + h)]
+    return (_png_encode(w, h, bit_depth, color_type, kept, bpp, carried),
+            True, None, (aw, ah))
+
+
+# ---------------------------------------------------------------------------
 # Execution
 # ---------------------------------------------------------------------------
 
 def _image_record(model, model_idx, prompt, prompt_idx, batch_idx, image_idx,
-                  file, status, error, generation_info) -> dict:
+                  file, status, error, generation_info, cropped=False) -> dict:
     return {
         "type": "image",
         "model": model,
@@ -500,6 +672,7 @@ def _image_record(model, model_idx, prompt, prompt_idx, batch_idx, image_idx,
         "status": status,
         "error": error,
         "generation_info": generation_info,
+        "cropped": cropped,
     }
 
 
@@ -591,6 +764,8 @@ def run_generation(args: argparse.Namespace, prompts: list, prog: Progress,
                 path = out_dir / filename
                 gen_info = entry.get("generation_info") if isinstance(entry, dict) else None
                 error = None
+                cropped = False
+                size_note = None
                 try:
                     b64 = entry.get("b64_json") if isinstance(entry, dict) else None
                     if not isinstance(b64, str) or not b64:
@@ -598,6 +773,15 @@ def run_generation(args: argparse.Namespace, prompts: list, prog: Progress,
                     raw_bytes = base64.b64decode(b64, validate=True)
                     if not raw_bytes:
                         raise ValueError("decoded image data is empty")
+                    if args.exact:  # R15: exact-size post-processing (spec §5.4)
+                        ew, eh = _parse_size(args.size)
+                        raw_bytes, cropped, warn, src_wh = apply_exact_size(raw_bytes, ew, eh)
+                        if warn is not None:
+                            prog.err(f"[{model}] prompt {prompt_idx} image {batch_idx}: "
+                                     f"WARNING: {warn} — saved as-is")
+                        elif cropped and src_wh is not None:
+                            size_note = (f" ({ew}x{eh}, "
+                                         f"cropped from {src_wh[0]}x{src_wh[1]})")
                     path.write_bytes(raw_bytes)
                 except (ValueError, binascii.Error, OSError) as e:
                     error = f"decode/write failed: {e}"
@@ -605,10 +789,10 @@ def run_generation(args: argparse.Namespace, prompts: list, prog: Progress,
                     succeeded += 1
                     emit(_image_record(model, model_idx, prompt, prompt_idx,
                                        batch_idx, image_counter, str(path),
-                                       "ok", None, gen_info))
+                                       "ok", None, gen_info, cropped))
                     eta = _eta(processed + 1)
                     prog.say(f"{progress_label(processed + 1, total, eta)} "
-                             f"wrote {filename}")
+                             f"wrote {filename}{size_note or ''}")
                 else:
                     failed += 1
                     emit(_image_record(model, model_idx, prompt, prompt_idx,
@@ -638,8 +822,9 @@ def cmd_dry_run(args: argparse.Namespace, prompts: list) -> int:
     n_requests = (len(prompts) - start) * len(args.models)
     total = n_requests * args.count
     window = f", start {start} of {len(prompts)} prompts" if start > 0 else ""
+    exact = f", exact {args.size}" if args.exact else ""
     sys.stdout.write(f"# dry-run: {n_requests} request(s), {total} image(s) planned "
-                     f"(base {args.base_url}{window})\n")
+                     f"(base {args.base_url}{window}{exact})\n")
     for prompt_idx, prompt in enumerate(prompts):
         if prompt_idx < start:
             continue
