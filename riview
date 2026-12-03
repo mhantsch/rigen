@@ -27,7 +27,11 @@ With the window wider than the image the prompt column hugs the image
 (1.8.2 patch). A windowed window resize (drag) reflows the overlay live
 while it is visible (1.8.3). On the
 first displayed load the window fits the image (--fit ratio/exact/off)
-and r re-fits on demand (R24).
+and r re-fits on demand (R24). In live mode, when the displayed version
+is deleted or is being rewritten in place, the last decoded frame is
+held on canvas until it (or a strictly newer file) settles, or the
+hold window (--stable-ms) expires — the settle window is 80 % of
+--stable-ms (R35, rev 1.9).
 
 Specification & design: RIVIEW-SW-SPEC-AND-DESIGN.md (spec §§1–11,
 design §§12–13), rev 1.8.
@@ -51,7 +55,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.8.3"
+VERSION = "1.9.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -530,11 +534,23 @@ def update_observed(obs_map, cands, now_mono, now_wall):
 
 
 def is_settled(obs, now_mono, now_wall, window_s):
-    """Spec §5.3: quiet for the settle window by both observed and mtime age."""
+    """Spec §5.3 (rev 1.9): quiet for the settle window by both observed
+    and mtime age. The settle window is 80 % of --stable-ms; the hold
+    window (R35/§5.11) is the full value — see derive_windows."""
     if obs is None:
         return False
     return ((now_mono - obs.last_change_mono >= window_s)
             and (now_wall - obs.mtime_ns / 1e9 >= window_s))
+
+
+def derive_windows(stable_ms):
+    """Spec §5.3/§5.11 (rev 1.9, D20): --stable-ms sizes both durations —
+    the settle window (display gate) is 80 % of it, the hold window the
+    full value — so a successor published at the instant its predecessor
+    ceases to be settled becomes displayable before the hold expires.
+    Returns (settle_s, hold_s)."""
+    hold_s = max(0.0, stable_ms / 1000.0)
+    return hold_s * 0.8, hold_s
 
 
 class Snapshot:
@@ -1497,10 +1513,22 @@ def _gui_classes():
                 self.dir_abs = args.target_abs or ""
                 self.exts = args.exts
                 self._subtitle = self.dir_abs
-            self.window_s = args.stable_ms / 1000.0
+            # --stable-ms (rev 1.9, D20) sizes both durations: the settle
+            # window (display gate, §5.3) is 80 % of it, the hold window
+            # (R35/§5.11) the full value.
+            self.settle_s, self.hold_s = derive_windows(args.stable_ms)
             self.max_dim = args.max_dim
             self.observer = {}
             self.snapshot = None
+            # Live-mode hold (R35, §5.11): monotonic timestamp of the moment
+            # the displayed version ceased to be a settled candidate; None
+            # when not holding. The held frame is simply self.snapshot —
+            # held by not replacing it (§5.4 dual buffer). hold_done_for is
+            # the identity of the snapshot whose hold already ended (a key-
+            # press or expiry) — the hold never re-arms for that same
+            # displayed version.
+            self.hold_started_mono = None
+            self.hold_done_for = None
             self.failed_versions = set()
             self.current_gen = 0
             # Manual navigation (R23, §5.5): pinned_path is the chosen file
@@ -1791,7 +1819,7 @@ def _gui_classes():
                 update_observed(self.observer, cands, now_mono, now_wall)
                 settled = [c for c in cands
                            if is_settled(self.observer.get(c[0]), now_mono,
-                                         now_wall, self.window_s)]
+                                         now_wall, self.settle_s)]
                 args = getattr(self, "args", None)
                 if (args is not None and args.cycle and settled):
                     # --cycle (R29): the first displayed image is the
@@ -1922,7 +1950,54 @@ def _gui_classes():
                 return
             settled = [c for c in cands
                        if is_settled(self.observer[c[0]], now_mono, now_wall,
-                                     self.window_s)]
+                                     self.settle_s)]
+            # Live-mode hold (R35, §5.11): while the displayed version is not
+            # a settled candidate (deleted/renamed away, or an in-place
+            # rewrite still settling), keep the last decoded frame on canvas
+            # — never switching to an older settled candidate — until the
+            # same path settles again (restoration / R4 reload), a strictly
+            # newer candidate settles (the successor case), or the hold
+            # window expires (fall back to the previous behavior below).
+            # Checks are replacement-first: a successor that settles exactly
+            # at expiry is still taken (the settle window is 80 % of the
+            # hold window, §5.3).
+            cand_map = {c[0]: c for c in cands}
+            held = self.snapshot
+            trigger = False
+            if held is not None:
+                cur = cand_map.get(held.path)
+                if cur is None:
+                    trigger = True  # displayed file gone (deleted/renamed)
+                elif ((cur[1], cur[2]) != (held.mtime_ns, held.size)
+                      and not is_settled(self.observer[held.path], now_mono,
+                                         now_wall, self.settle_s)):
+                    trigger = True  # rewrite still settling
+            identity = None
+            if trigger:
+                identity = (held.path, held.mtime_ns, held.size)
+                if self.hold_done_for == identity:
+                    trigger = False  # a hold for this display already ended
+            if not trigger:
+                self.hold_started_mono = None
+            elif self.hold_started_mono is None:
+                self.hold_started_mono = now_mono  # hold begins
+            if self.hold_started_mono is not None:
+                replaced = False
+                for path, mtime_ns, size in settled:
+                    if path == held.path:
+                        replaced = True  # settled again: restoration / R4
+                        break
+                    if mtime_ns > held.mtime_ns:
+                        replaced = True  # strictly newer successor settled
+                        break
+                if replaced:
+                    self.hold_started_mono = None  # hold ends: select below
+                    self.hold_done_for = identity
+                elif now_mono - self.hold_started_mono < self.hold_s:
+                    return  # hold: keep the last decoded frame (§5.11)
+                # else: hold expired → fall through to the previous behavior
+                self.hold_started_mono = None
+                self.hold_done_for = identity
             best = pick_best(settled, self.snapshot)
             if best is None:
                 self.show_waiting(None)
@@ -1939,6 +2014,7 @@ def _gui_classes():
         def _rescan_pinned(self, cands, now_mono, now_wall):
             """Manual-mode rescan (R23, §5.5): the display is pinned to
             self.pinned_path; live following (R1/R3) is suspended."""
+            self.hold_started_mono = None  # hold is live-mode state (R35)
             pinned = self.pinned_path
             if pinned not in [c[0] for c in cands]:
                 # Pin lost → image-gone state. The pin PERSISTS: the file
@@ -1952,7 +2028,7 @@ def _gui_classes():
                     and obs.mtime_ns == self.snapshot.mtime_ns
                     and obs.size == self.snapshot.size):
                 return  # already showing this exact pinned version
-            if not is_settled(obs, now_mono, now_wall, self.window_s):
+            if not is_settled(obs, now_mono, now_wall, self.settle_s):
                 # A new version is still settling (or the just-reappeared
                 # file): hold the current display / message (R4/R6).
                 return
@@ -1970,9 +2046,10 @@ def _gui_classes():
             image-gone state while cycling). The first display (armed
             `c` / `--cycle`, snapshot None) selects the first slide and
             starts the in-progress interval at the display."""
+            self.hold_started_mono = None  # hold is live-mode state (R35)
             settled = [c for c in cands
                        if is_settled(self.observer[c[0]], now_mono, now_wall,
-                                     self.window_s)]
+                                     self.settle_s)]
             ordered = order_cands(settled)
             if not ordered:
                 if self.snapshot is None and not self.image_gone:
@@ -1986,7 +2063,7 @@ def _gui_classes():
                 if (obs.mtime_ns, obs.size) == (self.snapshot.mtime_ns,
                                                 self.snapshot.size):
                     return
-                if not is_settled(obs, now_mono, now_wall, self.window_s):
+                if not is_settled(obs, now_mono, now_wall, self.settle_s):
                     return  # new version still settling: hold (R4)
                 self._cycle_request(path)  # in-place update settled (R4)
                 return
@@ -2350,7 +2427,7 @@ def _gui_classes():
             update_observed(self.observer, cands, now, now_wall)
             settled = [c for c in cands
                        if is_settled(self.observer[c[0]], now, now_wall,
-                                     self.window_s)]
+                                     self.settle_s)]
             ordered = order_cands(settled)
             if not ordered:
                 if self.snapshot is None and not self.image_gone:
@@ -2500,6 +2577,9 @@ def _gui_classes():
             size = obs.size if obs else 0
             self.snapshot = Snapshot(path, mtime, size,
                                      pixbuf.get_width(), pixbuf.get_height())
+            # A new display ends any hold (R35) and re-arms it for this file.
+            self.hold_started_mono = None
+            self.hold_done_for = None
             self.image_gone = False
             _dbg(f"image displayed: {os.path.basename(path)} "
                  f"{pixbuf.get_width()}x{pixbuf.get_height()}")
@@ -2721,7 +2801,7 @@ def _gui_classes():
             update_observed(self.observer, cands, now_mono, now_wall)
             settled = [c for c in cands
                        if is_settled(self.observer.get(c[0]), now_mono,
-                                     now_wall, self.window_s)]
+                                     now_wall, self.settle_s)]
             ordered = order_cands(settled)
             cur = (self.pinned_path if self.pinned_path is not None
                    else (self.snapshot.path if self.snapshot else None))
@@ -2766,13 +2846,12 @@ def _gui_classes():
             update_observed(self.observer, cands, now_mono, now_wall)
             settled = [c for c in cands
                        if is_settled(self.observer.get(c[0]), now_mono,
-                                     now_wall, self.window_s)]
+                                     now_wall, self.settle_s)]
             ordered = order_cands(settled)
             cur = (self.pinned_path if self.pinned_path is not None
                    else (self.snapshot.path if self.snapshot else None))
             if cur is None:
                 return  # waiting state: nothing displayed, nothing to pin
-            target = None
             if ordered:
                 target = ordered[0][0] if which == "newest" \
                     else ordered[-1][0]
@@ -2812,14 +2891,29 @@ def _gui_classes():
 
         def _back_to_newest(self):
             """n: back to live mode — the newest settled image (R23, §5.5);
-            also exits the image-gone state. No-op when already in live
-            mode (and in the idle state, R22, where a pin can never
-            exist). A file target (R21, rev 1.7.4) exits to the newest
+            also exits the image-gone state. During a live hold (R35, §5.11)
+            it ends the hold and selects the newest settled candidate now,
+            even if older than the held frame. No-op when already in live
+            mode without a hold (and in the idle state, R22, where a pin can
+            never exist). A file target (R21, rev 1.7.4) exits to the newest
             like any manual selection. Returns whether live mode was
             actually resumed (R30 feedback)."""
             if self.pinned_path is None and not self.image_gone:
-                return False
+                if self.hold_started_mono is None:
+                    return False
+                # R35/§5.11: n during a hold ends it and selects the newest
+                # settled candidate now. The hold must not re-arm for the
+                # same displayed version (hold_done_for).
+                self.hold_started_mono = None
+                self.hold_done_for = ((self.snapshot.path,
+                                       self.snapshot.mtime_ns,
+                                       self.snapshot.size)
+                                      if self.snapshot else None)
+                if self.watcher is not None:
+                    self.watcher.schedule_rescan(0)
+                return True
             self.pinned_path = None
+            self.hold_started_mono = None  # n ends the hold (R35/§5.11)
             if self.watcher is not None:
                 self.watcher.schedule_rescan(0)  # select the newest now
             return True
