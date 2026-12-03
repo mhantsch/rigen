@@ -1,8 +1,8 @@
 # rigen — Software Design (v1)
 
-**Status:** Implemented — `rigen` 1.2.0
-**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.2)
-**Rev:** 1.2 (tracks spec rev 1.1 seed policy — §6.2/§7.2/§11 — and rev 1.2 interrupt handling — §4.3/§9.3/§11; version-agreement policy per the spec's revision-history note)
+**Status:** Implemented — `rigen` 1.3.0
+**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.3)
+**Rev:** 1.3 (tracks spec rev 1.2 interrupt handling — §4.3/§9.3/§11 — and rev 1.3 exact size — D11/§7.5/§9.2/§11; version-agreement policy per the spec's revision-history note)
 **Companion:** single-file implementation `./rigen` (Python 3.10+, stdlib only), tests in `tests/`
 
 ---
@@ -26,6 +26,7 @@ Decisions confirmed with the spec owner (deltas vs. the draft spec, all applied)
 | D8 | `--start` is **0-based** and all indices keep **full-list positions**: the run window is `prompts[start:]`, but `prompt_idx`/`{prompt}` continue from S and the `image_idx` sequence starts at `S × #models × count` (skipped prompts reserve their slots). | Filenames of a resumed run are identical to an uninterrupted run's — no collisions, no clobbering of already-written files — and the next resume index reads straight off the `--json` records (last fully completed `prompt_idx` + 1) with no off-by-one translation. |
 | D9 | No persistent resume state: `--start` is always supplied explicitly by the user or a wrapper script; the NDJSON summary record gains a `start` field so scripts can log the run window. | Keeps the "no state/config files" goal (spec §3.1/§10); the JSON stream is already the natural, auditable progress source. |
 | D10 | `--quiet --verbose` still prints the prompt text: `say_wrapped` deliberately does **not** check `quiet`, so `--quiet` hides the progress lines while `--verbose` prompts remain visible. | Intended use: keep the console free of progress chatter, but still see which prompt is being generated. |
+| D11 | `--exact` is purely **post-generation**: `size` is sent to the backend exactly as the user typed it (no `ceil64` padding in `rigen`); if the returned image is larger on both edges it is center‑cropped to the requested size, if it is too small on either edge — or in an uncroppable PNG flavor — the image is saved as‑is with a warning (not a failure). | Keeps `rigen` backend‑agnostic (each backend's alignment policy applies to the request; the crop guarantees the *file* size), and a size‑clamping backend degrades gracefully instead of failing the run. The crop's re‑encode preserves the source's non‑pixel chunks (e.g. sd‑cpp's `parameters` `tEXt`) verbatim, so prompt/metadata views such as `riview`'s `i` keep working on cropped files. |
 
 ---
 
@@ -268,7 +269,52 @@ verbatim (backend randomiser). One request per (prompt, model) pair with `n = --
 `base64.b64decode` → bytes written atomically-enough via `open(path, "wb")` (v1: plain
 write, no temp+rename — single process, no concurrent writers per spec §3.1). The out dir
 is created (`mkdir -p` semantics) before any write. Write failure ⇒ that image failed
-(OSError), run continues, exit 4 overall.
+(OSError), run continues, exit 4 overall. With `--exact`, the (possibly cropped) bytes are
+what get written (§7.5).
+
+### 7.5 Exact‑size crop (`--exact`, R15)
+
+Runs only when `--exact` is set (validated to require `--size`, §4.2). After each image's
+bytes are decoded (before writing):
+
+- Parse the PNG header: `width`/`height` at bytes 16–23 of `IHDR`; also grab the bit depth
+  (byte 24) and color type (byte 25), and the interlace method (byte 28) from `IHDR`.
+- **Crop decision** (per spec §5.4):
+  - `Aw == W and Ah == H` → write as‑is (`cropped: false`);
+  - `Aw ≥ W and Ah ≥ H` → center crop: `x0 = (Aw−W)//2`, `y0 = (Ah−H)//2`, keep
+    `[x0, x0+W) × [y0, y0+H)` (`cropped: true`); progress line gains
+    `(WxH, cropped from AwxH)`;
+  - else — either edge < requested, **or** the PNG is uncroppable (unsupported flavor
+    per the decode rules below) → **warning** on stderr via the error channel (never
+    `--quiet`‑suppressed):
+    `[model] prompt P image B: WARNING: <reason> — saved as‑is`, where `<reason>` is
+    `backend returned AwxH, smaller than exact WxH` or
+    `unsupported PNG for --exact (<detail>)`; write as‑is, `cropped: false`, **not**
+    a failure. Croppability is only checked when a crop is actually needed, so an
+    uncroppable PNG that is already exactly WxH still passes through untouched.
+- **Decode for cropping** — stdlib only (`struct` + `zlib` + `binascii`), 8‑bit, non‑
+  interlaced, color types 0/2/4/6:
+  1. verify `\x89PNG\r\n\x1a\n` signature and walk chunks; anything else (16‑bit, palette,
+     interlaced, truncated) is **uncroppable** → warning path above (save as‑is), never a
+     failure. The walk also collects every chunk other than `IHDR`/`IDAT`/`IEND` verbatim
+     (raw bytes + CRC) so the re‑encode can re‑emit them (step 3);
+  2. `zlib.decompress` `IDAT` (concatenated if multiple), then unfilter scanlines
+     (None/Sub/Up/Average/Paeth; bpp = bytes per complete pixel: 1/2/3/4 for the color
+     types above);
+  3. keep the center rows/columns, re‑encode: `IHDR` (dimensions replaced; bit depth,
+     color type and interlace method unchanged), then the collected non‑`IHDR`/`IDAT`/
+     `IEND` chunks **verbatim** (raw bytes + CRC, original relative order), then a single
+     new `IDAT` (scanlines filter type 0, zlib level 6), then `IEND`. Carried chunks stay
+     valid because bit depth and color type are unchanged and none of them encodes
+     dimensions; this is what keeps sd‑cpp's `parameters` `tEXt` chunk (prompt, seed,
+     settings) readable by `riview`'s `i` info view after a crop. Only pixels and
+     dimensions change.
+- Cost: ~1–3 s per image at 1408×768 in pure Python (unfiltering is the hot part);
+  scales with pixel count. Accepted in v1 (the backend already spent seconds–minutes on
+  the same image).
+- `--json`: the per‑image record carries `"cropped": true|false` (see §9.2).
+- `--dry-run` (§10): request blocks unchanged (`size` verbatim); the header line gains
+  `, exact WxH`.
 
 ---
 
@@ -364,10 +410,12 @@ visible. Errors are never suppressed.
 Per image (planned-image granularity; `batch_idx`/`image_idx` null on whole-batch failure):
 
 ```json
-{"type":"image","model":"SD-1.5","model_idx":0,"prompt":"…","prompt_idx":0,"batch_idx":0,"image_idx":0,"file":"/abs/out/SD-1.5_0_0.png","status":"ok","error":null,"generation_info":{"seed":42}}
+{"type":"image","model":"SD-1.5","model_idx":0,"prompt":"…","prompt_idx":0,"batch_idx":0,"image_idx":0,"file":"/abs/out/SD-1.5_0_0.png","status":"ok","error":null,"generation_info":{"seed":42},"cropped":false}
 ```
 
-`file` is the absolute path; `generation_info` is `null` when absent. Final summary:
+`file` is the absolute path; `generation_info` is `null` when absent; `cropped` is
+`true` only when `--exact` actually cropped the image (§7.5) — `false` when the flag is
+off or no crop was needed (incl. the too‑small saved‑as‑is case). Final summary:
 
 ```json
 {"type":"summary","planned":12,"succeeded":12,"failed":0,"start":0,"out_dir":"/abs/out","exit_code":0}
@@ -464,6 +512,12 @@ carries the run window instead of a bare base URL:
     counts and that dry-run made none.
   - control flag: `DELAY <ms>` — the next generations request sleeps that many ms before
     responding (interrupt tests, spec §11 cases 17–18).
+  - control flag: `SIZE WxH` — the generations response is a real W×H PNG with
+    deterministic per‑pixel colors (exact‑size tests, spec §11 cases 19–20). The RGB
+    variant also carries a `tEXt` chunk (key `parameters`, value `mock WxH`, e.g.
+    `mock 8x6`) so tests can assert the chunk survives cropping verbatim.
+  - control flag: `PALETTE` — with `SIZE`, the PNG is encoded with color type 3 (palette)
+    instead of RGB, to exercise the uncroppable‑flavor path.
 
 `tests/fake_lemonade` — executable Python script printing a canned `lemonade list`
 table (Local section incl. `SD-1.5`, `AmazingRender‑XL‑v14` with U+2011, a `llamacpp` model, and
@@ -512,6 +566,17 @@ an "Available for Download" section that must be ignored).
     well before the 3 s delay elapses, no file, stderr shows M2, no `--json` summary.
     SIGINT between requests (no `DELAY`, none in flight) → the next request never starts,
     exit 130.
+19. Exact size (R15, §7.5): with the mock's `SIZE 8x6` control, `--size 6x4 --exact` →
+    file is exactly 6×4 with the mock's center 6×4 pixels (decoded and compared); request
+    log shows `"size": "6x4"` verbatim; progress line mentions the crop; the cropped file
+    carries the mock's `parameters` `tEXt` chunk verbatim; `--json` record has
+    `"cropped": true`. Matching size (`--size 8x6 --exact`, `SIZE 8x6`) → byte‑
+    identical pass‑through, `"cropped": false`. Too small (`--size 12x12 --exact`,
+    `SIZE 8x6`) → exit 0, 8×6 file as‑is, “smaller than exact” warning on stderr, no
+    failure. `--exact` without `--size` → exit 2 before any network activity.
+    Uncroppable flavor: `SIZE 8x6 PALETTE` with `--size 6x4 --exact` → exit 0, file
+    byte‑identical to the palette PNG (color type 3 preserved), stderr shows the
+    “unsupported PNG” warning, no failure.
 
 Plus a live smoke test (manual): `./rigen --list` and one real 1-image generation against
 the running local `lemond` into a scratch dir.
