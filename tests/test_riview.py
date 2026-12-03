@@ -333,7 +333,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.8.3", r.stdout)
+        self.assertIn("riview 1.9.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -963,7 +963,12 @@ def make_fake_window(Window, **kw):
     w._pin_first_display = False  # file target (rev 1.7.4, R21)
     w.image_gone = False
     w.current_gen = 0
-    w.window_s = WINDOW
+    # --stable-ms (rev 1.9, D20) sizes both durations (§5.3): the settle
+    # window (display gate) is 80 % of it, the hold window (R35/§5.11) the
+    # full value. Override via kw in tests that need other values.
+    w.settle_s, w.hold_s = riview.derive_windows(riview.DEFAULT_STABLE_MS)
+    w.hold_started_mono = None  # live-mode hold (R35, rev 1.9)
+    w.hold_done_for = None      # identity of the snapshot whose hold ended
     w.mode = "dir"
     w.decoder = _FakeDecoder()
     w.watcher = _FakeWatcher()
@@ -1316,6 +1321,158 @@ class TestPinRescan(unittest.TestCase):
                              [(1, os.path.join(d, "c.png"))])
         finally:
             shutil.rmtree(d, ignore_errors=True)
+
+
+class TestLiveHold(unittest.TestCase):
+    """Spec §5.11 / §11 cases 44–48 (rev 1.9): the live-mode hold (R35),
+    driven against the real RiviewWindow.on_rescan with real files and
+    fake-clock-free state overrides (hold_s/settle_s set per test)."""
+
+    P_OLD = "older.png"    # decoy: older settled candidate
+    P_IMG = "img.png"      # the displayed (held) file
+    P_NEW = "next.png"     # the successor
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="riview-hold-")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _path(self, name):
+        return os.path.join(self.d, name)
+
+    def _win(self, **kw):
+        return make_fake_window(self.Window, dir_abs=self.d, **kw)
+
+    def _settled_preview(self, w):
+        """Displayed preview file (settled: old mtime) + older decoy.
+        The snapshot is built from the file's actual stat values — float
+        second→ns rounding would otherwise mismatch the scanned mtime."""
+        now = time.time()
+        write(self._path(self.P_OLD), mtime=now - 600)
+        write(self._path(self.P_IMG), mtime=now - 600)
+        st = os.stat(self._path(self.P_IMG))
+        w.snapshot = snap(self._path(self.P_IMG), st.st_mtime_ns, st.st_size)
+
+    # -- 44. seamless successor -------------------------------------------------
+
+    def test_hold_seamless_successor(self):
+        w = self._win()
+        self._settled_preview(w)
+        w.on_rescan()                       # already displaying the newest settled
+        self.assertEqual(w.decoder.requests, [])
+        # rigen's settle boundary: preview deleted, successor written now
+        os.remove(self._path(self.P_IMG))
+        write(self._path(self.P_NEW), mtime=time.time())   # fresh: unsettled
+        w.on_rescan()                       # hold: keep the last frame
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.snapshot.path, self._path(self.P_IMG))
+        # the successor settles (mtime ages past the settle window):
+        os.utime(self._path(self.P_NEW), (time.time() - 3, time.time() - 3))
+        w.on_rescan()                       # rescan observes the change
+        self.assertEqual(w.decoder.requests, [])   # still settling (dual clock)
+        time.sleep(1.7)                     # observed quiet ≥ settle window
+        w.on_rescan()
+        self.assertEqual([r[1] for r in w.decoder.requests],
+                         [self._path(self.P_NEW)])
+        self.assertNotIn(self._path(self.P_OLD),
+                         [r[1] for r in w.decoder.requests],
+                         "must never fall back to the older decoy")
+
+    # -- 45. hold expiry → waiting ------------------------------------------------
+
+    def test_hold_expires_to_waiting(self):
+        write(self._path(self.P_IMG), mtime=time.time() - 600)
+        w = self._win(snapshot=snap(self._path(self.P_IMG),
+                                    int((time.time() - 600) * 1e9), 5),
+                      hold_s=0.0)           # hold window 0: expires at once
+        os.remove(self._path(self.P_IMG))
+        w.on_rescan()
+        self.assertIsNone(w.snapshot)        # waiting state (R8)
+        self.assertEqual(w.decoder.requests, [])
+
+    # -- 46. no backward jump during hold ------------------------------------------
+
+    def test_hold_no_backward_jump(self):
+        w = self._win(hold_s=100.0)          # hold never expires in this test
+        self._settled_preview(w)
+        os.remove(self._path(self.P_IMG))
+        w.on_rescan()                        # hold: decoy must not take over
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.snapshot.path, self._path(self.P_IMG))
+        w.on_rescan()                        # still holding
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.snapshot.path, self._path(self.P_IMG))
+
+    # -- 46b. expiry falls back to the newest settled other -------------------------
+
+    def test_hold_expiry_falls_back(self):
+        w = self._win(hold_s=0.0)
+        self._settled_preview(w)
+        os.remove(self._path(self.P_IMG))
+        w.on_rescan()                        # expire → newest settled other
+        self.assertEqual([r[1] for r in w.decoder.requests],
+                         [self._path(self.P_OLD)])
+
+    # -- 47. keypress during hold ---------------------------------------------------
+
+    def test_hold_keypress_n_jumps_to_newest_settled(self):
+        w = self._win(hold_s=100.0)
+        self._settled_preview(w)
+        os.remove(self._path(self.P_IMG))
+        w.on_rescan()                        # holding
+        w._back_to_newest()                  # n: schedules a rescan
+        w.on_rescan()                        # newest settled other displays
+        self.assertEqual([r[1] for r in w.decoder.requests],
+                         [self._path(self.P_OLD)])
+        # the hold was ended, not re-armed for the same displayed version:
+        self.assertIsNone(w.hold_started_mono)
+        self.assertEqual(w.hold_done_for,
+                         (self._path(self.P_IMG),
+                          w.snapshot.mtime_ns, w.snapshot.size))
+
+    def test_hold_keypress_p_pins_gone_file(self):
+        w = self._win(hold_s=100.0)
+        self._settled_preview(w)
+        os.remove(self._path(self.P_IMG))
+        w.on_rescan()                        # holding the deleted file's frame
+        w._pause()                           # p: pin the displayed image
+        self.assertEqual(w.pinned_path, self._path(self.P_IMG))
+        w.on_rescan()                        # pinned file gone → image-gone (R23)
+        self.assertTrue(w.image_gone)
+
+    # -- 48. in-place rewrite hold + derivation --------------------------------------
+
+    def test_hold_inplace_rewrite(self):
+        img = self._path(self.P_IMG)
+        write(img, mtime=time.time() - 600)
+        st = os.stat(img)
+        w = self._win(snapshot=snap(img, st.st_mtime_ns, st.st_size),
+                      hold_s=100.0)
+        write(img, mtime=time.time())        # in-place rewrite: unsettled
+        w.on_rescan()                        # hold: old frame stays, no reload
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.snapshot.size, st.st_size)
+        os.utime(img, (time.time() - 3, time.time() - 3))   # rewrite settles
+        w.on_rescan()                        # rescan observes the change
+        self.assertEqual(w.decoder.requests, [])   # still settling (dual clock)
+        time.sleep(1.7)                      # observed quiet ≥ settle window
+        w.on_rescan()
+        self.assertEqual([r[1] for r in w.decoder.requests], [img])  # R4 reload
+
+    def test_derive_windows_80_percent(self):
+        self.assertEqual(riview.derive_windows(2000), (1.6, 2.0))
+        self.assertEqual(riview.derive_windows(1000), (0.8, 1.0))
+        self.assertEqual(riview.derive_windows(0), (0.0, 0.0))
 
 
 class TestManualNavKeys(unittest.TestCase):

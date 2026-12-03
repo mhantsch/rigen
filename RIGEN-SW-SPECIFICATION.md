@@ -91,7 +91,8 @@ of the list and processes the rest, with filenames identical to those of an unin
 | R15 | Exact‑size output: `--exact` (requires `--size WxH`) center‑crops each returned image to exactly WxH when the backend returned a larger, croppable image; when the backend returned an image too small on either edge, or in an uncroppable PNG flavor, a warning is printed and the image is saved as‑is. The request body is **not** modified — `size` is sent exactly as the user specified it (§5.4). |
 | R16 | Direct mode (`--direct-sd`): instead of calling `lemond`, `rigen` starts the installed `sd-server` binary for each requested model, sends generation requests via the sd-cpp SDAPI, and stops the server at the end of the run (§6.6–6.9). Models are resolved read-only from lemond's model records (`GET {base-url}/api/v1/models`), covering both lemonade-supplied models (e.g. `SD-Turbo`, `SDXL-Base-1.0`, `SD-1.5`) and user-installed ones; models that are missing, not of recipe `sd-cpp`, not downloaded, or multi-component count as that model failing (§7.3). Exit codes are unchanged (§8). |
 | R17 | In direct mode, while a generation request is in flight, sampling progress is reported on stderr as `sampling <step>/<steps> (<pct>%)` under the usual `[x/y (z%)]` prefix, derived from polling the A1111 progress endpoint of the running `sd-server` (§6.10). Suppressed by `--quiet` like all progress. |
-| R18 | `--preview` (direct mode only): while a request is in flight, the latest sampling preview frames are written to **two alternating double-buffer files**, `<out>/<first-image-name>.preview-1.jpg` / `.preview-2.jpg`, at most once per 3 s (first frame immediately) — riview only displays files quiet for its settle window (`--stable-ms`, default 2 s), and with two buffers one of them is always settled, so the display never regresses to older stable files while a frame is being rewritten; **both** buffers are removed when the request settles — after the final image is written, and also on failure/abort (§6.10). |
+| R18 | `--preview` (direct mode only): while a request is in flight, the latest sampling preview frames are written to **two alternating double-buffer files**, `<out>/<first-image-name>.preview-1.jpg` / `.preview-2.jpg`, at most once per 3 s (first frame immediately) — riview only displays files quiet for its settle window (`--stable-ms`, default 2 s), and with two buffers one of them is always settled, so the display never regresses to older stable files while a frame is being rewritten; **both** buffers are removed when the request settles — after the final image is written, and also on failure/abort (§6.10). **The double buffer is provisional** — deprecated once
+  riview's live-mode hold ships (riview rev 1.9, R35 there); see §6.10. |
 
 ### 3.1 Non‑functional
 
@@ -570,6 +571,17 @@ custom `riview --stable-ms` above 3 s delays preview display further. When the r
 settles, the parent stops the poller **before** writing the final image files and then
 removes **both** preview buffers; they are likewise removed on a failed request and on
 both interrupt paths (best-effort unlink), so no stale preview can outlive its request.
+
+**Deprecation note (double buffer).** The two-buffer scheme is a **compatibility measure**
+for riview builds without the live-mode hold (riview rev 1.9, R35 there): with that riview,
+a **single** preview file rewritten at the same 3 s cadence displays just as smoothly — the
+hold keeps the last frame on canvas while each rewrite settles, and (with riview 1.9's
+derivation) the settle window is 80 % of `--stable-ms`, so the end-of-run boundary described
+above also disappears. The double buffer will be **removed in a future rigen revision** once
+riview 1.9 is the deployment baseline; the preview then reverts to a single
+`<first-image-name>.preview.jpg`. Until then both buffers are written and removed exactly as
+described above, and the "custom `--stable-ms` above 3 s" note scales accordingly (the
+effective display gate is 80 % of that value under riview 1.9).
 (At that boundary riview may briefly show the previous stable image or its waiting
 screen while the just-written final image settles itself — up to `--stable-ms`;
 cosmetic and auto-recovering.) Preview writes are silent — filesystem only, no NDJSON
