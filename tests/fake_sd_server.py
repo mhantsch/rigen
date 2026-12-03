@@ -15,7 +15,8 @@ Endpoints:
         "job_no": 0, "job_count": batch_size}, "current_image": <jpeg b64 | null>}
        The ramp is derived from elapsed time of the in-flight request; STEPS N
        sets N (default 25). PREVIEW 1 serves a tiny deterministic JPEG whose
-       content changes with the step (so tests can see the overwrite).
+       content changes with the step; STATICPREVIEW 1 serves the SAME frame
+       every time (tests the poller's identical-frame skip).
   POST /sdapi/v1/txt2img -> validates the body (prompt required; steps/cfg_scale/
        width/height/seed/batch_size echoed into "parameters"), then:
        control FAIL -> 500 {"error": ...}; DELAY <ms> -> sleep before responding;
@@ -134,7 +135,8 @@ class Handler(BaseHTTPRequestHandler):
             if not skip and frac > 0:
                 flags = _control_flags(Handler.control_path)
                 if "PREVIEW" in flags:
-                    current = base64.b64encode(preview_jpeg(step)).decode("ascii")
+                    frame_step = 0 if "STATICPREVIEW" in flags else step
+                    current = base64.b64encode(preview_jpeg(frame_step)).decode("ascii")
             doc = {"progress": frac,
                    "state": {"sampling_step": step, "sampling_steps": steps,
                              "job_no": 0, "job_count": batch,
