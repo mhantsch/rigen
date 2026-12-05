@@ -12,18 +12,23 @@ Endpoints:
   GET  /            -> 200 (readiness)
   GET  /sdapi/v1/progress -> live progress while a generation is delayed:
        {"progress": <0..1>, "state": {"sampling_step": k, "sampling_steps": N,
-        "job_no": 0, "job_count": batch_size}, "current_image": <jpeg b64 | null>}
-       The ramp is derived from elapsed time of the in-flight request; STEPS N
-       sets N (default 25). PREVIEW 1 serves a tiny deterministic JPEG whose
-       content changes with the step; STATICPREVIEW 1 serves the SAME frame
-       every time (tests the poller's identical-frame skip).
+        "job_no": j, "job_count": batch_size}, "current_image": <jpeg b64 | null>}
+       The ramp is derived from elapsed time of the in-flight request and is
+       STEP-QUANTIZED like the real server: `progress` = completed_steps/steps
+       (frozen between steps), `sampling_step` = the step being worked on.
+       STEPS N sets N (default 25). With batch_size B the delay is split into B
+       sequential jobs (job_no advances, per-job progress restarts). PREVIEW 1
+       serves a tiny deterministic JPEG whose content changes with the step;
+       STATICPREVIEW 1 serves the SAME frame every time (tests the poller's
+       identical-frame skip).
   POST /sdapi/v1/txt2img -> validates the body (prompt required; steps/cfg_scale/
        width/height/seed/batch_size echoed into "parameters"), then:
        control FAIL -> 500 {"error": ...}; DELAY <ms> -> sleep before responding;
        responds 200 {"images": [<b64 PNG> * batch_size], "parameters": <echo>}
        with 1x1 PNGs distinct per (checkpoint, prompt, index) like mock_lemond.
 
-Control file flags (re-read per request): DELAY <ms>, STEPS <N>, PREVIEW 1, FAIL.
+Control file flags (re-read per request): DELAY <ms>, STEPS <N>, SLOWAT <k> SLOWX <m>
+(steps after the k-th take m times longer; the job still spans DELAY), PREVIEW 1, FAIL.
 """
 
 import base64
@@ -79,13 +84,17 @@ class GenerationState:
         self.delay_s = 0.0
         self.steps = 25
         self.batch = 1
+        self.slowat = 0
+        self.slowx = 1.0
 
-    def begin(self, delay_s, steps, batch):
+    def begin(self, delay_s, steps, batch, slowat=0, slowx=1.0):
         with self.lock:
             self.started_at = time.monotonic()
             self.delay_s = max(delay_s, 0.001)
             self.steps = max(int(steps or 25), 1)
             self.batch = max(int(batch or 1), 1)
+            self.slowat = max(int(slowat or 0), 0)
+            self.slowx = max(float(slowx or 1.0), 1.0)
 
     def end(self):
         with self.lock:
@@ -94,11 +103,34 @@ class GenerationState:
     def snapshot(self):
         with self.lock:
             if self.started_at is None:
-                return 0, 0, 0, 0
-            frac = min(1.0, (time.monotonic() - self.started_at) / self.delay_s)
+                return 0.0, 0, 0, 1, 0
+            elapsed = time.monotonic() - self.started_at
+            batch = self.batch
+            # Model batch_size sequential jobs, each delay_s / batch long: the
+            # per-job progress restarts at 0 and job_no advances (like the real
+            # sd-server), so rigen's whole-request ETA math is exercised.
+            job_len = self.delay_s / batch
+            job_no = min(batch - 1, int(elapsed / job_len))
+            within = elapsed - job_no * job_len
             steps = self.steps
-            step = min(steps, max(1, int(round(frac * steps))))
-            return frac, step, steps, self.batch
+            # Step-quantized like the real server: `progress` reports COMPLETED
+            # steps only (step k first appears k*job_len/steps into the job), so
+            # between steps the progress is frozen — that is what makes rigen's
+            # step-anchored ETA re-derivation observable (D19).
+            if self.slowat and 0 < self.slowat < steps and self.slowx > 1.0:
+                # SLOWAT/SLOWX: the first slowat steps take d each, the rest
+                # d*slowx each (d sized so the whole job still spans delay_s)
+                d = job_len / (self.slowat + (steps - self.slowat) * self.slowx)
+                if within <= self.slowat * d:
+                    done = min(self.slowat, int(within / d))
+                else:
+                    done = min(steps, self.slowat + int(
+                        (within - self.slowat * d) / (d * self.slowx)))
+            else:
+                done = min(steps, int(within / job_len * steps))
+            frac = done / steps
+            step = min(steps, done + 1)   # the step being worked on (1-based)
+            return frac, step, steps, batch, job_no
 
 
 STATE = GenerationState()
@@ -130,7 +162,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"status": "ok"})
         elif self.path.startswith("/sdapi/v1/progress"):
             skip = "skip_current_image=true" in self.path
-            frac, step, steps, batch = STATE.snapshot()
+            frac, step, steps, batch, job_no = STATE.snapshot()
             current = None
             if not skip and frac > 0:
                 flags = _control_flags(Handler.control_path)
@@ -139,7 +171,7 @@ class Handler(BaseHTTPRequestHandler):
                     current = base64.b64encode(preview_jpeg(frame_step)).decode("ascii")
             doc = {"progress": frac,
                    "state": {"sampling_step": step, "sampling_steps": steps,
-                             "job_no": 0, "job_count": batch,
+                             "job_no": job_no, "job_count": batch,
                              "job": "", "job_timestamp": "0",
                              "interrupted": False, "skipped": False},
                    "current_image": current,
@@ -176,8 +208,15 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             steps = int(m.group(1))
         batch = max(1, int(body.get("batch_size", 1) or 1))
+        slowat, slowx = 0, 1.0
+        m = re.search(r"SLOWAT\s+(\d+)", flags)
+        if m:
+            slowat = int(m.group(1))
+        m = re.search(r"SLOWX\s+([\d.]+)", flags)
+        if m:
+            slowx = float(m.group(1))
         if delay_ms:
-            STATE.begin(delay_ms / 1000.0, steps, batch)
+            STATE.begin(delay_ms / 1000.0, steps, batch, slowat, slowx)
             try:
                 time.sleep(delay_ms / 1000.0)
             finally:

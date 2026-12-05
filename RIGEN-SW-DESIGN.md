@@ -1,8 +1,8 @@
 # rigen — Software Design (v1)
 
-**Status:** Implemented — `rigen` 1.4.0
-**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.4)
-**Rev:** 1.4 (adds §12 direct mode — D12–D18 — tracking spec rev 1.4 §4.6/§6.6–6.10/§11 cases 21–27; version-agreement policy per the spec's revision-history note)
+**Status:** Implemented — `rigen` 1.5.0
+**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.5)
+**Rev:** 1.5 (removes the provisional preview double buffer of rev 1.4 — D14 rewritten, §12.4 updated — and adds the per-request ETA suffix, D19; tracks spec rev 1.5 §6.10/R17/R18; version-agreement policy per the spec's revision-history note)
 **Companion:** single-file implementation `./rigen` (Python 3.10+, stdlib only), tests in `tests/`
 
 ---
@@ -32,7 +32,8 @@ Decisions confirmed with the spec owner (deltas vs. the draft spec, all applied)
 | D11 | `--exact` is purely **post-generation**: `size` is sent to the backend exactly as the user typed it (no `ceil64` padding in `rigen`); if the returned image is larger on both edges it is center-cropped to the requested size, if it is too small on either edge - or in an uncroppable PNG flavor - the image is saved as-is with a warning (not a failure). | Keeps `rigen` backend-agnostic (each backend's alignment policy applies to the request; the crop guarantees the *file* size), and a size-clamping backend degrades gracefully instead of failing the run. The crop's re-encode preserves the source's non-pixel chunks (e.g. sd-cpp's `parameters` `tEXt`) verbatim, so prompt/metadata views such as `riview`'s `i` keep working on cropped files. |
 | D12 | `--direct-sd` submits via the **SDAPI** (`POST /sdapi/v1/txt2img`) and polls `GET /sdapi/v1/progress` from a **subprocess poller** (re-exec of rigen with a private flag), never a thread. | The A1111 progress state is fed only by SDAPI-family requests — verified live on the installed build (lemond's OpenAI route never populates it; the build's async-jobs API carries no progress). The long blocking POST stays on the main thread, so R14/PEP 475 semantics are untouched; the subprocess keeps the "threadless" invariant literally true and gives crash isolation (a wedged poller cannot hang rigen's exit). |
 | D13 | In direct mode execution is **model-major** (start server → all prompts → stop server, per model), unlike lemond mode's prompt-major loop. | `sd-server` loads its checkpoint at startup (`-m`); restarting per prompt would pay a full model load per prompt. Filenames/indices are positional and unaffected (spec §5.2). |
-| D14 | `--preview` writes **two alternating double-buffer files** per in-flight request — `<first-image-name>.preview-1.jpg` / `.preview-2.jpg` — **overwritten in place at most once per 3.0 s** (first frame immediate; temp file + `os.replace`), **both removed when the request settles** (after the final image is written, and on failure/abort). | User decision ("double buffer"), after live testing. Two requirements from riview's design: it displays a file only after `--stable-ms` (default 2.0 s) of quiet, and its live mode follows the newest *settled* candidate — so a single overwritten file is (a) never displayed and (b) absent from the candidate set during every settle window, making the display jump back to older stable files (both observed). Alternating buffers guarantee one settled, newest preview at all times; 3.0 s gives each frame a ≥ 1 s settle margin. **Deprecated:** provisional for riview builds without the live-mode hold (riview rev 1.9, R35 there) — with that riview a single file displays identically and the end-of-run boundary disappears; the double buffer will be removed in a future rigen rev. **Patch 1.4.1:** identical frames are skipped (the write happens only when the frame differs from the last written one) — no-op rewrites churned identical buffers and reset riview's settle clock. |
+| D14 | `--preview` writes **one preview file** per in-flight request — `<first-image-name>.preview.jpg` — **overwritten in place at most once per 3.0 s** (first frame immediate; temp file + `os.replace`), **skipped when the frame is identical to the last written one**, **removed when the request settles** (after the final image is written, and on failure/abort). | riview (rev 1.9) requirements make a single in-place file workable: its live-mode hold (R35 there) keeps the last decoded frame on canvas while each rewrite settles (settle window = 80 % of `--stable-ms`) and across the end-of-run boundary, so the display never regresses to older stable files or blanks; the 3.0 s cadence guarantees settle-ability while the settle window stays ≤ 3.0 s (`--stable-ms` ≤ 3.75 s). The dedup (patch 1.4.1) avoids no-op rewrites that would reset riview's settle clock. **History:** rev 1.4 used a two-buffer scheme as a compatibility measure for riview builds without the hold — a single overwritten file was then (a) never displayed and (b) absent from the candidate set during every settle window, making the display jump back to older stable files (both observed); removed in rev 1.5 once riview 1.9 was the deployment baseline. |
+| D19 | The direct-mode sampling line carries a **per-request ETA suffix** (`M:SS left`; `H:MM:SS` at or over an hour) computed by the poller as a **linear extrapolation of the polled progress**: `ETA = elapsed × (1 − frac) / frac` with `frac = (job_no + progress) / job_count`, anchored at the request's submission. The formula is re-evaluated **only when the sampling step advances** (unit counter `job_no × steps + step` changes — a batch job switch counts; flip time = midpoint of the bracketing polls). The displayed countdown is **re-timed, never teleported**: at each step event the poller forecasts the next flip (interval = exponential average of observed inter-step intervals, seeded from the average rate) and the new base's line value there (`base − interval`), then interpolates linearly from the currently displayed value to that forecast over the interval — ticking faster than 1 s/s while running high, slower (briefly **upward**, user-approved) while running low — and reverts to 1 s/s after the forecast flip; the displayed value is continuous across events and clamped at zero. Shown once ≥ 2 s have elapsed and ≥ 5 % of the request is done, suppressed from 100 % on (the post-sampling decode tail); the TTY line is rewritten only when its rendered text changes. | User request ("... sampling x/y (zz%) 3:21 left", then "adjust the clock speed to arrive at the most likely left time at the next poll"). The SDAPI ramp is verified linear in step cost, so the extrapolation is exact for uniform steps and self-correcting otherwise; anchoring at submission honestly includes the pre-sampling conditioning time (anchoring at the first nonzero poll would bias the rate high). The server's progress is **step-quantized** — recomputing per poll makes the countdown *rise* between steps (`elapsed` grows while `frac` is frozen; observed live): a sawtooth; and jumping to the re-derived base at each event would make it discontinuous. Interpolating from the displayed value to the forecast at the next flip removes both defects; with uniform steps the forecast is exact and the display simply ticks at 1 s/s. The upward glide is deliberate (user decision): a mid-generation slowdown must show as a slowly rising remaining time, not a frozen or snapping value. The 2 s / 5 % gate keeps the early estimate from being dominated by startup noise (it would otherwise visibly plummet on a TTY over the first seconds); the decode tail after 100 % has no progress signal to extrapolate. The suffix covers all batch images of the in-flight request (`frac` spans `job_count` jobs), staying consistent with the R9 prefix estimate; the line's own percentage stays per job. The server's `eta_relative` is ignored — always 0 on the installed build (verified live). |
 | D15 | Direct mode resolves models read-only from **lemond's model records**: one `GET {base-url}/api/v1/models` metadata query covering lemonade-supplied models (builtin HF specs) and user-installed models (absolute paths) alike; builtin specs are located in the HuggingFace cache by mirroring lemond's own lookup (`models--<org>--<repo>`, `refs/main` snapshot, cache-root candidates `$HF_HUB_CACHE`/`$HF_HOME/hub`/platform default/lemond's service cache). No rigen-side model config exists. Parsing is defensive; an unresolvable model ⇒ that model fails pre-flight (exit-4 semantics); multi-component entries are unsupported in v1. | User decision (no separate configuration). The models API is the one source that already knows both builtin and user models with their defaults — replicating lemond's builtin catalog in rigen would drift. lemond must be running for this metadata query (it normally is, as a service); generation still bypasses it entirely. |
 | D16 | The sd-server binary and its environment are **discovered from lemond's install**, replicating lemond's own launch recipe: flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` → `rocm-stable`), fallback probe `rocm-stable`/`vulkan`/`cpu`; `LD_LIBRARY_PATH` = dirs of `…/therock-wheels/*/runtime_paths.txt` + the binary dir; flags `--listen-port <port> -m <checkpoint>`. `--sd-server PATH` overrides the binary (testing/escape hatch). | Verified live: with that env the installed binary comes up on the 890M (gfx1150) at ~1.6 s/step vs ~10 s/step CPU fallback; user models carry absolute `checkpoint` paths (builtins get the HF-spec resolution of D15), so no path translation is needed. |
 | D17 | Direct mode reuses the existing exit codes (no new ones): infrastructure failures to start the server ⇒ **5** (fatal), unresolvable models and SDAPI errors ⇒ **4** semantics, everything else as in lemond mode. | Keeps the exit-code contract (spec §8) stable for scripts. |
@@ -140,12 +141,12 @@ Requirement is enforced in validation for generation/dry-run modes (exit 2).
 | Code | Trigger |
 |------|---------|
 | 0 | all images written (also `--help`/`--version`/`--list`/`--dry-run`) |
+| 1 | anything unexpected (uncaught exception, `lemonade list` failing, unwritable out dir) |
 | 2 | any validation failure above (argparse itself also exits 2 on bad flags/types) |
 | 3 | no work planned: stdin mode with zero non-blank prompts, or `--start` ≥ number of prompts |
 | 4 | ≥ 1 model request failed (partial or total); other models were still attempted |
 | 5 | backend unreachable (startup connectivity check **or** a connection-level failure during a run — aborts immediately, per spec §7.3) |
 | 130 | SIGINT during generation — graceful stop (in-flight request finishes, then exit) or immediate abort on the second Ctrl+C (R14, §9.3); also pre-generation Ctrl+C (the `main()` handler, `rigen: interrupted`) |
-| 1 | anything unexpected (uncaught exception, `lemonade list` failing, unwritable out dir) |
 
 Error messages always go to **stderr** and are concise and actionable; `--quiet` suppresses
 progress only, never errors.
@@ -702,16 +703,29 @@ a still-running instance on error paths.
   dispatches straight to `poll_sdapi_progress()` and never runs the normal flow.
 - Poll loop: every 0.5 s, `GET /sdapi/v1/progress` (`skip_current_image=true` unless
   `--preview`); line format per spec §6.10 — on a TTY, `\r` in-place update; on a pipe,
-  only when the integer percentage crosses a multiple of 10 or `job_no` changes.
+  only when the integer percentage crosses a multiple of 10 or `job_no` changes. The
+  line carries an ETA suffix (`M:SS left`, `H:MM:SS` at or over an hour) once ≥ 2 s
+  have elapsed and ≥ 5 % of the request is done — linear extrapolation
+  `elapsed × (1 − frac)/frac` with `frac = (job_no + progress)/job_count`, anchored at
+  poller start. The server's progress is step-quantized, so the formula is re-evaluated
+  only when the unit counter `job_no × steps + step` advances (flip = midpoint of the
+  bracketing polls). The countdown is then re-timed, never jumped: forecast the next
+  flip (exponential average of observed inter-step intervals, seeded from the average
+  rate) and the base's line value there (`base − interval`), and glide linearly from
+  the displayed value to that forecast over the interval — faster than 1 s/s when
+  running high, slower or briefly upward when the system slows; 1 s/s after the
+  forecast flip; clamped at 0; suppressed at 100 % (decode tail); `eta_relative`
+  ignored (always 0 on the installed build; D19). On a TTY the line is rewritten only
+  when its rendered text changes.
   Preview: decode `current_image` (base64 → JPEG bytes) → write to the
-  **alternating double-buffer files** `<out>/<first>.preview-1.jpg` /
-  `.preview-2.jpg` (temp file + `os.replace`, the one place direct mode writes via
-  replace), **throttled to ≥ 3.0 s between writes** (`PREVIEW_WRITE_INTERVAL_S`; first
-  frame immediate): riview displays a file only after `--stable-ms` (default 2 s) of
-  quiet, and its live mode follows the newest settled candidate — the double buffer
-  keeps one settled, newest preview on display while the other buffer is rewritten
-  (provisional — deprecated once riview 1.9's live-mode hold ships; D14); identical
-  frames are skipped (patch 1.4.1 — only a changed frame is written). Exit
+  **preview file** `<out>/<first>.preview.jpg` (temp file + `os.replace`, the one place
+  direct mode writes via replace), **throttled to ≥ 3.0 s between writes**
+  (`PREVIEW_WRITE_INTERVAL_S`; first frame immediate), identical frames skipped:
+  riview displays a file only after its settle window (80 % of `--stable-ms`, default
+  1.6 s) of quiet, and its live-mode hold (riview rev 1.9, R35 there) keeps the last
+  frame on canvas while each rewrite settles — the single in-place file is the steady
+  state (rev 1.4's two-buffer scheme was a compatibility measure for pre-1.9 riview;
+  removed in rev 1.5; D14). Exit
   conditions: parent kill (the normal case, right after the response arrives), the
   parent disappearing entirely (`os.getppid` change — an orphaned poller therefore
   exits by itself and never writes anything but the preview file), or ≥ 30 consecutive
