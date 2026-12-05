@@ -23,6 +23,7 @@ do not force a rev bump — they append to the current rev's history entry.
 | 1.2 | Graceful Ctrl+C handling (R14): the first interrupt during generation waits for the in‑flight request to complete and saves its images, then exits (code **130**); a second interrupt aborts immediately (code **130**, in‑flight response discarded). New §4.5, exit‑code row in §8 (130 was previously undocumented), §11 cases 17–18. Software at `rigen` 1.2.0. |
 | 1.3 | Exact‑size output (R15): new `--exact` flag (requires `--size WxH`) — each returned image is **center‑cropped** to exactly WxH when the backend returned something larger; when the backend returned an image too small on either edge, a warning is printed and the image is saved as‑is. A cropped re‑encode carries the source's non‑pixel chunks (e.g. the sd‑cpp `parameters` text) through verbatim. The request body is unchanged: `size` is sent exactly as the user specified it. New §5.4, §4.1/§4.2 `--exact`, §6.2 note, §9 example, §11 cases 19–20. Software at `rigen` 1.3.0. |
 | 1.4 | Direct mode (R16–R18): new opt-in `--direct-sd` stop-gap — `rigen` starts the already-installed `sd-server` (the stable-diffusion.cpp server from lemond's backend cache) itself, resolves models read-only from lemond's model records (`GET /api/v1/models` — covering lemonade-supplied models such as `SD-Turbo`, `SDXL-Base-1.0`, `SD-1.5` as well as user-installed ones), and generates via the sd-cpp SDAPI (`POST /sdapi/v1/txt2img`) with A1111-style progress polling, so per-image sampling progress (R17) and, with `--preview`, a live preview file in `--out` (R18) work on today's installed software. Default lemond mode is unchanged. New §4.6, §6 retitle + §6.6–6.10, §4.1/§4.2 options, §7.3 note, §8 note, §9 examples, §10, §11 cases 21–27. `--list` now enumerates via the same models API (`GET {base-url}/api/v1/models?show_all=false`, §7.2) instead of parsing the `lemonade list` CLI table — `--lemonade-cmd` is removed (the CLI itself queries that API over HTTP). Preview writes are throttled to riview's settle window (§6.10). Software at `rigen` 1.4.0 — **implemented**. **Patch 1.4.1:** preview writes are also **skipped when the frame is identical to the last written one** — no-op rewrites made `preview-1`/`preview-2` often identical and reset riview's settle clock needlessly (§6.10). Software at `rigen` 1.4.1. |
+| 1.5 | The preview double buffer (introduced provisionally in rev 1.4 as a compatibility measure for riview builds without the live-mode hold) is **removed**: `--preview` writes a **single** `<out>/<first-image-name>.preview.jpg` again (R18, §6.10). Smooth display now relies on riview rev 1.9's live-mode hold (R35 there), which keeps the last decoded frame on canvas while each rewrite settles and across the end-of-run boundary. §6.10 rewritten; the end-of-run boundary caveat is gone (the hold covers it) and the "custom `--stable-ms`" note is re-derived for the 80 % settle window (threshold now 3.75 s). New: the direct-mode sampling line carries a **per-request ETA suffix** (`M:SS left`, `H:MM:SS` at or over an hour) — a linear extrapolation of the polled progress, re-derived at step advances with the countdown re-timed to glide continuously to the forecast next value (no jumps; brief upward ticks when the system slows) (§6.10, R17, D19, §11 case 28). Software at `rigen` 1.5.0. |
 
 ---
 
@@ -90,9 +91,8 @@ of the list and processes the rest, with filenames identical to those of an unin
 | R14 | Interrupt handling (Ctrl+C): in generation mode, the first Ctrl+C requests a graceful stop — the in‑flight request is allowed to complete and all its images are saved, no further requests are started, and the run exits with code 130. A second Ctrl+C aborts immediately with code 130, discarding the in‑flight response. (§4.5) |
 | R15 | Exact‑size output: `--exact` (requires `--size WxH`) center‑crops each returned image to exactly WxH when the backend returned a larger, croppable image; when the backend returned an image too small on either edge, or in an uncroppable PNG flavor, a warning is printed and the image is saved as‑is. The request body is **not** modified — `size` is sent exactly as the user specified it (§5.4). |
 | R16 | Direct mode (`--direct-sd`): instead of calling `lemond`, `rigen` starts the installed `sd-server` binary for each requested model, sends generation requests via the sd-cpp SDAPI, and stops the server at the end of the run (§6.6–6.9). Models are resolved read-only from lemond's model records (`GET {base-url}/api/v1/models`), covering both lemonade-supplied models (e.g. `SD-Turbo`, `SDXL-Base-1.0`, `SD-1.5`) and user-installed ones; models that are missing, not of recipe `sd-cpp`, not downloaded, or multi-component count as that model failing (§7.3). Exit codes are unchanged (§8). |
-| R17 | In direct mode, while a generation request is in flight, sampling progress is reported on stderr as `sampling <step>/<steps> (<pct>%)` under the usual `[x/y (z%)]` prefix, derived from polling the A1111 progress endpoint of the running `sd-server` (§6.10). Suppressed by `--quiet` like all progress. |
-| R18 | `--preview` (direct mode only): while a request is in flight, the latest sampling preview frames are written to **two alternating double-buffer files**, `<out>/<first-image-name>.preview-1.jpg` / `.preview-2.jpg`, at most once per 3 s (first frame immediately) — riview only displays files quiet for its settle window (`--stable-ms`, default 2 s), and with two buffers one of them is always settled, so the display never regresses to older stable files while a frame is being rewritten; **both** buffers are removed when the request settles — after the final image is written, and also on failure/abort (§6.10). **The double buffer is provisional** — deprecated once
-  riview's live-mode hold ships (riview rev 1.9, R35 there); see §6.10. |
+| R17 | In direct mode, while a generation request is in flight, sampling progress is reported on stderr as `sampling <step>/<steps> (<pct>%)` under the usual `[x/y (z%)]` prefix, derived from polling the A1111 progress endpoint of the running `sd-server` (§6.10); once the estimate is meaningful, the line carries an ETA suffix `M:SS left` (`H:MM:SS` at or over an hour) covering the remainder of the in-flight request — re-derived when the sampling step advances, with the countdown re-timed to glide continuously between steps (§6.10, D19). Suppressed by `--quiet` like all progress. |
+| R18 | `--preview` (direct mode only): while a request is in flight, the latest sampling preview frames are written to **one preview file**, `<out>/<first-image-name>.preview.jpg`, at most once per 3 s (first frame immediately, and only when the frame differs from the last written one) — riview (rev 1.9 or newer) displays it once it has been quiet for its settle window (80 % of `--stable-ms`), and riview's live-mode hold keeps the last frame on canvas while each rewrite settles, so the display never regresses to older stable files or blanks; the file is removed when the request settles — after the final image is written, and also on failure/abort (§6.10). |
 
 ### 3.1 Non‑functional
 
@@ -541,54 +541,66 @@ re-executes `rigen` with a private, undocumented flag and polls
 `GET /sdapi/v1/progress?skip_current_image=true` about every 0.5 s, printing on stderr
 
 ```
-rigen: [x/y (z%) HH:MM:SS remaining] <model>: sampling <step>/<steps> (<pct>%)
+rigen: [x/y (z%) HH:MM:SS remaining] <model>: sampling <step>/<steps> (<pct>%) [M:SS left]
 ```
 
 where the bracketed prefix is the usual R9 label supplied by the parent (ETA per the
-§9.1 rules). When stderr is a TTY the line is updated **in place** (carriage return);
-on a redirected stderr a new line is emitted only when the integer percentage crosses a
-multiple of 10 or the pass (`job_no`) changes — logs stay readable without one line per
-step. These lines are progress: `--quiet` suppresses them; `--json` stdout is unaffected.
+§9.1 rules) and the trailing ETA suffix (R17, D19) appears once estimable and is
+suppressed again at 100 %. With `--count` > 1 the SDAPI request runs several batch
+images server-side (`job_no`/`job_count`): the sampling percentage is per job, while
+the ETA suffix covers the **whole in-flight request** — all its batch images — keeping
+it consistent with the R9 prefix estimate. The suffix is a **linear extrapolation of
+the polled progress**: `ETA = elapsed × (1 − frac) / frac` with
+`frac = (job_no + progress) / job_count`, anchored at the request's submission (so the
+pre-sampling conditioning time is honestly included). Because the server's progress is
+**step-quantized**, that formula is re-evaluated only **when the sampling step
+advances** — the unit counter `job_no × sampling_steps + step` changes; a batch job
+switch counts too (the flip time is estimated as the midpoint of the polls that bracket
+it). Recomputing per poll instead makes the countdown *rise* between steps (`elapsed`
+grows while `frac` is frozen — observed live): a sawtooth; and snapping to the
+re-derived base at each step would make it jump. The countdown is therefore
+**re-timed, never teleported**: at each step event the poller forecasts the next flip
+— the interval is an exponential average of the observed inter-step intervals, seeded
+from the average rate — and the value the new base's line will have at that forecast
+flip (`base − interval`), then interpolates linearly from the currently displayed
+value to that forecast over the interval. The countdown therefore ticks faster than
+1 s per second while running high and slower — briefly even **upward**, exposing that
+the system became slower — while running low, and reverts to 1 s/s after the forecast
+flip until the actual next event re-forecasts from the then-displayed value; the
+displayed value is thus continuous across step events. It appears once ≥ 2 s have
+elapsed and ≥ 5 % of the request is done (before that the extrapolation is dominated
+by startup noise and would visibly plummet on a TTY) and disappears from 100 % on
+(the post-sampling decode tail); the displayed value is clamped at zero. The server's
+own `eta_relative` field is ignored — it is always 0 on the installed build. When
+stderr is a TTY the line is updated **in place** (carriage return) and only when its
+rendered text actually changes; on a redirected stderr a
+new line is emitted only when the integer percentage crosses a multiple of 10 or the
+pass (`job_no`) changes — logs stay readable without one line per step. These lines
+are progress: `--quiet` suppresses them; `--json` stdout is unaffected.
 
 With `--preview` (R18), the poller polls without `skip_current_image`, decodes the latest
-`current_image` (JPEG bytes) and writes it to one of **two alternating double-buffer
-files**, `<out>/<first-image-name>.preview-1.jpg` / `.preview-2.jpg` (the names are the
-batch's first rendered filename with its final suffix replaced by `.preview-1.jpg` /
-`.preview-2.jpg`; a suffix-less name gains the suffix). Writes are **throttled to at
-most one per 3.0 s** (first frame immediate) **and skipped when the frame is
-identical to the last written one** (patch 1.4.1): a no-op rewrite would churn
-identical buffers and reset riview's settle clock, delaying the display of
-genuinely-new frames. Two mechanisms matter here, both learned
-from live observation: (1) riview only displays a file once it has been quiet for its
-settle window (`--stable-ms`, default 2.0 s) — the every-poll cadence (0.5 s) would
-never be displayed (previews appeared only when the poller was paused with Ctrl+S,
-which blocks its stderr and with it the polling — the diagnostic that identified the
-settle requirement); (2) riview's live mode follows the newest *settled* candidate, so
-rewriting a single preview file removes it from the candidate set for the whole settle
-window and the display jumps back to the newest older stable file until the new frame
-settles. The double buffer solves both: one buffer is always settled and newer than any
-unrelated file, so the display always holds a current frame while the other buffer is
-being rewritten; both buffers appear in riview's navigation list as two adjacent
-frames. Atomic temp+`os.replace` means riview never sees torn bytes either way; a
-custom `riview --stable-ms` above 3 s delays preview display further. When the request
-settles, the parent stops the poller **before** writing the final image files and then
-removes **both** preview buffers; they are likewise removed on a failed request and on
-both interrupt paths (best-effort unlink), so no stale preview can outlive its request.
-
-**Deprecation note (double buffer).** The two-buffer scheme is a **compatibility measure**
-for riview builds without the live-mode hold (riview rev 1.9, R35 there): with that riview,
-a **single** preview file rewritten at the same 3 s cadence displays just as smoothly — the
-hold keeps the last frame on canvas while each rewrite settles, and (with riview 1.9's
-derivation) the settle window is 80 % of `--stable-ms`, so the end-of-run boundary described
-above also disappears. The double buffer will be **removed in a future rigen revision** once
-riview 1.9 is the deployment baseline; the preview then reverts to a single
-`<first-image-name>.preview.jpg`. Until then both buffers are written and removed exactly as
-described above, and the "custom `--stable-ms` above 3 s" note scales accordingly (the
-effective display gate is 80 % of that value under riview 1.9).
-(At that boundary riview may briefly show the previous stable image or its waiting
-screen while the just-written final image settles itself — up to `--stable-ms`;
-cosmetic and auto-recovering.) Preview writes are silent — filesystem only, no NDJSON
-events — and happen regardless of `--quiet`.
+`current_image` (JPEG bytes) and writes it to **one preview file**,
+`<out>/<first-image-name>.preview.jpg` (the batch's first rendered filename with its final
+suffix replaced by `.preview.jpg`; a suffix-less name gains the suffix). Writes are
+**throttled to at most one per 3.0 s** (first frame immediate) **and skipped when the frame
+is identical to the last written one** (introduced as patch 1.4.1): a no-op rewrite would
+reset riview's settle clock, delaying the display of genuinely-new frames. Two properties of
+riview matter here, both learned from live observation: (1) riview only displays a file once
+it has been quiet for its settle window — 80 % of `--stable-ms` (default 1.6 s) — so the
+every-poll cadence (0.5 s) would never be displayed (previews appeared only when the poller
+was paused with Ctrl+S, which blocks its stderr and with it the polling — the diagnostic
+that identified the settle requirement); (2) rewriting the preview file removes it from
+riview's candidate set until the rewrite settles — riview's live-mode hold (R35 in
+RIVIEW-SW-SPECIFICATION, riview rev 1.9) keeps the last decoded frame on canvas through that
+window, so the display never regresses to older stable files and never blanks, across
+rewrites and across the end-of-run boundary alike. Atomic temp+`os.replace` means riview
+never sees torn bytes; a custom `riview --stable-ms` above 3.75 s delays preview display
+further (the 3.0 s write cadence only guarantees settle-ability while the settle window —
+80 % of `--stable-ms` — stays ≤ 3.0 s). When the request settles, the parent stops the
+poller **before** writing the final image files and then removes the preview file; it is
+likewise removed on a failed request and on both interrupt paths (best-effort unlink), so
+no stale preview can outlive its request. Preview writes are silent — filesystem only, no
+NDJSON events — and happen regardless of `--quiet`.
 
 **Interrupts (§4.5 refinement).** The poller runs in rigen's process group (a terminal
 Ctrl+C ends it with its default handler — its output is best-effort), while the
@@ -649,11 +661,11 @@ HTTP client to the running service, so no offline capability is lost). Optional
 | Code | Meaning |
 |------|---------|
 | `0` | All requested images generated successfully. |
+| `1` | Any other unexpected internal error. |
 | `2` | Usage / argument validation error (e.g. missing `--prompt`, `--count < 1`, bad `--size`). |
 | `3` | No work planned (e.g. no valid models after filtering, empty stdin, `--start` ≥ number of prompts) — typically overlaps with R2 validation. |
 | `4` | Backend responded with an error for one or more models (partial or total failure). |
 | `5` | Backend unreachable / connectivity error. |
-| `1` | Any other unexpected internal error. |
 | `130` | Interrupted by Ctrl+C — graceful stop after the current generation, or immediate abort on a second Ctrl+C (§4.5). |
 
 Usage/help (`--help`, `--version`) exit `0`.
@@ -827,3 +839,13 @@ printf 'A\nB\n' | rigen --direct-sd -m "RBXL‑v20‑Obsession" --count 2 --out 
     requests precede model 2's in the request log, while filenames keep their positional
     values (`{prompt_idx}` resets per model, `{image_idx}` global, §5.2) and `--start`
     semantics are unchanged.
+28. **Per-request ETA (§6.10, D19):** with a linear, **step-quantized** fake ramp
+    (DELAY 9000), the sampling line has no ETA suffix during the warm-up (the 10 %
+    line), carries `M:SS left` from 30 % on tracking the true remaining time (± 2.5 s),
+    and the suffix is gone at 100 %; between step advances the countdown only decays
+    (never rises — the sawtooth regression is caught); with `--count 2` (DELAY 8000,
+    two sequential fake jobs) the suffix stays continuous across the job switch — it
+    covers the whole request, never restarting per job — and approaches 0 at the end;
+    with a fake mid-run slowdown (DELAY 20000, STEPS 10, last steps 3× slower), the
+    countdown **glides** — no displayed value jumps by more than 2 s between consecutive
+    updates, and it ticks upward for a while after the slowdown becomes observable.

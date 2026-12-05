@@ -27,7 +27,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
 PROG = "rigen"
 
 # Exit codes (spec §8)
@@ -53,19 +53,17 @@ SDAPI_PROGRESS = "/sdapi/v1/progress"
 POLL_INTERVAL = 0.5          # seconds between progress polls (spec §6.10)
 POLL_MAX_FAILURES = 30       # consecutive connection failures before the poller gives up
 PREVIEW_WRITE_INTERVAL_S = 3.0
-# Preview double buffering (R18): frames alternate between two files
-# (<first-image>.preview-1.jpg / .preview-2.jpg). Why two: riview's live mode
-# follows the newest *settled* candidate (quiet ≥ --stable-ms, default 2.0 s,
-# RIVIEW-SW-SPEC §5.3). With a single file, each rewrite removes it from the
-# candidate set for the whole settle window — riview immediately jumps back to
-# the newest older stable file until the new frame settles (observed; the
-# display ping-pongs on every update). With two alternating buffers, one of
-# them is always settled and newer than any unrelated file, so the display
-# always holds a current frame while the other buffer is being rewritten.
-# The 3.0 s write interval keeps each frame quiet ≥ 2 s (≥ 1 s margin for
-# riview's scan-tick jitter) so every frame settles and is shown; the first
-# frame is written immediately. Atomic temp+replace prevents riview from ever
-# seeing torn bytes.
+# Preview writing (R18): one file (<first-image>.preview.jpg), overwritten in
+# place. riview (rev 1.9+) displays a file once it has been quiet for its settle
+# window (80 % of --stable-ms, default 1.6 s, RIVIEW-SW-SPEC §5.3), so writes are
+# throttled to ≥ 3.0 s apart; riview's live-mode hold (R35 there) keeps the last
+# frame on canvas while each rewrite settles, so the display never regresses to
+# older stable files and never blanks — across rewrites and across the end-of-run
+# boundary alike. Frames identical to the last written one are skipped (a no-op
+# rewrite would reset riview's settle clock). The first frame is written
+# immediately. Atomic temp+replace prevents riview from ever seeing torn bytes.
+# (Rev 1.4 used two alternating buffers as a compatibility measure for riview
+# builds without the hold; removed in rev 1.5.)
 SD_READY_TIMEOUT = 600.0     # sd-server readiness cap (spec §6.8)
 SD_STOP_GRACE = 5.0          # SIGTERM→SIGKILL grace when stopping sd-server
 LEMONADE_BIN_DIR = Path("/var/cache/lemonade/bin")
@@ -222,8 +220,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="with --direct-sd: override the sd-server binary (default: discovered "
                          "from Lemonade's backend cache); mainly for testing")
     # Private poller entry point (design §12.4) — hidden from --help on purpose.
-    p.add_argument("--_sd-poll", nargs=4, action="store", dest="sd_poll",
-                   metavar=("PORT", "PREVIEW1", "PREVIEW2", "LABEL"), help=argparse.SUPPRESS)
+    p.add_argument("--_sd-poll", nargs=3, action="store", dest="sd_poll",
+                   metavar=("PORT", "PREVIEW", "LABEL"), help=argparse.SUPPRESS)
     return p
 
 
@@ -794,10 +792,10 @@ def post_sdapi_generation(port: int, body: dict, timeout: float) -> dict:
     return doc
 
 
-def preview_paths(filename: str, ext: str) -> tuple:
-    """The two alternating double-buffer preview names (R18): the batch's first
-    rendered filename with its final suffix replaced by `.preview-1.jpg` /
-    `.preview-2.jpg` (a suffix-less name gains the suffix)."""
+def preview_name(filename: str, ext: str) -> str:
+    """The preview file name (R18): the batch's first rendered filename with its
+    final suffix replaced by `.preview.jpg` (a suffix-less name gains the
+    suffix)."""
     if ext:
         suffix = "." + ext
         if filename.endswith(suffix):
@@ -808,7 +806,7 @@ def preview_paths(filename: str, ext: str) -> tuple:
         base = filename[:-1]
     else:
         base = filename
-    return (base + ".preview-1.jpg", base + ".preview-2.jpg")
+    return base + ".preview.jpg"
 
 
 def _unlink_preview(path_str: str) -> None:
@@ -852,7 +850,7 @@ def stop_poller(proc) -> None:
     _clear_tty_line()
 
 
-def spawn_progress_poller(port: int, preview1: str, preview2: str, label: str):
+def spawn_progress_poller(port: int, preview: str, label: str):
     """Re-exec rigen as the progress poller (D12: subprocess, never a thread).
 
     Best-effort: if the re-exec cannot be spawned, generation continues without
@@ -861,7 +859,7 @@ def spawn_progress_poller(port: int, preview1: str, preview2: str, label: str):
     try:
         script = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else PROG
         return subprocess.Popen([sys.executable, script, "--_sd-poll",
-                                 str(port), preview1, preview2, label])
+                                 str(port), preview, label])
     except OSError:
         return None
 
@@ -888,7 +886,25 @@ def _write_preview(path_str: str, b64: str) -> None:
                 pass
 
 
-def poll_sdapi_progress(port: str, preview1: str, preview2: str, label: str) -> int:
+def _fmt_eta(seconds: float) -> str:
+    """ETA for the sampling line (D19): M:SS; H:MM:SS at or over an hour."""
+    s = max(0, int(round(seconds)))
+    if s >= 3600:
+        return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+    return f"{s // 60}:{s % 60:02d}"
+
+
+def _eta_at(seg, now):
+    """Displayed remaining seconds from the glide segment (D19): linear at the
+    segment rate until the forecast flip (t1), then 1 s/s; clamped at zero."""
+    if now <= seg["t1"]:
+        v = seg["v0"] - seg["rate"] * (now - seg["t0"])
+    else:
+        v = seg["v1"] - (now - seg["t1"])
+    return v if v > 0.0 else 0.0
+
+
+def poll_sdapi_progress(port: str, preview: str, label: str) -> int:
     """The --_sd-poll entry point (R17/R18): poll the A1111 progress endpoint of
     the running sd-server and report sampling progress on stderr.
 
@@ -896,17 +912,27 @@ def poll_sdapi_progress(port: str, preview1: str, preview2: str, label: str) -> 
     - TTY: the line is updated in place (carriage return + erase-to-EOL).
     - Pipe: a new line only when the integer percentage crosses a multiple of 10
       or the pass (job_no) changes — spec §6.10.
-    - Preview frames are written to the two alternating double-buffer files at
-      most once per PREVIEW_WRITE_INTERVAL_S (first frame immediate), so one
-      buffer is always settled for riview while the other is being rewritten.
+    - Preview frames are written to the one preview file at most once per
+      PREVIEW_WRITE_INTERVAL_S (first frame immediate), skipping frames identical
+      to the last written one; riview's live-mode hold (riview rev 1.9) keeps the
+      last frame on canvas while each rewrite settles.
+    - The line carries a per-request ETA suffix (D19) once ≥ 2 s have elapsed and
+      ≥ 5 % of the request is done: a linear extrapolation of the polled progress,
+      re-evaluated only when the sampling step advances (the server's progress is
+      step-quantized — recomputing per poll makes the countdown rise between steps).
+      The countdown is then re-timed, never jumped: glide linearly from the displayed
+      value to the forecast value at the next flip (no jumps; brief upward ticks when
+      the system slows); clamped at zero; suppressed from 100 % on (post-sampling
+      decode tail). `eta_relative` is ignored (always 0 on the installed build).
     - Exits when the parent disappears (os.getppid change) or after
       POLL_MAX_FAILURES consecutive connection failures.
     """
     base = f"http://127.0.0.1:{port}"
-    do_preview = preview1 != "-" and preview2 != "-"
+    do_preview = preview != "-"
 
 
     do_print = label != "-"
+    started_mono = time.monotonic()
     try:
         is_tty = sys.stderr.isatty()
     except (OSError, ValueError):
@@ -916,7 +942,13 @@ def poll_sdapi_progress(port: str, preview1: str, preview2: str, label: str) -> 
     last_bucket = None
     last_preview_write = 0.0
     last_preview_data = None
-    buffer_idx = 0
+    last_units = None        # last observed job_no * steps + step (D19 step events)
+    seg = None               # glide segment (D19): t0/v0/rate until forecast flip
+                             # t1/v1, then 1 s/s; value continuous across events
+    eta_interval = None      # forecast seconds until the next flip (EWMA of actuals)
+    prev_anchor = None       # previous step-event anchor
+    prev_poll_mono = None    # previous successful poll (for the flip midpoint)
+    last_line = None         # last rendered TTY line (write only on change)
     while True:
         if os.getppid() != parent_ppid:
             return EXIT_OK  # parent is gone — never outlive it
@@ -937,23 +969,78 @@ def poll_sdapi_progress(port: str, preview1: str, preview2: str, label: str) -> 
         step = state.get("sampling_step") or 0
         steps = state.get("sampling_steps") or 0
         job_no = state.get("job_no") or 0
-        progress = doc.get("progress") or 0.0
+        progress = doc.get("progress")
+        if not isinstance(progress, (int, float)):
+            progress = 0.0
+        job_count = state.get("job_count")
+        if not isinstance(job_count, int) or job_count < 1:
+            job_count = 1
+        # Whole-request fraction (D19): the SDAPI progress is per job; with
+        # batch_size > 1 the request runs job_count images in sequence.
+        frac = min(max((job_no + progress) / job_count, 0.0), 1.0)
         pct = int(progress * 100)
+        now_mono = time.monotonic()
         if do_preview:
             img = doc.get("current_image") if isinstance(doc, dict) else None
-            now_mono = time.monotonic()
             if (isinstance(img, str) and img
                     and img != last_preview_data
                     and now_mono - last_preview_write >= PREVIEW_WRITE_INTERVAL_S):
-                _write_preview((preview1, preview2)[buffer_idx % 2], img)
-                buffer_idx += 1
+                _write_preview(preview, img)
                 last_preview_data = img
                 last_preview_write = now_mono
+        if do_print:
+            units = job_no * steps + step
+            if units != last_units:
+                # Step event (D19): the only moment carrying new timing
+                # information — the server's progress is step-quantized. The flip
+                # time is the midpoint of the bracketing polls; the base is
+                # re-derived from the average rate since submission, and the
+                # countdown is RE-TIMED (never jumped): glide linearly from the
+                # currently displayed value to the forecast value at the next
+                # flip, then resume 1 s/s until the event after that.
+                anchor = now_mono if prev_poll_mono is None \
+                    else (prev_poll_mono + now_mono) / 2
+                last_units = units
+                elapsed = anchor - started_mono
+                if 0.05 <= frac < 0.999 and elapsed >= 2.0:
+                    eta_base = elapsed * (1.0 - frac) / frac
+                    actual = None if prev_anchor is None else anchor - prev_anchor
+                    if eta_interval is None:
+                        eta_interval = elapsed / (frac * job_count * max(steps, 1))
+                    elif actual is not None:
+                        eta_interval = 0.5 * (actual + eta_interval)
+                    eta_interval = max(eta_interval, 0.05)
+                    cur = _eta_at(seg, now_mono) if seg is not None else None
+                    if cur is None:
+                        # first displayed segment: start on the base at 1 s/s
+                        seg = {"t0": now_mono, "v0": eta_base, "rate": 1.0,
+                               "t1": now_mono + eta_interval,
+                               "v1": eta_base - eta_interval}
+                    else:
+                        target = eta_base - eta_interval
+                        seg = {"t0": now_mono, "v0": cur,
+                               "rate": (cur - target) / eta_interval,
+                               "t1": now_mono + eta_interval, "v1": target}
+                    prev_anchor = anchor
+                else:
+                    # warm-up or decode tail: no estimate (frac only grows, so
+                    # the gate can only flip from hidden to shown, never back)
+                    seg = None
+                    prev_anchor = None
+                    eta_interval = None
+            prev_poll_mono = now_mono
         if do_print and steps:
-            line = f"{PROG}: {label} sampling {step}/{steps} ({pct}%)"
+            eta_txt = ""
+            if seg is not None:
+                v = _eta_at(seg, time.monotonic())
+                if v > 0.0:
+                    eta_txt = " " + _fmt_eta(v) + " left"
+            line = f"{PROG}: {label} sampling {step}/{steps} ({pct}%){eta_txt}"
             if is_tty:
-                sys.stderr.write("\r" + line + "\x1b[K")
-                sys.stderr.flush()
+                if line != last_line:
+                    sys.stderr.write("\r" + line + "\x1b[K")
+                    sys.stderr.flush()
+                    last_line = line
             else:
                 bucket = (pct // 10, job_no)
                 if bucket != last_bucket:
@@ -1395,11 +1482,10 @@ def run_direct(args: argparse.Namespace, prompts: list, prog: Progress,
                             "timestamp": ctx["timestamp"],
                             "ext": args.ext,
                         })
-                        preview_files = [str(out_dir / n)
-                                         for n in preview_paths(first_name, args.ext)]
-                    p1, p2 = preview_files if preview_files else ("-", "-")
+                        preview_files = [str(out_dir / preview_name(first_name, args.ext))]
+                    pv = preview_files[0] if preview_files else "-"
                     poller = spawn_progress_poller(
-                        port, p1, p2, "-" if args.quiet else label)
+                        port, pv, "-" if args.quiet else label)
                     fatal = None
                     try:
                         body = make_direct_request_body(args, entry, prompt)

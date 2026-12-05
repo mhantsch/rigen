@@ -43,7 +43,8 @@ uses — no extra configuration), generates via the sd-cpp SDAPI, and shows per-
 sampling progress on stderr:
 
 ```bash
-# Per-image sampling progress (sampling k/N (pct%)) on stderr.
+# Per-image sampling progress (sampling k/N (pct%), with a per-request ETA
+# suffix like "3:21 left" once estimable) on stderr.
 ./rigen --direct-sd -p "A fox reading a book" -m "Intrepid‑XL‑v8" -o shots
 
 # With --preview: a live <first-image>.preview.jpg lands in --out while the
@@ -55,11 +56,10 @@ Notes: `lemond` must be running for the read-only model lookup (its generation A
 not used); execution is model-major (one server instance per model); a first Ctrl+C
 still saves the in-flight image, a second aborts immediately and kills the server;
 the invoking user needs the `render` group (GPU device access — lemond mode has no such
-requirement); preview frames alternate between two buffer files
-(`<image>.preview-1.jpg`/`-2.jpg`) and refresh about every 3 s, because riview only
-displays a file once it has been quiet for its settle window (2 s default) — the
-second buffer keeps a settled frame on display while the other is rewritten.
-Everything else
+requirement); the preview file (`<image>.preview.jpg`) is rewritten in place about every
+3 s — riview displays it once it has been quiet for its settle window (80 % of
+`--stable-ms`, 1.6 s by default), and its live-mode hold keeps the last frame on canvas
+while each rewrite settles (riview rev 1.9 or newer). Everything else
 (`--start`, `--json`, `--exact`, seeds, `--fmt`) behaves as usual.
 
 ### Filename patterns (`--fmt`)

@@ -7,6 +7,7 @@ Run:  python3 tests/test_rigen.py [-v]
 import base64
 import json
 import os
+import re
 import shutil
 import signal
 import socket
@@ -576,7 +577,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.4.1", p.stdout)
+        self.assertIn("rigen 1.5.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
@@ -1005,16 +1006,16 @@ class DirectModeTestCase(RigTestCase):
                               "--base-url", self.base)
         deadline = time.monotonic() + 8
         seen = set()
-        while time.monotonic() < deadline and len(seen) < 2:
-            for f in self.outdir.glob("SD-1.5_0_0.preview-*.jpg"):
+        while time.monotonic() < deadline and len(seen) < 1:
+            for f in self.outdir.glob("SD-1.5_0_0.preview.jpg"):
                 seen.add(f.name)
             time.sleep(0.02)
-        self.assertTrue(seen, "preview buffer(s) must exist while the request is in flight")
+        self.assertTrue(seen, "the preview file must exist while the request is in flight")
         out, err = p.communicate(timeout=30)
         self.assertEqual(p.returncode, 0)
         self.assertEqual(self.files_in(), ["SD-1.5_0_0.png"],
-                         "both preview buffers must be removed when the request settles")
-        self.assertFalse(list(self.outdir.glob("*.preview-*.jpg")))
+                         "the preview file must be removed when the request settles")
+        self.assertFalse(list(self.outdir.glob("*.preview.jpg")))
 
     def test_direct_preview_removed_on_failure(self):
         self.sd_control.write_text("FAIL", encoding="utf-8")
@@ -1025,80 +1026,238 @@ class DirectModeTestCase(RigTestCase):
         self.assertIn("FAILED:", p.stderr)
 
     def test_direct_preview_dedup(self):
-        # patch 1.4.1: identical frames are skipped — the preview buffers are
-        # only rewritten when the frame actually changed (spec §6.10).
+        # patch 1.4.1: identical frames are skipped — the preview file is only
+        # rewritten when the frame actually changed (spec §6.10).
         self.sd_control.write_text("DELAY 6000 PREVIEW 1 STATICPREVIEW 1",
                                    encoding="utf-8")
         p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
                               "-p", "A", "-m", "SD-1.5", "-o", "out", "--preview",
                               "--base-url", self.base)
-        paths = [self.outdir / "SD-1.5_0_0.preview-1.jpg",
-                 self.outdir / "SD-1.5_0_0.preview-2.jpg"]
+        path = self.outdir / "SD-1.5_0_0.preview.jpg"
         versions = set()
         deadline = time.monotonic() + 20
         while p.poll() is None and time.monotonic() < deadline:
-            for pp in paths:
-                try:
-                    versions.add((pp.name, os.stat(pp).st_mtime_ns))
-                except FileNotFoundError:
-                    pass
+            try:
+                versions.add(os.stat(path).st_mtime_ns)
+            except FileNotFoundError:
+                pass
             time.sleep(0.1)
         p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0)
         # the frame never changed: exactly one write (unthrottled/undeduped
-        # would be ~11 at the 0.5 s poll cadence, ≥ 2 even with the throttle)
+        # would be ~11 at the 0.5 s poll cadence)
         self.assertEqual(len(versions), 1,
                          f"identical frames must not be rewritten ({len(versions)})")
         self.assertEqual(p.returncode, 0)
 
     def test_direct_preview_throttled(self):
-        # riview settles a file after 2 s of quiet (--stable-ms default); the
-        # poller must therefore write the preview at most once per 3 s (spec
-        # §6.10), else the preview is never displayed.
+        # riview settles a file after its settle window (80 % of --stable-ms,
+        # 1.6 s by default; riview rev 1.9 holds the frame while a rewrite
+        # settles); the poller must therefore write the preview at most once per
+        # 3 s (spec §6.10), else the preview is never displayed.
         self.sd_control.write_text("DELAY 7000 PREVIEW 1", encoding="utf-8")
         p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
                               "-p", "A", "-m", "SD-1.5", "-o", "out", "--preview",
                               "--base-url", self.base)
-        paths = [self.outdir / "SD-1.5_0_0.preview-1.jpg",
-                 self.outdir / "SD-1.5_0_0.preview-2.jpg"]
-        versions = set()   # (path, mtime_ns): one entry per distinct write
-        settled_pairs = 0  # samples where the newest write is ≥ 2 s old (riview-settleable)
+        path = self.outdir / "SD-1.5_0_0.preview.jpg"
+        versions = set()   # mtime_ns: one entry per distinct write
+        settled_writes = 0  # samples where the newest write is ≥ 2 s old (riview-settleable)
         newest = None
         deadline = time.monotonic() + 20
         while p.poll() is None and time.monotonic() < deadline:
-            for pp in paths:
-                try:
-                    st = os.stat(pp)
-                except FileNotFoundError:
-                    continue
-                versions.add((pp.name, st.st_mtime_ns))
+            try:
+                st = os.stat(path)
+            except FileNotFoundError:
+                st = None
+            if st is not None:
+                versions.add(st.st_mtime_ns)
             if versions:
-                newest = max(versions, key=lambda v: v[1])
+                newest = max(versions)
             if newest is not None:
-                age = time.time() - newest[1] / 1e9
+                age = time.time() - newest / 1e9
                 if age >= 2.0:
-                    settled_pairs += 1
+                    settled_writes += 1
             time.sleep(0.1)
         p.communicate(timeout=10)
         self.assertEqual(p.returncode, 0)
-        self.assertFalse(any(pp.exists() for pp in paths))
+        self.assertFalse(path.exists())
         # ~7 s of sampling: first frame immediate, then one per ≥ 3 s ⇒ ≤ 4
-        # writes total across both buffers (unthrottled: ~13)
+        # writes total (unthrottled: ~13)
         self.assertLessEqual(len(versions), 4,
                              f"preview rewritten too often ({len(versions)} writes)")
-        self.assertGreaterEqual(len(versions), 3, "expected alternating buffers")
-        used = {name for name, _ in versions}
-        self.assertEqual(used, {"SD-1.5_0_0.preview-1.jpg", "SD-1.5_0_0.preview-2.jpg"},
-                         "writes must alternate between the two buffers")
-        # double-buffer guarantee: repeatedly, the newest write is ≥ 2 s old while
-        # the file still exists — i.e. riview always has a settled preview
-        self.assertGreater(settled_pairs, 0,
-                           "no settleable window observed; buffers never alternate")
+        self.assertGreaterEqual(len(versions), 2, "expected throttled writes")
+        # riview-visibility guarantee: repeatedly, the newest write is ≥ 2 s old
+        # while the file still exists — i.e. riview always has a settleable preview
+        self.assertGreater(settled_writes, 0,
+                           "no settleable window observed")
 
     def test_direct_preview_requires_direct(self):
         p = self.run_rigen("--preview", "-p", "A", "-m", "SD-1.5",
                            "--base-url", self.base, expect_exit=2)
         self.assertIn("--preview and --sd-server require --direct-sd", p.stderr)
+
+    # -- ETA suffix (§6.10, D19) -------------------------------------------------
+
+    ETA_LINE = re.compile(
+        r"sampling \d+/\d+ \((\d+)%\)(?: (\d+)(?::(\d\d))?(?::(\d\d))? left)?")
+
+    @staticmethod
+    def _eta_seconds(m):
+        h, mn, s = m.group(2), m.group(3), m.group(4)
+        if h is None:
+            return None
+        if s is None:            # M:SS
+            return int(h) * 60 + int(mn or 0)
+        return int(h) * 3600 + int(mn) * 60 + int(s)
+
+    def test_direct_eta_single(self):
+        # The fake ramp is step-quantized but aligned: progress = done/steps and
+        # step k completes at exactly k/STEPS of the delay, so the extrapolated
+        # ETA must track the true remaining time closely.
+        self.sd_control.write_text("DELAY 9000 STEPS 25", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out",
+                              "--base-url", self.base)
+        out, err = p.communicate(timeout=40)
+        self.assertEqual(p.returncode, 0)
+        rows = []
+        for ln in err.splitlines():
+            m = self.ETA_LINE.search(ln)
+            if m:
+                rows.append((int(m.group(1)), self._eta_seconds(m)))
+        self.assertGreaterEqual(len(rows), 5, f"too few progress lines: {rows}")
+        # gate: below the 2 s / 5 % warm-up there is no suffix (the 10 % line
+        # fires at ~0.9 s of a 9 s ramp)
+        early = [r for r in rows if r[0] <= 10]
+        self.assertTrue(early and early[0][1] is None,
+                        f"ETA must be hidden during warm-up: {rows}")
+        # from 30 % on (≈ 2.7 s) the suffix is present and tracks the truth
+        checked = 0
+        for pct, eta in rows:
+            if pct < 30:
+                continue
+            self.assertIsNotNone(eta, f"missing ETA at {pct}%: {rows}")
+            true_remaining = 9.0 * (1 - pct / 100.0)
+            self.assertAlmostEqual(eta, true_remaining, delta=2.5,
+                                   msg=f"ETA off at {pct}%: {rows}")
+            checked += 1
+        self.assertGreaterEqual(checked, 5, f"too few ETA lines: {rows}")
+
+    def test_direct_eta_batch(self):
+        # --count 2: two sequential jobs; the ETA must cover the WHOLE request
+        # (staying ~continuous across the job switch), not restart per job.
+        self.sd_control.write_text("DELAY 8000 STEPS 25", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out", "-n", "2",
+                              "--base-url", self.base)
+        out, err = p.communicate(timeout=40)
+        self.assertEqual(p.returncode, 0)
+        etas = []
+        for ln in err.splitlines():
+            m = self.ETA_LINE.search(ln)
+            if m and self._eta_seconds(m) is not None:
+                etas.append(self._eta_seconds(m))
+        self.assertGreaterEqual(len(etas), 4, f"too few ETA lines: {etas}")
+        # whole-request ETA: max ≈ 6 s (first line at elapsed ≈ 2 s of 8 s), and
+        # monotone decreasing within jitter — a per-job restart would jump to ~80 s
+        self.assertLessEqual(max(etas), 8, f"ETA must cover the request, not a job: {etas}")
+        for a, b in zip(etas, etas[1:]):
+            self.assertLessEqual(b, a + 1, f"ETA must not jump at a job switch: {etas}")
+        self.assertLessEqual(etas[-1], 3, f"final ETA should approach 0: {etas}")
+
+    def test_direct_eta_step_anchored(self):
+        # D19: the ETA base is re-derived only when the sampling step advances;
+        # between advances it counts down wall-clock. With the step-quantized
+        # fake (1.2 s per step) the displayed countdown must therefore never
+        # rise — the pre-D19 per-poll recomputation made it climb between steps
+        # (elapsed grows while frac is frozen) and sawtooth.
+        self.sd_control.write_text("DELAY 12000 STEPS 10", encoding="utf-8")
+        p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                              "-p", "A", "-m", "SD-1.5", "-o", "out",
+                              "--base-url", self.base)
+        out, err = p.communicate(timeout=40)
+        self.assertEqual(p.returncode, 0)
+        etas = []
+        for ln in err.splitlines():
+            m = self.ETA_LINE.search(ln)
+            if m and self._eta_seconds(m) is not None:
+                etas.append((int(m.group(1)), self._eta_seconds(m)))
+        # steps are 1.2 s apart and every step crosses a 10 % bucket: the gated
+        # events (≥ 2 s, ≥ 5 %) start at step 2 of 10 → buckets 20..90
+        self.assertGreaterEqual(len(etas), 5, f"too few ETA lines: {etas}")
+        # monotone countdown (small slack for the flip-midpoint estimate and
+        # M:SS rounding); the sawtooth regression climbs by ≈ 4 s per step here
+        for (p1, e1), (p2, e2) in zip(etas, etas[1:]):
+            self.assertLessEqual(e2, e1 + 1, f"ETA must not rise between steps: {etas}")
+        # the base tracks the true remaining time at each step flip (the fake's
+        # quantization is aligned, so ETA ≈ DELAY × (1 − pct/100))
+        for pct, eta in etas:
+            self.assertAlmostEqual(eta, 12.0 * (1 - pct / 100.0), delta=2.0,
+                                   msg=f"ETA off at {pct}%: {etas}")
+
+    def test_direct_eta_glide(self):
+        # D19 variant 1: the countdown is re-timed at each step, never jumped.
+        # The fake runs 5 fast steps (1 s) then 5 slow steps (3 s); when the
+        # slowdown becomes observable the display must GLIDE upward (user-
+        # approved) instead of snapping to the re-derived base — no displayed
+        # value may jump by more than 2 s between consecutive updates (the
+        # snapping implementation would jump by ≈ 3-4 s at the first slow step).
+        # A pseudo-terminal is used because the TTY path renders every ETA
+        # change (write-on-change); pipe-mode bucket lines are too sparse during
+        # slow steps to show the glide.
+        import pty
+        import select
+        self.sd_control.write_text(
+            "DELAY 20000 STEPS 10 SLOWAT 5 SLOWX 3", encoding="utf-8")
+        master, slave = pty.openpty()
+        env = dict(os.environ,
+                   RIGEN_FAKE_SD_LOG=str(self.sdlog),
+                   RIGEN_FAKE_SD_CONTROL=str(self.sd_control))
+        p = subprocess.Popen(
+            [sys.executable, str(RIGEN), "--direct-sd", "--sd-server", str(FAKE_SD),
+             "-p", "A", "-m", "SD-1.5", "-o", "out", "--base-url", self.base],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=slave,
+            cwd=self.tmp, env=env)
+        os.close(slave)
+        chunks = []
+        deadline = time.monotonic() + 60
+        while p.poll() is None and time.monotonic() < deadline:
+            r, _, _ = select.select([master], [], [], 0.2)
+            if r:
+                try:
+                    data = os.read(master, 65536)
+                except OSError:
+                    break
+                if data:
+                    chunks.append(data.decode("utf-8", "replace"))
+        p.wait(timeout=10)
+        try:
+            while True:
+                r, _, _ = select.select([master], [], [], 0.1)
+                if not r:
+                    break
+                data = os.read(master, 65536)
+                if not data:
+                    break
+                chunks.append(data.decode("utf-8", "replace"))
+        except OSError:
+            pass
+        os.close(master)
+        self.assertEqual(p.returncode, 0)
+        text = "".join(chunks).replace("\r\n", "\r")
+        etas = []
+        for frame in text.split("\r"):
+            if "sampling" not in frame:
+                continue
+            m = self.ETA_LINE.search(frame)
+            if m and self._eta_seconds(m) is not None:
+                etas.append(self._eta_seconds(m))
+        self.assertGreaterEqual(len(etas), 6, f"too few ETA frames: {etas}")
+        for a, b in zip(etas, etas[1:]):
+            self.assertLessEqual(b, a + 2,
+                                 f"ETA must glide, not jump: {etas}")
+        self.assertTrue(any(b > a for a, b in zip(etas, etas[1:])),
+                        f"the slowdown must show as a rising countdown: {etas}")
 
     # -- 26. interrupts ------------------------------------------------------------
 
