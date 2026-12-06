@@ -207,9 +207,19 @@ shorten/lengthen the cycle time by 1 s (floor 1 s) — while cycling the
 in-progress interval is rescaled (its elapsed time is preserved), so every
 following interval is the new full time. `space` toggles between cycle and
 pause — as `c` when not cycling, as `p` (stop and pin) while cycling (1.7.2).
-Any mode-selecting key
+`Delete` moves the currently displayed image into the target directory's
+hidden **`.trash`** subfolder (created on first use; a name collision in
+`.trash` gets a numbered part — `photo.png` → `photo.1.png` — never an
+overwrite; no confirmation prompt) with a 1 s overlay `deleted -
+Ctrl+Z to undo`, and `Ctrl+Z` **undoes** the last delete (a single
+in-memory slot, lost on quit): the image is restored under its original
+name, pinned in manual mode, and displayed immediately (rev 1.10). Any
+mode-selecting key
 (`Left`/`Right`/`Home`/`End`/`p`/`n`/`space`) stops the cycle first, then
-behaves as usual; `f`/`Esc`/`r`/double-click leave it running. In windowed or
+behaves as usual; `f`/`Esc`/`r`/double-click leave it running; `Delete`
+keeps cycling on success (the slide changes immediately and the cycle
+clock restarts — a full interval for the new image) while `Ctrl+Z` exits
+cycle mode via its manual pin (1.10). In windowed or
 full-screen mode, an effective `c`/`p`/`n`/`Up`/`Down`/`space` keypress also
 shows a brief 1 s
 on-canvas overlay — pale-yellow text on a semi-transparent gray shade,

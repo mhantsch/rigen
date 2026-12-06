@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless test suite for riview (spec §11, cases 1–8n).
+"""Headless test suite for riview (spec §11, cases 1–8q).
 
 No display required: exercises the pure selection/settle/navigation/
 fit-geometry layer with fake clocks, `--print` mode, CLI validation,
@@ -11,8 +11,10 @@ seam (§11 cases 9–43 are the manual GUI cases).
 Run:  python3 tests/test_riview.py -v
 """
 
+import contextlib
 import importlib.util
 import importlib.machinery
+import io
 import os
 import shutil
 import signal
@@ -333,7 +335,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.9.0", r.stdout)
+        self.assertIn("riview 1.10.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -1019,6 +1021,8 @@ def make_fake_window(Window, **kw):
     # Prompt copy (rev 1.8.1, R34): the clipboard seam, recorded:
     w._clipboard = []
     w._clipboard_set = lambda text: w._clipboard.append(text)
+    # Delete to trash & undo (rev 1.10, R36/R37): the undo slot:
+    w.last_deleted = None
     w.header = _Rec()
     for k, v in kw.items():
         setattr(w, k, v)
@@ -3157,13 +3161,18 @@ class TestKeyboardHelp(unittest.TestCase):
                 if a[0] == "set_text"]
 
     def test_help_text_matches_spec(self):
-        # Normative strings (spec §5.9): 13 lines — `Keys` header +
-        # 12 key lines (the R33 `i` line, rev 1.8) — exact frame.
+        # Normative strings (spec §5.9): 15 lines — `Keys` header +
+        # 14 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines, R36/R37)
+        # — exact frame.
         lines = riview.HELP_TEXT.split("\n")
-        self.assertEqual(len(lines), 13)
+        self.assertEqual(len(lines), 15)
         self.assertEqual(lines[0], "Keys")
         self.assertEqual(
             lines[1], "  Left / Right     display older / newer image")
+        self.assertEqual(
+            lines[7], "  Delete           move image to .trash")
+        self.assertEqual(
+            lines[8], "  Ctrl+Z           undo last delete")
         self.assertEqual(
             lines[-2], "  i                show prompt information")
         self.assertEqual(lines[-1], "  q                quit")
@@ -4045,6 +4054,401 @@ class TestPromptCopy(unittest.TestCase):
         lib.gdk_display_get_default()
         lib.gdk_display_get_clipboard
         lib.gdk_clipboard_set_text
+
+
+class TestTrashNaming(unittest.TestCase):
+    """rev 1.10 case 8q (R36/R37, §5.12): the pure trash-naming and
+    post-delete-target functions — no display, no GTK."""
+
+    # -- trash_dest: collision → numbered part, never overwrite -----------
+    def test_dest_free_name(self):
+        self.assertEqual(riview.trash_dest(["b.png"], "a.png"), "a.png")
+        self.assertEqual(riview.trash_dest([], "photo.png"), "photo.png")
+
+    def test_dest_collision_numbered(self):
+        self.assertEqual(
+            riview.trash_dest(["photo.png"], "photo.png"), "photo.1.png")
+        self.assertEqual(
+            riview.trash_dest(["photo.png", "photo.1.png"], "photo.png"),
+            "photo.2.png")
+        # the scan takes the FIRST free name, not the highest counter:
+        self.assertEqual(
+            riview.trash_dest(["photo.png", "photo.2.png"], "photo.png"),
+            "photo.1.png")
+
+    def test_dest_multi_dot(self):
+        self.assertEqual(
+            riview.trash_dest(["a.b.png"], "a.b.png"), "a.b.1.png")
+
+    def test_dest_no_extension(self):
+        self.assertEqual(riview.trash_dest(["photo"], "photo"), "photo.1")
+
+    def test_dest_same_rule_both_ways(self):
+        # The one helper serves the way back from .trash (R37):
+        self.assertEqual(
+            riview.trash_dest(["photo.png"], "photo.png"), "photo.1.png")
+
+    # -- delete_target: newer neighbour, else newest, else None ------------
+    def test_target_newer_neighbour(self):
+        # ordered: newest first (§4.3 order). The deleted image sorted
+        # between b.png and c.png → the newer neighbour is b.png:
+        ordered = [("/d/c.png", 300, 1), ("/d/b.png", 200, 1),
+                   ("/d/a.png", 100, 1)]
+        self.assertEqual(
+            riview.delete_target(ordered, ("/d/x.png", 150, 1)), "/d/b.png")
+
+    def test_target_deleted_was_newest(self):
+        # The deleted image was the newest → ordered[0] is the answer:
+        ordered = [("/d/b.png", 200, 1), ("/d/a.png", 100, 1)]
+        self.assertEqual(
+            riview.delete_target(ordered, ("/d/c.png", 300, 1)), "/d/b.png")
+
+    def test_target_deleted_was_oldest(self):
+        # The deleted image is older than everything left → the adjacent
+        # newer image is the oldest remaining one:
+        ordered = [("/d/b.png", 200, 1), ("/d/a.png", 100, 1)]
+        self.assertEqual(
+            riview.delete_target(ordered, ("/d/z.png", 50, 1)), "/d/a.png")
+
+    def test_target_no_candidates(self):
+        self.assertIsNone(riview.delete_target([], ("/d/a.png", 100, 1)))
+
+    def test_target_tiebreak_matches_nav_order(self):
+        # Same (mtime, path) ordering as the navigation list: the
+        # adjacent newer image is the one right after it in that order:
+        ordered = [("/d/b.png", 100, 1), ("/d/a.png", 100, 1)]
+        self.assertEqual(
+            riview.delete_target(ordered, ("/d/x.png", 99, 1)), "/d/a.png")
+
+    # -- .trash never enters a candidate scan (§5.1) -----------------------
+    def test_trash_not_a_candidate(self):
+        d = tempfile.mkdtemp(prefix="riview-trashscan-")
+        try:
+            now = time.time()
+            write(os.path.join(d, "a.png"), mtime=now - 300)
+            os.makedirs(os.path.join(d, riview.TRASH_DIRNAME))
+            write(os.path.join(d, riview.TRASH_DIRNAME, "b.png"),
+                  mtime=now - 300)
+            cands = riview.scan_candidates(d, riview.DEFAULT_EXTENSIONS_SET)
+            self.assertEqual([c[0] for c in cands],
+                             [os.path.join(d, "a.png")])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestTrashAndUndo(unittest.TestCase):
+    """rev 1.10 (R36/R37, §5.12): the headless half of cases 49/50 —
+    the delete/undo surface against the real RiviewWindow methods with
+    a fake window (no display). The on-screen surface (popups in full
+    screen, the immediate restore display) is the manual half."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="riview-trash-")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _win(self, **kw):
+        return make_fake_window(self.Window, dir_abs=self.d, **kw)
+
+    def _path(self, name):
+        return os.path.join(self.d, name)
+
+    def _img(self, name, age_s=300, data=b"hello"):
+        p = self._path(name)
+        write(p, data, mtime=time.time() - age_s)
+        return p
+
+    def _snap(self, p, age_s=300):
+        st = os.stat(p)
+        return riview.Snapshot(p, st.st_mtime_ns, st.st_size)
+
+    def _texts(self, w):
+        return [a[1][0] for a in w._feedback_label.calls
+                if a[0] == "set_text"]
+
+    def _trash(self):
+        t = os.path.join(self.d, riview.TRASH_DIRNAME)
+        return sorted(os.listdir(t)) if os.path.isdir(t) else []
+
+    def _delete(self, w):
+        return self.Window._on_key(w, None, self.Gdk.KEY_Delete, 0, 0)
+
+    def _undo(self, w, *mods):
+        state = int(self.Gdk.ModifierType.CONTROL_MASK)
+        for m in mods:
+            state |= int(m)
+        return self.Window._on_key(w, None, self.Gdk.KEY_z, 0, state)
+
+    # -- R36: the move itself ---------------------------------------------
+    def test_delete_moves_to_trash(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        self.assertFalse(os.path.exists(p))
+        self.assertEqual(self._trash(), ["a.png"])
+        self.assertEqual(w.last_deleted, (self._path(riview.TRASH_DIRNAME
+                                                      + "/a.png"), p))
+        self.assertEqual(self._texts(w), ["deleted - Ctrl+Z to undo"])
+
+    def test_delete_key_bound_shift_tolerated(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        handled = self.Window._on_key(w, None, self.Gdk.KEY_Delete, 0,
+                                      int(self.Gdk.ModifierType.SHIFT_MASK))
+        self.assertTrue(handled)
+        self.assertEqual(self._trash(), ["a.png"])
+
+    def test_delete_collision_numbered(self):
+        # a.png was deleted before under the same name:
+        t = os.path.join(self.d, riview.TRASH_DIRNAME)
+        os.makedirs(t)
+        open(os.path.join(t, "a.png"), "wb").close()
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        self.assertEqual(self._trash(), ["a.1.png", "a.png"])  # sorted
+
+    # -- R36: preconditions — silent no-ops -------------------------------
+    def test_delete_no_snapshot_noop(self):
+        for kw in ({}, {"mode": "none"}, {"image_gone": True}):
+            w = self._win(**kw)
+            self._delete(w)
+            self.assertFalse(os.path.isdir(self._path(riview.TRASH_DIRNAME)))
+            self.assertIsNone(w.last_deleted)
+            self.assertEqual(self._texts(w), [])
+
+    def test_delete_externally_gone_noop(self):
+        # The snapshot's file no longer exists at its path (deleted
+        # externally — incl. a live hold on it): nothing to move:
+        p = self._img("a.png")
+        s = self._snap(p)
+        os.unlink(p)
+        w = self._win(snapshot=s)
+        self._delete(w)
+        self.assertIsNone(w.last_deleted)
+        self.assertEqual(self._texts(w), [])
+
+    # -- R36: failure path --------------------------------------------------
+    def test_delete_failure_pins_and_warns(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        # .trash uncreatable: a FILE blocks the makedirs:
+        open(self._path(riview.TRASH_DIRNAME), "wb").close()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self._delete(w)
+        self.assertTrue(os.path.exists(p))  # file stays
+        self.assertEqual(w.pinned_path, p)  # manual pin, display unchanged
+        self.assertIsNone(w.last_deleted)   # slot not filled
+        self.assertEqual(self._texts(w), ["delete failed"])
+        self.assertIn("delete failed", err.getvalue())
+
+    # -- R36: post-delete display per mode ----------------------------------
+    def test_delete_live_shows_one_back(self):
+        a = self._img("a.png", age_s=400)
+        b = self._img("b.png", age_s=200)
+        w = self._win(snapshot=self._snap(b, age_s=200))
+        self._delete(w)
+        # live mode: the hold ends for the deleted version; the immediate
+        # rescan (watcher) selects the newest remaining settled image:
+        self.assertIn(0, w.watcher.rescans)
+        w.on_rescan()
+        self.assertEqual(w.decoder.requests[-1][1], a)
+        self.assertIsNone(w.pinned_path)
+
+    def test_delete_manual_pins_newer_neighbour(self):
+        a = self._img("a.png", age_s=400)
+        b = self._img("b.png", age_s=300)
+        c = self._img("c.png", age_s=200)
+        w = self._win(snapshot=self._snap(b, age_s=300), pinned_path=b)
+        self._delete(w)
+        self.assertEqual(w.pinned_path, c)  # the newer neighbour
+        self.assertEqual(w.decoder.requests[-1][1], c)
+
+    def test_delete_manual_oldest_falls_to_newest(self):
+        a = self._img("a.png", age_s=300)
+        b = self._img("b.png", age_s=200)
+        w = self._win(snapshot=self._snap(a, age_s=300), pinned_path=a)
+        self._delete(w)
+        self.assertEqual(w.pinned_path, b)  # no newer → newest
+
+    def test_delete_last_image_clears_pin_to_waiting(self):
+        a = self._img("a.png")
+        w = self._win(snapshot=self._snap(a), pinned_path=a)
+        self._delete(w)
+        self.assertIsNone(w.pinned_path)
+        self.assertIsNone(w.snapshot)
+        self.assertIn(("set_text", ("Waiting for images…",)),
+                      w.waiting_label.calls)
+
+    def test_delete_cycle_changes_and_restarts_clock(self):
+        a = self._img("a.png", age_s=400)
+        b = self._img("b.png", age_s=300)
+        c = self._img("c.png", age_s=200)
+        w = self._win(snapshot=self._snap(b, age_s=300),
+                      cycle_mode=True, cycle_s=9)
+        before = time.monotonic()
+        self._delete(w)
+        self.assertTrue(w.cycle_mode)  # delete keeps cycle mode running
+        self.assertEqual(w.decoder.requests[-1][1], c)  # newer neighbour
+        self.assertIsNotNone(w.cycle_deadline)
+        # the clock RESTARTED: deadline = now + cycle_s (full interval):
+        self.assertGreaterEqual(w.cycle_deadline, before + 9)
+        self.assertGreaterEqual(w.cycle_interval_start, before)
+
+    # -- R37: undo ----------------------------------------------------------
+    def test_undo_restores_original_name_and_pins(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        self._undo(w)
+        self.assertTrue(os.path.exists(p))
+        self.assertEqual(self._trash(), [])
+        self.assertEqual(w.pinned_path, p)
+        self.assertFalse(w.cycle_mode)  # manual pin — exits cycle mode
+        self.assertTrue(w._pin_first_display)  # immediate display (R21)
+        self.assertIsNone(w.last_deleted)  # the slot is cleared
+        self.assertEqual(self._texts(w),
+                         ["deleted - Ctrl+Z to undo", "undo - image restored"])
+        w.on_rescan()  # the deferred immediate rescan displays it now
+        self.assertEqual(w.decoder.requests[-1][1], p)
+
+    def test_undo_mtime_preserved(self):
+        p = self._img("a.png")
+        mtime = os.stat(p).st_mtime_ns
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        self._undo(w)
+        self.assertEqual(os.stat(p).st_mtime_ns, mtime)
+
+    def test_undo_collision_renamed(self):
+        # The original name was retaken between delete and undo:
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        fresh = self._img("a.png", age_s=10)  # regenerated in the meantime
+        fresh_mtime = os.stat(fresh).st_mtime_ns
+        self._undo(w)
+        self.assertEqual(os.stat(fresh).st_mtime_ns, fresh_mtime)  # intact
+        self.assertTrue(os.path.exists(self._path("a.1.png")))
+        self.assertEqual(w.pinned_path, self._path("a.1.png"))
+
+    def test_undo_trashed_gone_fails_and_clears(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        os.unlink(w.last_deleted[0])  # the user emptied .trash
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self._undo(w)
+        self.assertIsNone(w.last_deleted)
+        self.assertEqual(self._texts(w)[-1], "undo failed")
+        self.assertIn("undo failed", err.getvalue())
+        self.assertIsNone(w.pinned_path)  # display and mode unchanged
+
+    def test_undo_failure_clears_slot_no_retry(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        os.unlink(w.last_deleted[0])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self._undo(w)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self._undo(w)  # slot empty: silent, no further overlay
+        self.assertEqual(self._texts(w).count("undo failed"), 1)
+
+    def test_undo_empty_slot_silent(self):
+        w = self._win()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self._undo(w)
+        self.assertEqual(self._texts(w), [])
+        self.assertEqual(err.getvalue(), "")
+
+    def test_slot_one_deep_overwritten(self):
+        a = self._img("a.png")
+        b = self._img("b.png")
+        w = self._win(snapshot=self._snap(a))
+        self._delete(w)
+        w.snapshot = self._snap(b)
+        self._delete(w)  # the newer delete overwrites the slot
+        self.assertEqual(w.last_deleted[1], b)
+        self._undo(w)
+        self.assertTrue(os.path.exists(b))   # b is restored …
+        self.assertFalse(os.path.exists(a))  # a.png stays in .trash — it is
+        self.assertEqual(self._trash(), ["a.png"])  # no longer undoable
+        self.assertIsNone(w.last_deleted)
+
+    # -- key dispatch surface -------------------------------------------------
+    def test_ctrl_z_modifier_match(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        self.assertTrue(self._undo(w, self.Gdk.ModifierType.SHIFT_MASK))
+        self.assertTrue(os.path.exists(p))
+
+    def test_bare_z_not_shortcut(self):
+        w = self._win()
+        handled = self.Window._on_key(w, None, self.Gdk.KEY_z, 0, 0)
+        self.assertFalse(handled)
+
+    def test_ctrl_shift_z_other_combos_gate(self):
+        # Ctrl+Shift+Z is tolerated like Ctrl+Shift+C; other modifiers
+        # are not:
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        state = (int(self.Gdk.ModifierType.CONTROL_MASK)
+                 | int(self.Gdk.ModifierType.SHIFT_MASK)
+                 | int(self.Gdk.ModifierType.META_MASK))
+        self.assertFalse(self.Window._on_key(w, None, self.Gdk.KEY_z, 0,
+                                             state))
+
+    def test_delete_dismisses_help_then_deletes(self):
+        # R32 bound-key rule: the help overlay closes first, then the
+        # key executes:
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        w._help_visible = True
+        w._help_label = _FakeFeedbackLabel()
+        self._delete(w)
+        self.assertFalse(w._help_visible)
+        self.assertEqual(self._trash(), ["a.png"])
+
+    def test_undo_dismisses_help_then_restores(self):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p))
+        self._delete(w)
+        w._help_visible = True
+        w._help_label = _FakeFeedbackLabel()
+        self._undo(w)
+        self.assertFalse(w._help_visible)
+        self.assertTrue(os.path.exists(p))
+
+    def test_delete_in_cycle_failure_stops_cycle(self):
+        # Failed delete pins → manual: the cycle stops (R36):
+        p = self._img("a.png")
+        w = self._win(snapshot=self._snap(p), cycle_mode=True, cycle_s=9)
+        w._cycle_tick_id = 1  # an int source id (GLib.source_remove type)
+        open(self._path(riview.TRASH_DIRNAME), "wb").close()
+        with contextlib.redirect_stderr(io.StringIO()):
+            self._delete(w)
+        self.assertFalse(w.cycle_mode)
+        self.assertEqual(w.pinned_path, p)
 
 
 if __name__ == "__main__":

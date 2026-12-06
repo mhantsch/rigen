@@ -1,6 +1,6 @@
 # riview — Reloading Image Viewer — Software Specification & Design
 
-**Status:** rev 1.9 — **live-mode hold** (new R35 + §5.11; §5.2/§5.3 amended; `--stable-ms` (§4.1) now sizes the **hold window** with the **settle window derived at 80 %** of it; `riview` 1.9.0 — **implemented**). Rev 1.8 — prompt information overlay: `i` (R18 conventions)
+**Status:** rev 1.10 — **delete to trash + undo** (new R36/R37 + new §5.12; `Delete` moves the displayed image into the target directory's `.trash` subfolder — overlay `deleted - Ctrl+Z to undo`; `Ctrl+Z` restores the last deleted image, pinned in manual mode — overlay `undo - image restored`; §1/§3.1/§4.4/§5.8/§5.9/§10 amended; D21/D22; `riview` 1.10.0 — **implemented**). Rev 1.9 — **live-mode hold** (new R35 + §5.11; §5.2/§5.3 amended; `--stable-ms` (§4.1) now sizes the **hold window** with the **settle window derived at 80 %** of it; `riview` 1.9.0 — **implemented**). Rev 1.8 — prompt information overlay: `i` (R18 conventions)
 toggles a **persistent** on-canvas overlay showing the generation prompt
 embedded in the **currently displayed** image — or `no information` — which
 updates on every display change (new R33 + §5.10; the §5.9 help list gains
@@ -57,6 +57,7 @@ prints the `VERSION` constant (§12.3).
 | 1.7 | **Full-screen keypress feedback (new R30 + §5.8, §4.4, §12.7/§12.9):** in `--fullscreen` mode (R16) the header — the feedback channel for cycle mode and keypresses in windowed mode (R10/R28) — is hidden, so the spec owner asked for short, on-canvas feedback of mode-changing keypresses. The **effective** keypresses `c`, `p`, `n`, `Up`/`Down` now show an overlay — pale-yellow text (2.5× the normal size) on a semi-transparent gray shade, centered horizontally with its bottom edge about 10% up from the bottom of the canvas — for **1 second**: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s` (N = the current cycle time). No-op keypresses show nothing — the overlay fires only when the keypress effects its named change, mirroring the §4.4/§5.5/§5.7 no-op rules (e.g. `c` while cycling / idle / single-file, `n` in live mode, `p` in manual / image-gone / waiting, `Down` at the 1 s floor). The overlay is shown in **windowed and full-screen modes alike** (pre-release amendment — originally full-screen-only, the windowed header keeps its persistent status instead of acting as the sole feedback channel); a further feedback keypress within the 1 s replaces the text and restarts the timer (last wins); a full-screen toggle (`f`/`Esc`/double-click) dismisses an active overlay immediately; nothing is shown at startup (e.g. `--cycle --fullscreen` opens without one). Purely cosmetic: the cycle clock (R28), selection (R3), decode (R7), and window size (R24) are unaffected; `f`/`Esc`/`r`/double-click/`q` show no overlay; `--print` unaffected (no window). R16 amended with the transient exception. Behaviour change: rev 1.7 ↔ `riview` 1.7.0. §11 cases 8k + 37. **Pre-release amendment (spec owner, before any 1.7 release):** the overlay is **not** full-screen-only — it shows in **windowed mode too** (the header keeps its persistent status, R10 — the overlay is the transient confirmation in both modes; the no-doubling rationale is retired), and its bottom edge is 10% up from the **canvas** bottom (the image area below the header bar — full-screen appearance is unchanged, there canvas == window), measured from the canvas container's allocated height at show time. Tracked as `riview` 1.7.1. §11 case 38. **Pre-release amendment 2 (spec owner, `riview` 1.7.2):** `space` **toggles between cycle and pause** — while not cycling it acts exactly as `c` (starts the cycle, overlay `cycle on: {N}s`), while cycling it acts exactly as `p` (stops the cycle and pins the current slide, overlay `pause`); no new mode, state, or message — an alias chosen by the current mode, inheriting all `c`/`p` no-op rules (R31, §4.4, §5.7, §11 cases 8l + 39). **Pre-release amendment 3 (spec owner, `riview` 1.7.4):** the **file target** (R21) is no longer a single-file watch mode — `riview IMG` now watches the **containing directory in full** and **starts in manual mode, pinned to that file**: the file displays **immediately** at process start (no initial settle wait), in-place updates reload once settled (R4), and every directory-mode key works from there (`Left`/`Right`/`Home`/`End`/`p`/`n`/`c`/`space` — all former "no observable effect in single-file mode" clauses are retired); the target file stays in the navigation list even when its extension is not in the `--extensions` set (the target file's own extension bypasses the filter; the default-set gate, exit 2, is unchanged); `--cycle` and `c` start the cycle **at the file** (R29's oldest-start rule does not apply — the explicit file is the start anchor); deleting the file at runtime lands in the **image-gone** state (R23; pin persists, reappearing restores). The term "single-file mode" is retired (now "file target"). §11 cases 27/30 rewritten, case 40 new. **Pre-release amendment 4 (spec owner, `riview` 1.7.5):** **keyboard help overlay** — `h` or `?` shows a list of all function keys with a short description for each (normative text, §5.9), in **all windowed states** (live, manual, cycle, waiting, idle, image-gone) and in both windowed and full-screen modes, **centered** on the canvas (same visual family as R30, normal font size). It **stays on screen until the next keypress**: that keypress **always** dismisses the overlay — if it is a bound function key it is **executed as usual** (a no-op dispatch also dismisses; the dismissing keypress's R30 feedback shows as usual, so the two overlays never coexist), any other key simply dismisses and keeps the current image or message screen; `h`/`?` themselves only dismiss (no re-show). Purely cosmetic (R28 clock / R3 selection / R7 decode / R24 sizing unaffected — cycle slides continue under the overlay). Nothing shown at startup; `--print` unaffected. New R32 + §5.9 + §4.4 row; §11 case 41. |
 | 1.8 | **Prompt information overlay (new R33 + §5.10, §4.4, §5.9, §12.7/§12.9/§12.11):** the spec owner asked for the generation prompt embedded in `rigen` images to be visible while viewing. `i` (R18 conventions) **toggles** a **persistent** on-canvas overlay showing the prompt extracted from the **currently displayed** image file — or **`no information`** when none is found, which includes every state with no displayed image (waiting (R8), idle (R22), image-gone (R23)). Display: word-wrapped at **80 % of the canvas width**, pale-yellow text at **1.5×** on the R30 gray shade, bottom-center column with its bottom edge **22 %** up from the canvas bottom — **above** the R30 feedback zone (bottom edge 10 %), so a 1 s R30 feedback can appear below it without overlap and expire as usual; content beyond **50 % of the canvas height** is elided (`…` on the last visible line). **Persistence:** no timer — stays until `i` again; every **display change** (movement keys, `p`, `n`, cycle advances, live arrivals, in-place updates) re-extracts the prompt from the newly displayed file and **updates the text in place**. **Exclusivity (spec owner):** the info overlay and the keyboard help (R32) **never coexist** — `i` dismisses the help (the R32 dismiss-then-dispatch rule) and shows the info overlay; `h`/`?` dismiss the info overlay and show the help; **no state is remembered** (dismissing one does not re-show the other). `i` shows **no** R30 feedback (the overlay is its own feedback); `f`/`Esc`/double-click do **not** dismiss the info overlay — a full-screen toggle keeps it, repositioned from the new canvas dimensions. **Sources (initial set — revisitable):** PNG `tEXt`/`zTXt`/`iTXt` chunks with keys `parameters`/`prompt`/`Prompt`/`Comment` — the prompt is the text before the first `Steps:`/`CFG scale:`/`Sampler:`/`Seed:`/`Size:` line (the stable-diffusion.cpp convention); JPEG/WebP EXIF `UserComment`; the read is bounded to the **first 8 MiB** (nothing within the bound → `no information`). The §5.9 help list gains the line `i   show prompt information` (13 lines). R16 amended (the info overlay is the second full-screen exception). Purely cosmetic: R28 clock, R3 selection, R7 decode, R24 sizing unaffected — in cycle mode the timer ticks under the overlay and slide changes update its text. Nothing shown at startup; `--print` unaffected. Behaviour change: rev 1.8 ↔ `riview` 1.8.0. §11 case 42 + 8m; case 41 extended. **Pre-release amendment 5 (spec owner, `riview` 1.8.1):** **prompt copy** — with the window focused, `Ctrl+C` (Shift tolerated) **copies the generation prompt of the currently displayed image to the system clipboard** — the **same text the R33 overlay shows** (the §5.10/§12.11 extraction). An **effective** copy shows the R30 overlay `prompt copied` (1 s); when nothing can be copied — no displayed image (waiting (R8), idle (R22), image-gone (R23)) or a file without a prompt — the keypress is a no-op: **no clipboard write and no overlay** (R30 effective-only). It is a **hidden feature**: the §5.9 help list is unchanged (13 lines). With the help (R32) displayed it **dismisses it first** (the R32 dismiss-then-dispatch rule — a bound key), and the `prompt copied` overlay then appears (R30 and R32 never coexist); with the info overlay (R33) displayed it **leaves it in place** and copies the same text it shows. The **terminal** `Ctrl+C` (SIGINT) and `SIGTERM` still quit (R18 clarified — the window-focused *keypress* is the copy, not a quit). Purely cosmetic beyond the clipboard write: R28 clock, R3 selection, R7 decode, R24 sizing unaffected — cycle mode keeps ticking. `--print` unaffected (no window). New R34 + §4.4 row + §5.10 bullet; §11 case 43 + 8n; case 23 clarified. Spec stays rev 1.8; tracked as `riview` 1.8.1. **Pre-release fix (latent R18 defect, found while verifying case 43):** this GLib/PyGObject invokes the `unix_signal_add` closure with **no arguments** — the old `signum`-required signature raised a `TypeError` on the first terminal `Ctrl+C` (and, the source being one-shot, consumed the handler, so the second press had to reach Python's default path); the closure signature now accepts both calling conventions (§13.2). **Pre-release patch (spec owner, `riview` 1.8.2):** **letterboxed prompt overlay** — the R33 wrap width now follows the **rendered** image width (80 % of it, the letterbox extent under the current R24 layout), **capped at 80 % of the canvas width** (an image wider than the window: unchanged) and **floored at 50 % of the canvas width** (a letterboxed image narrower than 62.5 % of the canvas keeps a usable column); update-on-swap now re-applies the wrap width (it can change between slides) and `r` repositions the overlay while visible (a re-fit can change the rendered image width). Everything else about the overlay is unchanged. §5.10/§12.7; §11 case 8o new, case 42 extended. Spec stays rev 1.8; tracked as `riview` 1.8.2. **Pre-release patch (spec owner, `riview` 1.8.3):** **reflow on window resize** — a windowed-mode window resize (drag) now reflows the R33 overlay live: while visible, a **50 ms GLib timeout** (no resize signal, the R30 constraint) reads the canvas's allocated size and, on change, re-applies wrap / elision / bottom margin from the **cached full extracted text** (no re-extraction — a resize changes no file; unelided so a grow de-elides); installed on show, removed on hide/shutdown (zero cost when hidden). R30's 1 s feedback and the R32 help remain show-time-only (transient text). During verification the original frame-clock tick mechanism was replaced by this timeout: this PyGObject invokes tick callbacks with a non-standard argument count (a TypeError on the first frame — the §13.2 convention family); the zero-argument timeout convention is the one proven throughout the program. §5.10/§12.7; §11 case 8p new, case 42 extended. Spec stays rev 1.8; tracked as `riview` 1.8.3. |
 | 1.9 | **Live-mode hold (new R35 + new §5.11; §5.2, §5.3, §4.1, glossary amended):** in live mode, when the displayed version ceases to be a settled candidate — the file deleted/renamed away, or an in-place rewrite still settling — the display **holds the last decoded frame** instead of jumping to the newest settled other candidate or blanking into the waiting state. The hold ends, **replacement-first on every rescan**: the same path settles again (restoration, R4/R6) → display it; a **strictly newer** candidate settles → display it; otherwise, after a full **hold window** of quiet with no newer settled candidate → the previous live behavior (newest settled other, else waiting). `--stable-ms` (name unchanged — deliberately: it sizes how long the image is held "stable" and how stable a rival file must be) now sizes the **hold window**, and the **settle window is 80 % of it** (default: hold 2000 ms → settle 1600 ms) — a successor published at the moment of removal therefore settles ~20 % before expiry, and the replacement-first ordering makes even the equality case safe. Keypresses act immediately per §4.4 and end the hold (mode changes discard it); manual (image-gone, R23) and cycle (R27) modes unchanged. Motivation: rigen `--direct-sd --preview` deletes its preview buffers the instant the final image is written (rigen spec §6.10). §11 cases 44–48. Decision D20. **Implemented as `riview` 1.9.0.** |
+| 1.10 | **Delete to trash + undo (new R36/R37 + new §5.12; §1, §3.1, §4.4, §5.8, §5.9, §10 amended; D21/D22):** the spec owner asked for in-viewer deletion. `Delete`/`Del` (R18 conventions) **moves the currently displayed image** into the target directory's **trash folder** — the subfolder `.trash`, created on first use — with **no confirmation prompt**; a name collision in `.trash` never overwrites: a numbered part is appended before the extension (`photo.png` → `photo.1.png`, `photo.2.png`, …). A successful delete fills the **single undo slot** (in-memory only, one image deep) and shows the R30 overlay `deleted - Ctrl+Z to undo` (1 s); the display then follows the **current mode** — **live** stays live and displays the newest settled candidate ("one back"; waiting state R8 if none), **manual** stays manual and pins the **newer neighbour** of the deleted image if there is one, else the newest candidate (no candidates left → pin cleared, waiting state — the image-gone state is for files that disappear on their own), **cycle** stays in cycle mode but the slide **changes immediately** (newer neighbour, else newest) and the **cycle clock restarts** — the new slide is shown for a full cycle interval (spec owner: a deliberate exception to R28's not-reset rule). A **failed** move leaves the file in place, shows the R30 overlay `delete failed` (1 s) + one stderr line, and enters manual mode pinned to the unchanged display. **Undo — `Ctrl+Z` (R37):** renames the last deleted image back from `.trash` to its **original name** (numbered-part rule if the name was retaken in the meantime — never overwrite), switches to **manual mode pinned to the restored file** (exits cycle mode), displays it **immediately — no settle wait** (file-target semantics, R21), shows `undo - image restored` (1 s), and clears the slot; when the trashed file is gone (user emptied `.trash` or moved it out) or the move back fails: `undo failed` (1 s), slot cleared, one stderr line, display and mode unchanged; an empty slot is a silent no-op. `Delete` is a no-op when no image is displayed (waiting / idle / image-gone, or a live hold on an externally deleted file, §5.11). `.trash` is hidden and a subdirectory → never a candidate, never scanned (R5/§5.1) — invisible to selection and `--print`. The §5.9 help list gains the lines `Delete` and `Ctrl+Z` (15 lines); prompt copy (R34) stays hidden. Design-goal amendment: riview is no longer strictly read-only — the delete/undo renames of the displayed image are the sole writes (§3.1). No confirmation, no trash management, no multi-level or persistent undo (§10). §11 cases 8q + 49/50. Behaviour change: rev 1.10 ↔ `riview` 1.10.0. **Implemented as `riview` 1.10.0.** |
 
 ---
 
@@ -106,6 +107,10 @@ the header keeps its persistent status while the overlay is the transient
 confirmation (`space` shows the text of its dispatched action, R31; R30,
 §5.8).
 
+Since rev 1.10 the `Delete` key also **manages images**: it moves the displayed image
+into a hidden `.trash` subfolder of the watched directory (R36), and `Ctrl+Z`
+**restores the last deleted image** — pinned in manual mode (R37).
+
 Design goals, in order:
 
 1. **Reactive** — the newest settled image is shown within one settle window of the file
@@ -114,7 +119,10 @@ Design goals, in order:
    failed load (dual buffer).
 3. **Simple** — a single executable file; no pip packages; no config files; no persistent state.
 
-`riview` never modifies the watched directory. It is a read-only observer and renderer.
+Until rev 1.10, `riview` never modified the watched directory: a read-only observer and
+renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
+**displayed image** is moved into — and back out of — the target directory's hidden
+`.trash` subfolder; nothing else is ever written, renamed, or deleted.
 
 ---
 
@@ -142,6 +150,8 @@ Design goals, in order:
 | **cycle mode** | The slide-show display mode: the display advances automatically through the settled images toward the newer end, wrapping from the newest to the oldest (R27, §5.7). Live following is suspended while cycling. |
 | **cycle time** | The interval between cycle advances; `--cycle-time`, integer seconds, minimum 1, default **9**; dynamically adjustable with `Up`/`Down` (R28). |
 | **cycle advance** | One step of the cycle: the display moves to the next settled image toward the newer end, or wraps to the oldest (R27, §5.7). |
+| **trash folder** | The hidden subdirectory `.trash` of the target directory: the destination of deleted images (R36, §5.12). Created on first use; hidden and a subdirectory → never a candidate, never scanned; never managed by riview beyond the delete/undo renames. |
+| **undo slot** | The single in-memory record of the last successful delete — the trashed path plus the original path — that `Ctrl+Z` restores (R37, §5.12). Overwritten by a newer delete, cleared by an undo (success or failure), lost on exit. |
 | **canvas** | The part of the window covered by the picture widget — the window minus the header bar; the black letterbox (R17) is inside it. |
 | **fit mode** | The `--fit`/`--fit-window` value: `ratio` (default), `exact`, or `off` (R24, §5.6). |
 | **fit pass** | The one-time window resize on the first displayed load that matches the canvas to the image's geometry (R24); re-runnable on demand via `r`. |
@@ -185,12 +195,14 @@ Design goals, in order:
 | R27 | **Cycle mode — slide show (directory mode):** with the window focused, `c` (or `space` when not cycling, R31 — R18 key conventions) enters **cycle mode**: starting at the currently displayed image, the display **advances** one settled image at a time toward the **newer** end of the navigation list (§5.5) every **cycle time** (R28); when the newest settled image is reached, the cycle **wraps to the oldest** settled image and continues. Only **settled** candidates are ever shown — a file still inside its settle window is never a slide (§5.5 rationale). While cycling, live following is **suspended** (R3): newly settled images do **not** interrupt the display; they join the cycle list at the newest end and are shown when the cycle reaches them — the cycle **grows** as new images settle, and files deleted from the directory drop out of the list. Each advance is a normal decode request (dual-buffered, R7); a slide whose version fails to decode (R15) is skipped by subsequent advances, never retried. The cycle position is **re-derived from an anchor on every advance** (the displayed version's entry in the list, or its virtual `(mtime, path)` position when the displayed file is not a settled candidate — §5.5 anchor rules), never stored as an index, so the list may grow and shrink underneath the cycle. Any keypress that selects a display mode **exits cycle mode first**, then applies its normal semantics: `Left`/`Right`/`Home`/`End`/`p` are two-phase as usual (R23/R25/R26) — the attempt resolves against the currently displayed image and then pins it (→ manual mode); `n` exits to **live** mode (newest, R3 resumed). Keys that do not select a display mode — `f`, `Esc`, `r`, the canvas double-click — leave cycle mode running. `c` while already in cycle mode is a no-op. If the currently shown slide ceases to be a candidate (deleted, renamed away), the canvas **holds the last decoded slide** (no image-gone state while cycling); the next advance continues from where that image was (virtual anchor). If no settled candidate exists (nothing on the list), the display shows the waiting state (R8) and cycle mode **stays active** — the first settling candidate becomes a slide at the next advance. `c` in the waiting state enters cycle mode immediately (armed): no advance occurs until the first candidate settles. An in-place update of the displayed slide reloads once settled (R4), as with pinning; the next advance anchors on the new version. In the idle state (R22) there is no directory. For a file target (R21) the cycle starts from the target file, which is a member of the navigation list (§5.1). Advances never resize the window (R24); `--print` unaffected. |
 | R28 | **Cycle time:** the cycle time is set by `--cycle-time` — **integer seconds, minimum 1, default 9** (`0` or negative → usage error, exit 2). `Up`/`Down` (R18 key conventions) **increase / decrease the cycle time by 1 second** at any time — during *or* outside cycle mode — without changing the mode or the display; `Down` at the minimum (1 s) has no effect. An adjustment **rescales the current interval immediately**: the elapsed time of the in-progress slide is preserved — its deadline becomes `now + (new time − elapsed)`; if the new time is **shorter** than the elapsed time (the slide has already outlived its new allotment) the advance fires at the next tick; every following interval is the new full cycle time (worked example: 9 s with 2 s elapsed, `Down`×2 → 7 s → this slide advances after 5 s, the next image gets a full 7 s). The first advance occurs a full cycle time after `c` (the starting image is shown for one full interval), and the cycle clock is not reset by new-image arrivals or by decode failures. While cycling, the header subtitle shows the current value — the R10 subtitle plus ` · cycle {N}s` — so `Up`/`Down` adjustments are visible; the header is hidden in `--fullscreen` (R16), where the R30 overlay (`cycle: {N}s`, `cycle on: {N}s`) is the visible feedback instead. |
 | R29 | **Cycle mode at startup (`--cycle`):** with the flag `--cycle`, `riview` enters **cycle mode automatically at process start** — before any display — instead of starting in live mode: the **first displayed image is the oldest settled candidate** (the last entry of the cycle list, §5.7), not the newest that R3 would show at startup; from there the cycle advances toward the newer end every cycle time and wraps from the newest to the oldest exactly as usual (R27). If no candidate is settled at startup, the waiting state (R8) is shown with cycle mode armed (as for `c` in the waiting state, R27) and the first displayed image is the **oldest** candidate of the first non-empty settled list. No live-mode window ever opens: the first display already belongs to the cycle. All other `--cycle`/cycle-mode semantics are R27/R28 (keys, rescale, wrap, failed-skip, image-gone hold). `--cycle` takes an **optional value — the initial cycle time in seconds** (the flag alone = the R28 default of 9 s; a value must be an integer ≥ 1, §4.2) and is **combinable with `--cycle-time`** — when both give a time, **`--cycle-time` takes precedence** (the dedicated interval option; the flag's value is then ignored — rev 1.7.3 fix). For a **file target** (R21) the first slide is **the target file** — the oldest-start rule does not apply, the explicit file is the start anchor (rev 1.7.4); in `--print` mode (R12) the flag is inert (no window, no cycle state). |
-| R30 | **Keypress feedback (overlay):** an **effective** keypress of `c`, `p`, `n`, `Up`, `Down`, `space`, or `Ctrl+C` (R34) shows a **brief text overlay** on the canvas for **1 second**, in **windowed and `--fullscreen` (R16) modes alike**, then it disappears: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s`, `space` → the text of the action it dispatches (R31), `Ctrl+C` → `prompt copied` (R34) (N = the current cycle time). An overlay appears **only when the keypress effects its named change** — no-op keypresses show nothing (`c` while already cycling / in the idle state; `p` in manual mode, the image-gone state, or the waiting state (R26); `n` when already in live mode (R23); `Down` at the 1 s floor (R28); `space` when its dispatch is a no-op (R31); `Ctrl+C` when nothing can be copied (R34)). The overlay appears **in both modes** (pre-release amendment, tracked as `riview` 1.7.1): in windowed mode the header (R10 subtitle, `· cycle {N}s` indicator, R28) keeps its **persistent** status — the overlay is the **transient** confirmation (the original no-doubling rationale is retired). Position: bottom center of the canvas, its bottom edge **10% up from the canvas bottom** (below the header bar in windowed mode; canvas == window in full screen), computed from the canvas container's allocated height at show time. A further feedback keypress within the 1 s **replaces the text and restarts the 1 s timer** (last wins). A full-screen toggle (`f`/`Esc`/canvas double-click) **dismisses an active overlay immediately**. The overlay is purely cosmetic: it does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24); nothing is shown at startup (e.g. `--cycle --fullscreen` opens without one); `f`/`Esc`/`r`/`h`/`?`/`i`/double-click/`q` show no overlay (`h`/`?` have their own overlay, R32; `i` likewise, R33); `--print` mode is unaffected (no window, R12). |
+| R30 | **Keypress feedback (overlay):** an **effective** keypress of `c`, `p`, `n`, `Up`, `Down`, `space`, `Ctrl+C` (R34), `Delete` (R36), or `Ctrl+Z` (R37) shows a **brief text overlay** on the canvas for **1 second**, in **windowed and `--fullscreen` (R16) modes alike**, then it disappears: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s`, `space` → the text of the action it dispatches (R31), `Ctrl+C` → `prompt copied` (R34), `Delete` → `deleted - Ctrl+Z to undo` (a move performed) or `delete failed` (a move failed) (R36), `Ctrl+Z` → `undo - image restored` or `undo failed` (R37) (N = the current cycle time). An overlay appears **only when the keypress effects its named change** — no-op keypresses show nothing (`c` while already cycling / in the idle state; `p` in manual mode, the image-gone state, or the waiting state (R26); `n` when already in live mode (R23); `Down` at the 1 s floor (R28); `space` when its dispatch is a no-op (R31); `Ctrl+C` when nothing can be copied (R34); `Delete` when no image is displayed (R36); `Ctrl+Z` when the undo slot is empty (R37)). The overlay appears **in both modes** (pre-release amendment, tracked as `riview` 1.7.1): in windowed mode the header (R10 subtitle, `· cycle {N}s` indicator, R28) keeps its **persistent** status — the overlay is the **transient** confirmation (the original no-doubling rationale is retired). Position: bottom center of the canvas, its bottom edge **10% up from the canvas bottom** (below the header bar in windowed mode; canvas == window in full screen), computed from the canvas container's allocated height at show time. A further feedback keypress within the 1 s **replaces the text and restarts the 1 s timer** (last wins). A full-screen toggle (`f`/`Esc`/canvas double-click) **dismisses an active overlay immediately**. The overlay is purely cosmetic: it does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24); nothing is shown at startup (e.g. `--cycle --fullscreen` opens without one); `f`/`Esc`/`r`/`h`/`?`/`i`/double-click/`q` show no overlay (`h`/`?` have their own overlay, R32; `i` likewise, R33); `--print` mode is unaffected (no window, R12). |
 | R31 | **`space` — the cycle/pause toggle (directory mode, rev 1.7.2):** `space` toggles between **cycle mode** (R27) and **pause** (R26), the action being chosen by the current mode: while **not** cycling it acts *exactly* as `c` — it starts cycle mode from the currently displayed image (all R27 semantics, including the no-op in the idle state); while **cycling** it acts *exactly* as `p` — it stops the cycle and pins the current slide (manual mode, the R26 stop-and-pin). Pressing it again reverses: from the pause it restarts the cycle at the currently displayed image (as `c`). It shows the R30 overlay of the action it dispatches (`cycle on: {N}s` / `pause`) exactly when that action is effective; a no-op dispatch shows nothing. No new mode, state, or message — `space` is an alias, and every existing `c`/`p` rule applies to it unchanged. |
 | R32 | **Keyboard help overlay:** with the window focused, `h` or `?` (R18 key conventions — bare key, Shift tolerated) shows a **keyboard help overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the list of all function keys with a short description for each (normative text in §5.9), **centered** on the canvas (both axes), the same visual family as R30 (pale-yellow text on a semi-transparent gray shade) but at **normal** font size (not 2.5× — the list must be readable at the default window size, 900×675, R24). The overlay **stays on screen until the next keypress**: that keypress **always** dismisses the overlay; if the key is a **bound function key** (the §4.4 table) it is then **executed as usual** (a no-op dispatch also dismisses — the overlay disappears either way); any other key simply dismisses it and the current image or message screen keeps showing. While the help is displayed, `h`/`?` themselves **only dismiss** (no re-show — the overlay can always be closed with `h`). The **dismissing keypress's R30 feedback shows as usual** (e.g. `n` with the help displayed → the help closes and then the `newest live image` overlay appears for 1 s) — the two overlays **never coexist** (the keypress closes the help first); `h`/`?` themselves show no R30 overlay (joining `f`/`Esc`/`r`/`q` on the no-overlay list). **Nothing is shown at startup**; `--print` (R12) unaffected (no window). **Purely cosmetic:** the help overlay does not affect the cycle clock (R28), selection (R3), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and slides may change while it is displayed; a later keypress acts on the *current* slide. **Exclusivity with the prompt information overlay (R33, rev 1.8):** showing the help dismisses an active info overlay, and `i` (a bound key — the dismiss-then-dispatch rule above) dismisses the help and then shows the info overlay — the two **never coexist**, and **no state is remembered** (dismissing the help later does not re-show the info overlay). *(Rev 1.7, pre-release amendment 4 — riview 1.7.5.)* |
 | R33 | **Prompt information overlay:** with the window focused, `i` (R18 key conventions — bare key, Shift tolerated) **toggles** a **prompt information overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the **generation prompt** extracted from the **currently displayed** image file (sources and the 8 MiB read bound in §5.10) — or **`no information`** when no prompt is found, which includes every state with no displayed image. Display: word-wrapped at **80 % of the rendered image width** — the width the image actually occupies on the canvas under the current R24 layout — **capped at 80 % of the canvas width** (an image wider than the window: unchanged) and **floored at 50 % of the canvas width** (a letterboxed image narrower than 62.5 % of the canvas keeps a usable column) (1.8.2 patch), pale-yellow text at **1.5×** the normal font size on a semi-transparent gray shade (the R30 visual family), in the bottom-center column with its bottom edge **22 % up from the canvas bottom** — above the R30 feedback zone (bottom edge 10 %), so a 1 s R30 feedback can appear below it without overlap and expire as usual while the overlay stays; content taller than **50 % of the canvas height** is elided, the last visible line ending in `…`. **Persistence:** the overlay has **no timer** — it stays on screen until `i` is pressed again; every **display change** (movement keys, `p`, `n`, cycle advances (R27), live arrivals (R1/R3), in-place updates (R4) — any new displayed image version, §5.4) re-extracts the prompt from the newly displayed file and **updates the text in place** (to another prompt, or to `no information`). **Exclusivity with the help overlay (R32):** the two **never coexist**, and **no state is remembered** — `i` with the help displayed dismisses the help (the R32 dismiss-then-dispatch rule) and then shows the info overlay; `h`/`?` with the info overlay displayed dismiss the info overlay and then show the help; dismissing the help later does not re-show the info overlay (`i` again does). **No R30 feedback for `i`** (the overlay is its own feedback — `i` joins `f`/`Esc`/`r`/`h`/`?`/`q` on the no-overlay list); a concurrent R30 feedback (e.g. `c` while the overlay is displayed) appears **below** it as usual and expires after 1 s. `f`/`Esc`/canvas double-click **do not dismiss** the overlay — a full-screen toggle keeps it, **repositioned** from the new canvas dimensions; `r` re-fits and **repositions** the overlay while visible (a re-fit can change the rendered image width — 1.8.2); a **windowed-mode window resize (drag) reflows the overlay live** — while visible, a **50 ms size poll** (a GLib timeout; GTK4 has no resize signal — the R30 constraint) reads the canvas's allocated size and, when it changes, re-applies the wrap, elision, and bottom margin from the **cached extracted text** (no re-extraction — the text did not change) — the reflow follows the drag within one poll period; the poll is installed on show and removed on hide/shutdown (zero cost when hidden) (1.8.3). **Purely cosmetic:** the overlay does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and each advance updates its text. Nothing is shown at startup; `--print` (R12) unaffected (no window). *(Rev 1.8 — `riview` 1.8.0.)* |
-| R34 | **Prompt copy (hidden feature, rev 1.8 amendment 5):** with the window focused, `Ctrl+C` (and `Ctrl+Shift+C` — Shift tolerated, R18 convention) **copies the generation prompt of the currently displayed image to the system clipboard** — the **same text the prompt information overlay (R33) displays**: the §5.10/§12.11 extraction (PNG text chunks / JPEG–WebP EXIF `UserComment`, 8 MiB read bound) — in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**. **Effective-only (R30):** a copy actually performed shows the R30 overlay `prompt copied` for 1 s; when there is **nothing to copy** — no displayed image (waiting / idle / image-gone) or the displayed file carries no prompt — the keypress is a **no-op: no clipboard write and no overlay**. **Exclusivity:** with the keyboard help (R32) displayed, `Ctrl+C` **dismisses it first** (the R32 dismiss-then-dispatch rule — it is a bound key) and, when a copy is performed, the `prompt copied` overlay then appears (R30 and R32 never coexist); with the prompt information overlay (R33) displayed it **leaves it in place** (no toggle, no dismissal) and the copied text is the same as the text it shows. **Hidden feature:** it is **not** in the §5.9 help list (the 13 lines are unchanged) — documented here, in the README, and in §11 only. **Purely cosmetic beyond the clipboard write:** no effect on the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer keeps ticking under it and the copy takes the *current* slide's prompt. `--print` (R12) unaffected (no window); `Ctrl+C` **in the terminal** (SIGINT) and `SIGTERM` still quit cleanly (R18). *(Rev 1.8, pre-release amendment 5 — `riview` 1.8.1.)* |
+| R34 | **Prompt copy (hidden feature, rev 1.8 amendment 5):** with the window focused, `Ctrl+C` (and `Ctrl+Shift+C` — Shift tolerated, R18 convention) **copies the generation prompt of the currently displayed image to the system clipboard** — the **same text the prompt information overlay (R33) displays**: the §5.10/§12.11 extraction (PNG text chunks / JPEG–WebP EXIF `UserComment`, 8 MiB read bound) — in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**. **Effective-only (R30):** a copy actually performed shows the R30 overlay `prompt copied` for 1 s; when there is **nothing to copy** — no displayed image (waiting / idle / image-gone) or the displayed file carries no prompt — the keypress is a **no-op: no clipboard write and no overlay**. **Exclusivity:** with the keyboard help (R32) displayed, `Ctrl+C` **dismisses it first** (the R32 dismiss-then-dispatch rule — it is a bound key) and, when a copy is performed, the `prompt copied` overlay then appears (R30 and R32 never coexist); with the prompt information overlay (R33) displayed it **leaves it in place** (no toggle, no dismissal) and the copied text is the same as the text it shows. **Hidden feature:** it is **not** in the §5.9 help list — documented here, in the README, and in §11 only. (The help list gained only the rev-1.10 `Delete`/`Ctrl+Z` lines; prompt copy stays hidden.) **Purely cosmetic beyond the clipboard write:** no effect on the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer keeps ticking under it and the copy takes the *current* slide's prompt. `--print` (R12) unaffected (no window); `Ctrl+C` **in the terminal** (SIGINT) and `SIGTERM` still quit cleanly (R18). *(Rev 1.8, pre-release amendment 5 — `riview` 1.8.1.)* |
 | R35 | **Live-mode hold (rev 1.9):** in live mode, when the currently displayed version ceases to be a settled candidate — the file deleted or renamed away, or an in-place rewrite still settling — the display **holds the last decoded frame**: unchanged, no waiting message, and **never switching to an older settled candidate**. The hold ends, checked **replacement-first on every rescan**: (a) the same path is a candidate again **and settled** → display it (restoration, R4/R6); (b) a candidate with `mtime_ns` **strictly greater** than the held snapshot's has settled → display it; (c) otherwise, after the **hold window** (`--stable-ms`) has elapsed since the hold began with neither (a) nor (b) → the hold expires and the previous live behavior applies (newest settled candidate per §5.2, else the waiting state, R8). The **settle window is 80 % of `--stable-ms`** (§5.3), so a successor published at the removal instant settles before expiry. Any keypress acts immediately per §4.4 and ends the hold (mode changes discard it). Manual (image-gone, R23) and cycle (R27) modes unchanged. (§5.11) |
+| R36 | **Delete to trash (`Delete` key, rev 1.10):** with the window focused, `Delete`/`Del` (R18 key conventions) **moves the currently displayed image file** into the target directory's **trash folder** — the subfolder `.trash`, created on first use — with **no confirmation prompt** (§5.12). A **name collision** in `.trash` never overwrites: the destination gets a **numbered part before the extension** — the first free name `name.1.ext`, `name.2.ext`, … The move is a same-directory **rename** (atomic; mtime preserved). **No-op when no image is displayed** — the waiting (R8), idle (R22), and image-gone (R23) states, and a live hold (R35/§5.11) whose file was deleted or renamed away externally: nothing to move, no overlay, no undo-slot change. After a **successful** move: the **undo slot** is filled (R37), the R30 overlay `deleted - Ctrl+Z to undo` shows for 1 s, and the display follows the **current mode** (delete is not a mode-selecting key) — **live:** stays live and displays the newest settled candidate ("one back"; the waiting state R8 if none; the hold ends — any keypress does, §5.11); **manual:** stays manual and the pin moves to the **newer neighbour** of the deleted image in the navigation list (§5.5 order) if there is one, else to the **newest** candidate — no candidates left → the pin is cleared and the waiting state (R8) shows (the image-gone state is for files that disappear on their own, not for a deliberate delete); **cycle:** stays in cycle mode, the slide **changes immediately** — newer neighbour, else newest — and the **cycle clock restarts**: the next deadline is `now + cycle time`, so the new slide is shown for a **full interval** (a deliberate exception to R28's not-reset rule). A **file target** (R21) follows ordinary directory-mode rules — including deleting the target file itself (the manual rule applies to the pin). On a **failed move** (rename error — permissions, a race): the file stays in place, the display is unchanged, the viewer enters **manual mode pinned to the displayed image**, the R30 overlay `delete failed` shows for 1 s, and one line goes to stderr (R13); the undo slot is **not** filled. The trash folder is **invisible to riview**: hidden and a subdirectory — never a candidate, never scanned (R5/§5.1). `--print` (R12) unaffected. (§5.12) |
+| R37 | **Undo — `Ctrl+Z` (rev 1.10):** with the window focused, `Ctrl+Z` (Shift tolerated) **restores the last deleted image** — the **single undo slot**: the most recent successful delete's record (trashed path + original path), in-memory only, **one image deep**, overwritten by a newer delete, cleared by an undo (success or failure), lost on exit (§5.12). The file is renamed **back from `.trash` into the target directory under its original name**; if that name is occupied in the meantime (the file reappeared — e.g. regenerated by the pipeline), the **numbered-part rule** applies (`photo.png` → `photo.1.png`) — never overwrite. On success: the viewer switches to **manual mode pinned to the restored file** (exits cycle mode), the restored image displays **immediately — no settle wait** (file-target semantics, R21: the rename preserves mtime, so the file would otherwise wait out the settle window), the R30 overlay `undo - image restored` shows for 1 s, and the slot is cleared. When the trashed file is **gone** (the user emptied `.trash` or moved it out) or the move back **fails**: the R30 overlay `undo failed` shows for 1 s, the slot is cleared, one line goes to stderr (R13), and **display and mode are unchanged**. An **empty slot** is a silent no-op — no overlay, no stderr. As a bound key (R32) it dismisses an open keyboard help first, then executes; after a successful undo the display change updates an open prompt information overlay in place (R33). `--print` (R12) unaffected. (§5.12) |
 
 ### 3.1 Non-functional
 
@@ -199,7 +211,10 @@ Design goals, in order:
   (all present on the target system; §13.1).
 - **Responsiveness:** directory scans and the UI run on the GTK main thread; image decoding
   runs on a dedicated worker thread so the window never freezes on large files (§12.5).
-- **Read-only:** `riview` never writes, renames, or deletes anything in the target directory.
+- **Read-only except delete (rev 1.10):** `riview` never writes, renames, or deletes anything
+  in the target directory **except the delete feature**: the `Delete` key renames the
+  displayed image into the hidden `.trash` subfolder and `Ctrl+Z` renames it back
+  (R36/R37, §5.12) — the sole writes, both renames of the displayed image, nothing else.
   (`--install-desktop` writes per-user files under `XDG_DATA_HOME` — that is installation,
   not state; `--uninstall-desktop` removes them. The app itself keeps no state, rev 0.8.)
 - **Deterministic selection:** §5.2/§5.3 are pure functions of (file stat data, wall/monotonic
@@ -287,6 +302,9 @@ table applies from there):
 In **cycle mode** (R27), every mode-selecting key — `Left`/`Right`/`Home`/`End`/`p`/`n`/`space` —
 **exits cycle mode first**, then applies the semantics below; `f`/`Esc`/`r`/
 double-click do not affect it; `Up`/`Down` adjust the cycle time (R28).
+`Delete` is the exception on the success path — it keeps cycle mode running (the slide
+changes immediately and the cycle clock restarts, R36); only a **failed** delete pins
+(→ manual, R36). `Ctrl+Z` exits cycle mode via its manual pin (R37).
 
 | Key | Action |
 |-----|--------|
@@ -305,6 +323,8 @@ double-click do not affect it; `Up`/`Down` adjust the cycle time (R28).
 | `n` | Return to the **newest** image and resume live following (R23, §5.5) — including out of the image-gone state. No-op when already in live mode. The **only** key that leaves manual mode. Exits cycle mode (R27). |
 | `c` | **Start cycle mode** — the slide show (R27, §5.7): from the currently displayed image, advance to the next newer settled image every cycle time, wrapping from the newest to the oldest. No-op in the idle state and while already cycling. |
 | `space` | **Toggle cycle ↔ pause** (R31, §5.7): while not cycling it acts as `c` (start the slide show — overlay `cycle on: {N}s`); while cycling it acts as `p` (stop the cycle and pin the current slide — overlay `pause`). No-op in the idle state (its dispatch is a no-op — no overlay). |
+| `Delete` | **Delete to trash (R36, §5.12):** move the currently displayed image into the target directory's `.trash` folder (created on first use; a collision gets a numbered part — never overwrite). No confirmation. Overlay `deleted - Ctrl+Z to undo` (1 s) on success; a failed move → overlay `delete failed` (1 s) + one stderr line + **manual pin** at the unchanged display. Mode-transparent on success: live stays live (the newest settled displays — "one back"), manual steps to the **newer neighbour** (else newest) and pins, cycle changes the slide immediately and **restarts the cycle clock**. No-op when no image is displayed (waiting / idle / image-gone / a hold on an externally deleted file). Does not exit cycle mode. |
+| `Ctrl+Z` | **Undo the last delete (R37, §5.12):** move the last deleted image back from `.trash` to its original name (numbered part if the name was retaken), switch to **manual mode pinned to it**, display it **immediately** (no settle wait), overlay `undo - image restored` (1 s). Trashed file gone / move failed → overlay `undo failed` (1 s), slot cleared, display unchanged. Empty undo slot → silent no-op. Single slot, in-memory only. Exits cycle mode (manual pin). |
 | `Up` | **Increase the cycle time by 1 s** (R28, §5.7) — during or outside cycle mode; while cycling it **rescales the current interval** (elapsed time preserved, R28); no other effect. |
 | `Down` | **Decrease the cycle time by 1 s** (R28), minimum 1 s (no effect at the minimum); while cycling it rescales the current interval (R28). |
 | `r` | Re-fit the window to the **currently displayed** image per the `--fit` mode (R24, §5.6). No-op in `off` mode, in the waiting/idle/image-gone states, and in `--fullscreen`. |
@@ -313,7 +333,9 @@ The **effective** keypresses `c`/`p`/`n`/`Up`/`Down`/`space` show a brief (1 s)
 on-canvas overlay message — `cycle on: {N}s` / `pause` / `newest live image` /
 `cycle: {N}s` — in windowed and full-screen modes alike (in full screen the
 header is hidden, R16; in windowed mode the header keeps its persistent
-status alongside the transient overlay, R30, §5.8).
+status alongside the transient overlay, R30, §5.8). `Delete`/`Ctrl+Z` (R36/R37) show
+their overlay on success **and** failure — `deleted - Ctrl+Z to undo` / `delete failed` /
+`undo - image restored` / `undo failed`; their no-ops show nothing.
 
 ### 4.5 Mouse (R19)
 
@@ -739,18 +761,24 @@ the message stays readable over any image (appearance per §12.7):
 | `n` (back to live following on the newest) | `newest live image` |
 | `Up` / `Down` (the cycle time changes) | `cycle: {N}s` |
 | `Ctrl+C` (R34 — a copy actually performed) | `prompt copied` |
+| `Delete` (R36 — a move performed / failed) | `deleted - Ctrl+Z to undo` / `delete failed` |
+| `Ctrl+Z` (R37 — an undo performed / failed) | `undo - image restored` / `undo failed` |
 
 ("{N}" is the current cycle time in seconds.) `space` (R31) shows the text
 of the action it dispatches — `cycle on: {N}s` (as `c`) or `pause` (as `p`);
 a no-op dispatch shows nothing. `Ctrl+C` (R34) shows `prompt copied` when a
 copy is actually performed; a no-op copy (nothing to copy — R34) shows
-nothing.
+nothing. `Delete` (R36) shows `deleted - Ctrl+Z to undo` when a move was performed and
+`delete failed` when the move failed; `Ctrl+Z` (R37) shows `undo - image restored` /
+`undo failed` likewise; a no-op `Delete` (no image displayed) or `Ctrl+Z` (empty undo
+slot) shows nothing.
 
 - **Effective** = the keypress effects the named change; the no-op rules of
   §4.4/§5.5/§5.7 decide — `c` while already cycling, in the idle state;
   `p` in manual mode, the image-gone state, or the waiting
   state; `n` when already in live mode; `Down` at the 1 s floor; `Ctrl+C`
-  with nothing to copy (R34) — show
+  with nothing to copy (R34); `Delete` with no displayed image (R36); `Ctrl+Z`
+  with an empty undo slot (R37) — show
   **nothing** (a feedback message for a no-op would be false feedback).
 - **Both modes (pre-release amendment; `riview` 1.7.1):** in windowed mode
   the header (R10 subtitle, the `· cycle {N}s` indicator of R28) keeps its
@@ -793,6 +821,8 @@ Keys
   c                cycle (slide show)
   p                pause cycling
   space            toggle cycle / pause
+  Delete           move image to .trash
+  Ctrl+Z           undo last delete
   Up / Down        adjust cycle time ±1s (min 1s)
   r                re-fit window to image
   f / Esc          toggle full screen
@@ -927,6 +957,82 @@ would otherwise jump to the newest settled *other* candidate or blank into the w
   instant but needs a settle window; the hold covers exactly that interval, and (with the
   unsettled trigger) would make rigen's double buffer unnecessary — kept for compatibility
   with riview builds older than this rev.
+
+### 5.12 Delete to trash & undo (R36, R37; rev 1.10)
+
+- **Triggers.** `Delete`/`Del` deletes; `Ctrl+Z` undoes (R18 key conventions: bare keys,
+  Shift tolerated; `Ctrl+Z` requires Ctrl — matched before the modifier gate like
+  `Ctrl+C`, R34; window focused; windowed and `--fullscreen` alike). `Delete` acts on the
+  **currently displayed image file** only — no multi-select, no delete of images that are
+  not on screen (§10).
+- **The move.** `Delete` **renames** the displayed file into the target directory's
+  **trash folder** — the subfolder `.trash`, created on first use. Same-directory rename:
+  atomic, no copy, no cross-device concern, mtime preserved. A **collision never
+  overwrites**: the destination gets a **numbered part before the extension** — the first
+  free name `name.1.ext`, `name.2.ext`, … (the same rule applies on the way back, R37).
+- **Invisible trash.** `.trash` is hidden and a subdirectory: never a candidate (R5/§5.1),
+  never scanned (§10 non-recursion), invisible to selection, navigation, and `--print`.
+  riview never lists, empties, or otherwise manages it (§10).
+- **Preconditions & no-op.** `Delete` requires a displayed image whose file still exists
+  **at the snapshot's path**: the waiting (R8), idle (R22), and image-gone (R23) states
+  are no-ops — no overlay, no undo-slot change — and so is a **live hold** (R35/§5.11)
+  whose file was deleted or renamed away externally: nothing to move. (A hold caused by
+  an in-place rewrite still deletes: the file is at the path, and the in-flight rewrite
+  goes with it.)
+- **After a successful delete (R36).** The **undo slot** is filled (R37) and the R30
+  overlay `deleted - Ctrl+Z to undo` shows for 1 s. The display follows the **current
+  mode** — delete is not a mode-selecting key:
+  - **Live** stays **live**: the display becomes the newest settled candidate — normally
+    the image just older than the deleted one ("one back"); the waiting state (R8) if
+    none. The hold state ends (any keypress does — §5.11).
+  - **Manual** stays **manual**: the pin moves to the **newer neighbour** of the deleted
+    image in the navigation list (§5.5 order) if there is one, else to the **newest**
+    candidate. No candidates left → the pin is **cleared** and the **waiting state** (R8)
+    shows — the image-gone state (R23) is for files that disappear on their own; a
+    deliberate delete does not enter it.
+  - **Cycle** stays in **cycle mode**: the slide **changes immediately** — newer
+    neighbour, else newest (the manual rule) — and the **cycle clock restarts**: the next
+    deadline is `now + cycle time`, so the new slide is shown for a **full interval**
+    (spec owner: a deliberate exception to R28's "the clock is not reset" rule). The
+    deleted file drops out of the navigation list; the R27/A3 hold-the-slide rule does
+    not come into play because the change is immediate.
+  - A **file target** (R21) follows ordinary directory-mode rules — including deleting
+    the target file itself: the manual rule applies to the pin.
+- **Failed delete.** A rename error (permissions, a race — the file vanished in the
+  meantime) leaves the file in place and the display unchanged; the viewer enters
+  **manual mode pinned to the displayed image** (so a repeated `Delete` in live/cycle
+  mode cannot fire again blindly), shows the R30 overlay `delete failed` (1 s), and logs
+  one line to stderr (R13). The undo slot is **not** filled.
+- **Undo (R37).** `Ctrl+Z` acts on the **single undo slot** — the most recent successful
+  delete's record (the trashed path + the original path): in-memory only, **one image
+  deep** (a newer delete overwrites the slot; an undo clears it; quit loses it — no
+  persistent or multi-level undo, §10). The file is renamed **back from `.trash` into the
+  target directory under its original name**; if that name is occupied in the meantime
+  (the file reappeared — e.g. regenerated by the pipeline), the numbered-part rule applies
+  on the way back — never overwrite. On success the viewer switches to **manual mode
+  pinned to the restored file** (exits cycle mode), the restored image **displays
+  immediately — no settle wait** (file-target semantics, R21: the rename preserves mtime,
+  so the file would otherwise wait out the settle window), the R30 overlay
+  `undo - image restored` shows for 1 s, and the slot is cleared. When the trashed file
+  is **gone** (the user emptied `.trash` or moved the file out) or the move back
+  **fails**: the R30 overlay `undo failed` (1 s), the slot is cleared, one stderr line,
+  and **display and mode are unchanged**. An **empty slot** is a silent no-op — no
+  overlay, no stderr.
+- **Overlays & mode interactions.** `Delete`/`Ctrl+Z` are bound keys: with the keyboard
+  help (R32) displayed it is dismissed first, then the key executes (the R32
+  dismiss-then-dispatch rule). A successful undo is a display change: an open prompt
+  information overlay (R33) updates its text in place (to the restored file's prompt, or
+  `no information`). `Ctrl+Z` exits cycle mode (manual pin); a successful `Delete` does
+  not. Both end a live hold implicitly (R35 — every keypress does).
+- **No confirmation, no management.** No "are you sure?" prompt (spec owner: recovery is
+  via `.trash`); no undo beyond the single slot; riview never lists, empties, or
+  restores anything on its own — bulk recovery is a file-manager operation on the hidden
+  `.trash` folder (§10).
+- **Headless-testable:** the destination naming (collision → numbered part) is a pure
+  function of (directory listing, base name); the post-delete display target (newer
+  neighbour / newest / clear-pin) and the undo target are pure functions of (navigation
+  list, deleted entry, mode) — unit case 8q; the on-screen surface (popups, mode
+  switches, the immediate restore display) is manual cases 49/50.
 
 ## 6. Directory watching
 
@@ -1065,6 +1171,13 @@ riview --install-desktop
   (older-end) cycling, no cycle-speed presets beyond ±1 s (R28), no mouse-based
   navigation — riview is a reload viewer with a step-back and a slide show,
   not a browser.
+- No delete beyond the single displayed image (R36): no multi-select, no delete of images
+  that are not on screen.
+- No undo beyond the single in-memory slot (R37): one image, lost on quit — no persistent
+  or multi-level undo history.
+- No trash management: riview never lists, empties, or bulk-restores `.trash` — recovery
+  of more than the last deleted image is a file-manager operation on the hidden folder
+  (R36).
 - No animation of multi-frame images (GIF first frame only).
 - No config files, no persistent state, no "remember last directory".
 - No recursive watching; subdirectories are never scanned.
@@ -1225,6 +1338,16 @@ Headless cases (runnable in a plain shell, no display needed — `tests/test_riv
    the unelided text). The callback is installed on show and removed on
    hide / `h`-dismiss / shutdown — nothing runs while the overlay is
    hidden. (Manual side: case 42's drag-resize check.)
+8q. **Trash naming & post-delete targets (R36/R37, rev 1.10, unit — no display)** →
+   the trash destination name is a pure function of (target-directory listing, base
+   name): a free name → unchanged; an occupied name → the first free `name.1.ext`,
+   `name.2.ext`, … (never overwrite; the same rule serves the way back from `.trash`).
+   The post-delete display target is a pure function of (navigation list, deleted entry,
+   mode): manual/cycle → the newer neighbour, else the newest, else "clear the pin →
+   waiting"; the cycle target additionally resets the deadline to `now + cycle time`;
+   live → newest settled, else waiting. The undo target is the slot's original path with
+   the same collision rule; an empty slot → no-op. `.trash` itself never appears in a
+   candidate scan (hidden, §5.1).
 
 GUI cases (require a graphical session — run inside COSMIC; this workspace's shell has no X
 authority, so these are manual/semi-automated):
@@ -1493,6 +1616,25 @@ authority, so these are manual/semi-automated):
    window (no waiting flash, no jump) and reloads when the new version settles. With
    `--stable-ms 1000` the settle window is 800 ms — assert display within the 800–1000 ms
    band after the rewrite (headless, fake clock).
+49. **Delete to trash (R36, rev 1.10)** → `riview out` with ≥3 settled images: `Delete`
+   moves the displayed image into `out/.trash` (the folder is created on first use), the
+   overlay `deleted - Ctrl+Z to undo` shows for 1 s, and the display follows the mode:
+   live → the next-newest settled image displays and following continues; manual → the
+   newer neighbour (else the newest) displays, pinned; cycle → the slide changes
+   immediately and is shown for a **full** cycle interval (clock restarted). Delete the
+   last image in manual mode → waiting state, pin cleared. A second delete whose base
+   name collides in `.trash` lands as `name.1.ext` (never overwrite). `.trash` never
+   appears as a candidate. `Delete` in the waiting / idle / image-gone states: no-op, no
+   overlay. The keys behave the same in full screen; the popups show there too (R30).
+50. **Undo & failure paths (R36/R37, rev 1.10)** → after a delete, `Ctrl+Z` moves the
+   file back to its original name, switches to manual pinned to it, displays it
+   **immediately** (no settle wait), overlay `undo - image restored`; a second `Ctrl+Z`
+   (slot empty) is a silent no-op. Delete → remove the trashed file from `.trash` in the
+   meantime → `Ctrl+Z`: overlay `undo failed` (1 s), display unchanged, slot cleared.
+   Make the move fail (e.g. `.trash` not writable): overlay `delete failed` (1 s) + one
+   stderr line, the file stays in place, the viewer is now manual-pinned to it. With the
+   help overlay (R32) open, `Delete` dismisses it first and then deletes (the bound-key
+   rule).
 
 ---
 
@@ -1530,6 +1672,8 @@ final rev-1.6 amendment).
 | D18 | **Cycle mode / slide show (rev 1.6, R27/R28):** `c` enters a third display mode — the slide show: every **cycle time** (`--cycle-time`, integer seconds, min 1, default 9; `Up`/`Down` ±1 s at runtime, floor 1 s, rescaling the current interval — elapsed preserved) the display advances one *settled* image toward the newer end of the navigation list, wrapping newest→oldest. Live following (R3) is suspended while cycling; newly settled images join the list at the newest end and are picked up when the cycle reaches them (the cycle grows), deleted files drop out. The advance target is re-derived from the §5.5 anchor each tick (no stored index), so the list may grow/shrink underneath the cycle; failed decodes (R15) are skipped, never retried. Every mode-selecting key exits cycling first, then applies its normal semantics (two-phase → manual; `n` → live); display keys (`f`/`Esc`/`r`/double-click) do not affect it. | Per the spec owner's rev-1.6 request (slide show over the settled images, `c` to start, any navigation key to stop and fall into manual/live, `--cycle-time` default 9 s with `Up`/`Down` ±1 s down to 1 s). The re-derived-anchor choice follows the rev-1.5 philosophy (D17: "the anchor is re-derived … so files settling or leaving in the background never shift the display"). Detail assumptions A1–A9 confirmed as drafted in the rev-1.6 review; A10 **amended by the spec owner**: an `Up`/`Down` adjustment rescales the **current** interval — elapsed time preserved (remaining = new time − elapsed; a new time below the elapsed time advances at the next tick) — and every following interval uses the new full cycle time (worked example: 9 s with 2 s elapsed, `Down`×2 → remaining 5 s, next image a full 7 s). |
 | D19 | **`--cycle` at startup (rev 1.6, R29):** the flag `--cycle` arms cycle mode from process start (before any display) and selects the **oldest** settled candidate for the first display instead of the newest R3 would show; from there the cycle runs exactly as R27 (advance toward the newer end, wrap newest→oldest). `--cycle` takes an optional value — the initial cycle time in seconds — and is combinable with `--cycle-time` (when both give a time, `--cycle-time` takes precedence — rev 1.7.3 fix). | Per the spec owner's final rev-1.6 amendment ("a `--cycle` option that will automatically start cycle mode when the software starts. Preferably, it would start at the oldest image"), amended by the spec owner: "--cycle and --cycle-time should be mutually exclusive… --cycle should have an option value, in seconds, for the initial cycle time" — the mutual-exclusion amendment **retracted by the spec owner** (a confirmation mistake, rev 1.7.3): `--cycle` carries no interval of its own, so the combination is unambiguous; the rule is now that `--cycle-time` takes precedence when both give a time. Oldest-start is specified (the acceptable fallback — newest start, wrap on the first advance — was not needed: with the re-derived anchor the oldest is just a different first target). For a file target (R21) the cycle starts at the target file (rev 1.7.4 — the explicit file is the start anchor); inert in `--print` (R12). |
 | D20 | The live-mode hold (R35) keeps the last decoded frame, and the **settle window is 80 % of `--stable-ms`**, which now sizes the **hold window**. | Spec owner decision. One knob sizes both durations, and the 20 % gap guarantees that a successor published at the same instant as the predecessor's removal settles before the hold expires; the replacement-first rescan ordering makes the equality case safe. The name `--stable-ms` is kept deliberately — it sizes how long an image is held "stable" and how stable a rival file must be. Implementation is confined to the live rescan path (§12.3): held-snapshot + `hold_started_mono` state; no decoder changes (§5.4 dual buffer untouched — holding a frame means simply not replacing it). Motivation: rigen `--direct-sd --preview` (rigen spec §6.10). |
+| D21 | **Delete to trash (rev 1.10, R36):** `Delete` renames the displayed image into the target directory's hidden `.trash` subfolder (created on first use; a collision gets a numbered part before the extension — never overwrite); no confirmation; mode-transparent display rule — live → newest settled ("one back"), manual → newer neighbour else newest (pinned; pin cleared → waiting if no candidates remain), cycle → immediate change + **cycle clock restart** (full interval for the new slide); failure → `delete failed` overlay + manual pin at the unchanged display. | Spec owner's rev-1.10 request: "the current image shall then be moved to a subfolder `.trash`"; "no confirmation prompt; if the user inadvertently deletes something, they can get it back from the .trash folder"; manual → "move to the next **newer** image (if there is one, else to the newest)"; cycle → "change the image immediately like in manual mode, then continue to cycle from there" plus "the cycle clock would restart after delete" (a deliberate exception to R28's not-reset rule); failure → "pop up 1s message `delete failed` and enter manual mode (pin) at that image". `.trash` is hidden + a subdirectory → automatically never a candidate and never scanned (§5.1) — no selection-layer change; the move is a same-directory rename (atomic, main thread — microseconds, no worker needed); mtime is preserved, which the undo's immediate display (D22) relies on. |
+| D22 | **Undo — single in-memory slot (rev 1.10, R37):** `Ctrl+Z` renames the last deleted image back from `.trash` to its original name (numbered-part collision rule on the way back — never overwrite), pins it in **manual mode** (exits cycle mode), displays it **immediately — no settle wait** (file-target semantics, R21), overlay `undo - image restored`; trashed-file-gone / move-failed → `undo failed` + slot cleared + one stderr line, display and mode unchanged; empty slot → silent no-op. One slot: overwritten by a newer delete, cleared by an undo (success or failure), lost on quit. | Spec owner's rev-1.10 addition: "on delete, I want a 1s pop-up that says `deleted - Ctrl+Z to undo`. When user types `Ctrl+Z`, the last [deleted] image is restored and re-displayed. In this case the mode switches to manual and the restored image is pinned and shown with a 1s pop-up `undo - image restored`"; the single slot, the numbered rename on a restore collision, the `undo failed` overlay, and the immediate display were each confirmed by the spec owner. The immediate display follows the file-target precedent (R21: an explicitly selected file displays without a settle wait); the settle machinery itself stays untouched (§12.5) — the undo pins the file, and pinning never blocks a later in-place reload (R4). |
 
 ### 12.2 Deliverables
 
@@ -1539,9 +1683,9 @@ sdcpp-setup-lemonade/
 ├── RIVIEW-SW-SPEC-AND-DESIGN.md   # this document
 └── tests/
     └── test_riview.py        # headless suite: selection + settle + navigation +
-                              # fit geometry (fake clocks), --print mode, CLI
-                              # validation, desktop install, launch context (no
-                              # display required)
+                              # fit geometry (fake clocks), trash naming, --print
+                              # mode, CLI validation, desktop install, launch
+                              # context (no display required)
 ```
 
 No `.desktop` file is *shipped* in the repository: the entry is generated at runtime by
@@ -1558,7 +1702,8 @@ and runs the app).
    defaults (`DEFAULT_EXTENSIONS`, `DEFAULT_STABLE_MS=2000`,
    `COALESCE_MS=200`, `FALLBACK_POLL_S=1.0`, `RECHECK_MS=1000`, `PUMP_MS=16`,
    `OVERSAMPLE=2`, `DOUBLE_CLICK_S=0.4`, `FIT_FLOOR=320`,
-   `DEFAULT_CYCLE_S=9`, `MIN_CYCLE_S=1`, `CYCLE_CHECK_MS=250` (the short
+   `DEFAULT_CYCLE_S=9`, `MIN_CYCLE_S=1`, `TRASH_DIRNAME=".trash"` (§5.12),
+   `CYCLE_CHECK_MS=250` (the short
    main-thread timeout that fires cycle advances when the deadline is due,
    §5.7/§12.9)); desktop strings
    (`APP_ID`, `ICON_SVG`, `DESKTOP_MIMETYPES`, `IDLE_TEXT`, `WAITING_TEXT`,
@@ -1581,6 +1726,12 @@ and runs the app).
    path)` not in `failed_versions`, scanning newest-first; else the oldest
    non-failed candidate (wrap); `None` when the list is empty or every
    candidate is a failed version);
+   `trash_dest(existing_names, name) -> str` (§5.12 the collision-free destination name
+   inside `.trash` — `name` when free, else the first free `name.1.ext`, `name.2.ext`, …;
+   the same helper serves the way back from `.trash`);
+   `delete_target(ordered, deleted_entry) -> path|None` (§5.12 the post-delete display
+   target: the first candidate strictly newer than the deleted entry, else the first
+   (newest) entry; `None` = clear the pin → waiting state);
    `fit_window(mode, img_w, img_h, box_w, box_h, screen_w, screen_h, header_h, sf)
    -> (win_w, win_h)|None` (§5.6/R24 window-fit geometry; `None` = no fit — `off`
    mode or missing monitor box);
@@ -1603,7 +1754,8 @@ and runs the app).
    `RiviewWindow(Adw.ApplicationWindow)`: header bar, picture, status label, rescan pump,
    load orchestration (§5.4 swap), initial-size/fullscreen policy (§7.1, D11), idle state
    (R22), file target (R21), manual navigation `pinned_path` + `Left`/`Right`/`n`
-   (R23, §12.9), window fit `fit_mode`/`fitted` + `r` + `_monitor_box()` (R24, §5.6/§12.7), window icon (R20).
+   (R23, §12.9), delete-to-trash + undo — the `last_deleted` slot + `Delete`/`Ctrl+Z`
+   handlers (R36/R37, §12.9), window fit `fit_mode`/`fitted` + `r` + `_monitor_box()` (R24, §5.6/§12.7), window icon (R20).
    **The GTK/GdkPixbuf `gi` imports happen only in this section and are imported lazily**
    (inside the GUI code path), so `--print` never imports them (§13.3).
 8. **CLI** — `build_parser()`, `validate(args)` (raises `UsageError`; maps to exit 2;
@@ -2002,7 +2154,34 @@ Adw.ApplicationWindow  (icon: com.lemonade.riview if installed, else image-x-gen
   The R33 info overlay is left in place. Purely cosmetic beyond the
   clipboard write.
 
-  While in **cycle mode** (R27), every one of these keys
+  **Delete to trash & undo (R36/R37, rev 1.10):** `Delete` and `Ctrl+Z` join the key
+  handler under the same modifier discipline (`Delete` bare/Shift; `Ctrl+Z` — Ctrl,
+  plus Shift — + `z`, matched before the gate like `Ctrl+C`). `Delete`: preconditions — a
+  snapshot on display **and its file present at the snapshot's path** (else a silent
+  no-op — this covers waiting / idle / image-gone and a live hold on an externally
+  deleted file, §5.11); the move runs **inline on the main thread** (a same-directory
+  rename — microseconds, no worker needed): `os.makedirs(TRASH_DIRNAME, exist_ok=True)`,
+  the destination via `trash_dest` (§12.3, pure — case 8q), `os.rename`. On success the
+  undo slot (`last_deleted` — the trashed path + the original path) is set, the R30
+  overlay `deleted - Ctrl+Z to undo` shows, and an **immediate rescan** drives the
+  display per mode: live — `pinned_path` stays `None`, the newest settled candidate
+  displays (R1); manual — the pin moves to `delete_target(ordered, deleted_entry)`
+  (§12.3: newer neighbour, else newest; `None` → `pinned_path = None` + the waiting
+  state); cycle — `cycle_mode` stays `True`, the same target loads, and
+  `next_advance_mono = now_mono + cycle_s` (**clock restart**, spec owner). On failure
+  (any `OSError`): one stderr line, the R30 overlay `delete failed`, and
+  `pinned_path = the displayed path` (manual pin — including from live/cycle). With the
+  help displayed, the R32 dismiss-then-dispatch path runs first (bound key). `Ctrl+Z`:
+  with an empty `last_deleted` slot — a silent no-op; else attempt the rename back
+  (destination: the original name in the target directory, collision-checked with the
+  same `trash_dest` rule): success → `pinned_path = the restored path` (manual — exits
+  cycle mode), an immediate decode request that **bypasses the settle gate** (the
+  file-target precedent, R21/§12.5), overlay `undo - image restored`, slot cleared; the
+  trashed file gone or the rename failed → overlay `undo failed`, slot cleared, one
+  stderr line, display and mode unchanged.
+
+  While in **cycle mode** (R27), every one of these keys **except `Delete`/`Ctrl+Z`**
+  (R36/R37 — `Delete` keeps cycling on success; `Ctrl+Z` exits via its manual pin)
   first stops the cycle (`cycle_mode = False`, `next_advance_mono = None`,
   indicator cleared) and then applies the semantics above against the
   currently displayed slide (a settled candidate — the anchor is its own
