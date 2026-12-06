@@ -55,7 +55,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -101,6 +101,7 @@ FIT_FLOOR = 320        # R24: minimum canvas side of a fit result, logical px
 RESIZE_TOL = 8         # R24: post-map grow tolerance, px (§13.2)
 DEFAULT_CYCLE_S = 9    # R28: cycle time, seconds (--cycle-time default)
 MIN_CYCLE_S = 1        # R28: cycle-time floor (Down at the floor: no-op)
+TRASH_DIRNAME = ".trash"  # R36 (rev 1.10): the trash subfolder name (§5.12)
 CYCLE_CHECK_MS = 250   # R27/§12.9: cycle-deadline check period (main thread)
 FEEDBACK_MS = 1000     # R30: keypress-overlay lifetime, ms
 FEEDBACK_BOTTOM_FRAC = 0.10  # R30: overlay bottom edge, fraction of canvas height
@@ -126,6 +127,8 @@ HELP_TEXT = (
     "  c                cycle (slide show)\n"
     "  p                pause cycling\n"
     "  space            toggle cycle / pause\n"
+    "  Delete           move image to .trash\n"
+    "  Ctrl+Z           undo last delete\n"
     "  Up / Down        adjust cycle time ±1s (min 1s)\n"
     "  r                re-fit window to image\n"
     "  f / Esc          toggle full screen\n"
@@ -693,6 +696,59 @@ def cycle_first(ordered, start_oldest, failed_versions):
         if (path, mtime, size) not in failed_versions:
             return path
     return None
+
+
+def trash_dest(existing_names, name):
+    """Collision-free trash destination name (spec §5.12, R36/R37). Pure.
+
+    existing_names: the names already in the destination folder (the
+    .trash listing, or — on the way back from .trash — the watched
+    directory's listing). name: the base name to place.
+
+    A collision never overwrites: a numbered part is appended before
+    the extension — the first free name. Returns `name` when free,
+    else `name.1.ext`, `name.2.ext`, … (`photo.png` → `photo.1.png`).
+    The same rule serves the way back (R37). A name without a dot gets
+    the numbered part appended directly.
+    """
+    taken = set(existing_names)
+    if name not in taken:
+        return name
+    if "." in name:
+        stem, ext = name.rsplit(".", 1)
+        stem, ext = stem + ".", "." + ext
+    else:
+        stem, ext = name + ".", ""
+    n = 1
+    while True:
+        cand = f"{stem}{n}{ext}"
+        if cand not in taken:
+            return cand
+        n += 1
+
+
+def delete_target(ordered, deleted_entry):
+    """Post-delete display target (spec §5.12, R36). Pure.
+
+    ordered: the navigation list from order_cands() AFTER the deleted
+    image left it (index 0 = newest, §4.3 order). deleted_entry: the
+    (path, mtime_ns, size) of the deleted image — where it sorted.
+
+    Returns the first candidate strictly newer than the deleted image
+    (its newer neighbour — the manual/cycle rule), else the newest
+    remaining candidate; None when no candidates are left (the pin is
+    cleared → the waiting state, R8). The live-mode rule needs no
+    function of its own: the immediate rescan selects the newest
+    settled candidate through the ordinary live path (§5.12).
+    """
+    if not ordered:
+        return None
+    dpath, dmtime, _dsize = deleted_entry
+    for path, mtime, _size in reversed(ordered):  # from the older end, so
+        # the first hit is the adjacent newer image
+        if (mtime, path) > (dmtime, dpath):
+            return path
+    return ordered[0][0]
 
 
 def feedback_message(key, effective, cycle_s):
@@ -1560,6 +1616,12 @@ def _gui_classes():
             self._cycle_tick_id = None
             self._cycle_first_req = None
             self._dims = None  # last displayed image's decoded dimensions
+            # Delete to trash & undo (rev 1.10, R36/R37): the single
+            # in-memory undo slot — (trashed path, original path) of the
+            # last successful delete; None when nothing is undoable
+            # (one image deep, overwritten by a newer delete, cleared by
+            # an undo, lost on quit — §5.12).
+            self.last_deleted = None
             # Keypress feedback (rev 1.7, R30): the pending
             # 1 s hide timeout (None when no overlay is up).
             self._feedback_id = None
@@ -2632,6 +2694,10 @@ def _gui_classes():
             §5.10). Ctrl+C = copy the displayed image's prompt to the
             clipboard — a hidden feature, the R30 `prompt copied` overlay
             on an effective copy (R34, §5.10).
+            Delete = move the displayed image into the .trash folder,
+            overlay `deleted - Ctrl+Z to undo`; Ctrl+Z = restore the last
+            deleted image, pinned in manual mode (R36/R37, rev 1.10,
+            §5.12).
             The effective c/p/n/Up/Down/space keypresses show a 1 s on-canvas
             overlay in windowed and full-screen modes alike (the header
             keeps its persistent status in windowed mode) (R30, §5.8).
@@ -2650,11 +2716,17 @@ def _gui_classes():
             # key, matched before the gate. The terminal Ctrl+C (SIGINT)
             # still quits via the signal path (R18) — a window-focused
             # keypress does not generate it.
+            # R37 (rev 1.10): Ctrl+Z (Shift tolerated) joins it — the
+            # undo key, same modifier discipline, matched before the gate.
             state_i = int(state)
             is_copy = (keyval in (Gdk.KEY_c, Gdk.KEY_C)
                        and state_i & int(Gdk.ModifierType.CONTROL_MASK)
                        and not state_i & ~self._COPY_MODS)
-            if not is_copy and state_i & ~self._PERMITTED_MODS:
+            is_undo = (keyval in (Gdk.KEY_z, Gdk.KEY_Z)
+                       and state_i & int(Gdk.ModifierType.CONTROL_MASK)
+                       and not state_i & ~self._COPY_MODS)
+            if not is_copy and not is_undo \
+                    and state_i & ~self._PERMITTED_MODS:
                 return False
             # Keyboard help (R32, §5.9): h / ? show the help overlay —
             # or, while it is displayed, only dismiss it (no re-show, no
@@ -2673,6 +2745,9 @@ def _gui_classes():
                 self._hide_help()  # R32 — covers the Ctrl+C copy too
             if is_copy:
                 self._copy_prompt()  # R34: a no-op when nothing to copy
+                return True
+            if is_undo:
+                self._undo_delete()  # R37: a silent no-op on an empty slot
                 return True
             if keyval in (Gdk.KEY_q, Gdk.KEY_Q):
                 self.close()
@@ -2770,6 +2845,9 @@ def _gui_classes():
                 changed = self._cycle_adjust(-1)  # R28: 1 s floor
                 self._show_feedback(
                     feedback_message("down", changed, self.cycle_s))  # R30
+                return True
+            if keyval in (Gdk.KEY_Delete, Gdk.KEY_KP_Delete):
+                self._delete_to_trash()  # R36: no-op when no image is shown
                 return True
             return False
 
@@ -2917,6 +2995,154 @@ def _gui_classes():
             if self.watcher is not None:
                 self.watcher.schedule_rescan(0)  # select the newest now
             return True
+
+        # -- delete to trash & undo (R36/R37, rev 1.10, §5.12) ----------------
+        def _delete_to_trash(self):
+            """Delete: move the displayed image into the target directory's
+            hidden .trash subfolder (R36, §5.12) — a same-directory
+            rename on the main thread (atomic, mtime preserved, no
+            worker needed); no confirmation. A name collision in .trash
+            never overwrites: a numbered part before the extension
+            (trash_dest). The move requires a displayed image whose file
+            is still at the snapshot's path — the waiting / idle /
+            image-gone states and a live hold on an externally deleted
+            file are silent no-ops. Success: the undo slot is filled,
+            the overlay `deleted - Ctrl+Z to undo` shows, and the display
+            follows the current mode (_after_delete). Failure (any
+            OSError): the file stays, the overlay `delete failed` shows,
+            one stderr line, and manual mode pins the unchanged display
+            (R36); the undo slot is NOT filled.
+            """
+            if self.mode == "none" or self.decoder is None:
+                return
+            if self.snapshot is None:
+                return  # waiting / idle / image-gone: silent no-op (R36)
+            src = self.snapshot.path
+            if not os.path.exists(src):
+                return  # externally deleted/renamed (incl. a live hold): no-op
+            trash_dir = os.path.join(self.dir_abs, TRASH_DIRNAME)
+            try:
+                os.makedirs(trash_dir, exist_ok=True)
+                try:
+                    existing = os.listdir(trash_dir)
+                except OSError:
+                    existing = []
+                dest = os.path.join(
+                    trash_dir,
+                    trash_dest(existing, os.path.basename(src)))
+                os.rename(src, dest)
+            except OSError as e:
+                print(f"riview: error: delete failed: {e}", file=sys.stderr)
+                self._show_feedback("delete failed")
+                if self.cycle_mode:
+                    self._cycle_stop()  # failure pins: manual mode (R36)
+                self.pinned_path = src
+                return
+            self.last_deleted = (dest, src)
+            self._show_feedback("deleted - Ctrl+Z to undo")
+            self._after_delete((src, self.snapshot.mtime_ns,
+                                self.snapshot.size))
+
+        def _after_delete(self, deleted_entry):
+            """Drive the display after a successful delete (R36, §5.12):
+            delete is not a mode-selecting key — the current mode decides.
+            Live stays live: the hold ends (the deleted file is gone) and
+            the immediate rescan selects the newest settled candidate
+            ("one back"; waiting state when none). Manual stays manual:
+            the pin moves to the newer neighbour, else the newest
+            (delete_target); no candidates left → the pin is cleared and
+            the waiting state shows (the image-gone state is for files
+            that disappear on their own). Cycle stays in cycle mode: the
+            slide changes immediately (the manual rule) and the cycle
+            clock RESTARTS — the new slide is shown for a full interval
+            (spec owner: a deliberate exception to R28's not-reset rule)."""
+            cands = scan_candidates(self.dir_abs, self.exts, self.only_path)
+            now_mono = time.monotonic()
+            now_wall = time.time()
+            update_observed(self.observer, cands, now_mono, now_wall)
+            settled = [c for c in cands
+                       if is_settled(self.observer[c[0]], now_mono, now_wall,
+                                     self.settle_s)]
+            ordered = order_cands(settled)
+            if self.cycle_mode:
+                target = delete_target(ordered, deleted_entry)
+                if target is None:
+                    self.show_waiting(None)
+                else:
+                    self._cycle_request(target)
+                # R36: the cycle clock restarts at this change.
+                self.cycle_interval_start = now_mono
+                self.cycle_deadline = now_mono + self.cycle_s
+                return
+            if self.pinned_path is not None:  # manual mode (R23)
+                target = delete_target(ordered, deleted_entry)
+                if target is None:
+                    self.pinned_path = None  # no candidates: waiting state
+                    self.show_waiting(None)
+                    return
+                self.pinned_path = target
+                self.current_gen += 1
+                self.decoder.request(self.current_gen, target,
+                                     *self.decode_target())
+                return
+            # Live mode: end the hold for the deleted version (the file is
+            # gone — it must not re-arm) and rescan now: the ordinary live
+            # path selects the newest settled candidate, or shows waiting.
+            self.hold_started_mono = None
+            self.hold_done_for = deleted_entry
+            if self.watcher is not None:
+                self.watcher.schedule_rescan(0)
+            else:
+                self.on_rescan()
+
+        def _undo_delete(self):
+            """Ctrl+Z: restore the last deleted image from .trash (R37,
+            §5.12). Acts on the single in-memory undo slot — the most
+            recent successful delete's record (the trashed path + the
+            original path); an empty slot is a silent no-op. The file is
+            renamed back under its original name — if the name was
+            retaken in the meantime, the numbered-part rule applies on
+            the way back (trash_dest — never overwrite). Success: manual
+            mode pinned to the restored file (exits cycle mode), the
+            image displays immediately with no settle wait (the R21
+            file-target path — the rename preserves mtime), the overlay
+            `undo - image restored` shows, and the slot is cleared. The
+            trashed file gone or the move failed: the overlay
+            `undo failed` (1 s), the slot is cleared, one stderr line,
+            and display and mode are unchanged.
+            """
+            slot = self.last_deleted
+            if slot is None:
+                return  # empty slot: silent no-op (R37)
+            self.last_deleted = None  # an undo clears the slot either way
+            trashed, original = slot
+            try:
+                if not os.path.exists(trashed):
+                    raise FileNotFoundError(trashed)
+                if os.path.exists(original):
+                    # The name was retaken (e.g. regenerated by the
+                    # pipeline): the numbered-part rule on the way back.
+                    try:
+                        existing = os.listdir(self.dir_abs)
+                    except OSError:
+                        existing = []
+                    original = os.path.join(
+                        self.dir_abs,
+                        trash_dest(existing, os.path.basename(original)))
+                os.rename(trashed, original)
+            except OSError as e:
+                print(f"riview: error: undo failed: {e}", file=sys.stderr)
+                self._show_feedback("undo failed")
+                return  # display and mode unchanged (R37)
+            self._cycle_stop()  # manual mode pinned to the restored file
+            self.pinned_path = original
+            self._pin_first_display = True  # immediate display (R21 path)
+            self.hold_started_mono = None
+            if self.watcher is not None:
+                self.watcher.schedule_rescan(0)
+            else:
+                self.on_rescan()
+            self._show_feedback("undo - image restored")
 
         def _refit(self):
             """r: re-fit the window to the currently displayed image
