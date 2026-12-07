@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Headless test suite for riview (spec §11, cases 1–8q).
+"""Headless test suite for riview (spec §11, cases 1–8t).
 
 No display required: exercises the pure selection/settle/navigation/
 fit-geometry layer with fake clocks, `--print` mode, CLI validation,
@@ -322,6 +322,33 @@ class TestPrintMode(unittest.TestCase):
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout.strip(), os.path.join(self.dir, "b.png"))
 
+    def test_print_preview_excludes_previews(self):  # case 8s (R38)
+        now = time.time()
+        write(os.path.join(self.dir, "shot_001.png"), mtime=now - 100)
+        write(os.path.join(self.dir, "shot_001.preview.jpg"), mtime=now - 1)
+        # Preview mode is the DEFAULT (rev 1.11): preview files are
+        # excluded from the answer — plain --print and --print --preview
+        # alike report what the GUI would display.
+        r = run_riview("--print", self.dir)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(),
+                         os.path.join(self.dir, "shot_001.png"))
+        r = run_riview("--print", "--preview", self.dir)
+        self.assertEqual(r.stdout.strip(),
+                         os.path.join(self.dir, "shot_001.png"))
+        # --no-preview restores the pre-1.11 answer: the newest
+        # candidate, preview files included.
+        r = run_riview("--print", "--no-preview", self.dir)
+        self.assertEqual(r.stdout.strip(),
+                         os.path.join(self.dir, "shot_001.preview.jpg"))
+
+    def test_print_preview_file_target_answers_itself(self):  # R38/R21
+        p = os.path.join(self.dir, "shot_001.preview.jpg")
+        write(p)
+        r = run_riview("--print", "--preview", p)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), p)
+
 
 class TestCliValidation(unittest.TestCase):
     """Spec §11 case 6 (exit codes)."""
@@ -335,7 +362,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.10.0", r.stdout)
+        self.assertIn("riview 1.11.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -355,6 +382,16 @@ class TestCliValidation(unittest.TestCase):
                       ["--print", "--fullscreen"], ["--fit", "bogus"]):
             r = run_riview(*extra, self.dir)
             self.assertEqual(r.returncode, 2, f"{extra}: {r.stderr}")
+
+    def test_preview_default_and_no_preview(self):  # case 8s (R38)
+        # Preview PiP mode is the DEFAULT (rev 1.11); --no-preview
+        # restores the pre-1.11 behaviour; --preview is accepted (the
+        # explicit default).
+        self.assertTrue(riview.build_parser().parse_args([]).preview)
+        self.assertTrue(
+            riview.build_parser().parse_args(["--preview"]).preview)
+        self.assertFalse(
+            riview.build_parser().parse_args(["--no-preview"]).preview)
 
     def test_desktop_flag_conflicts(self):  # case 6
         for extra in (["--install-desktop", self.dir],
@@ -1023,6 +1060,21 @@ def make_fake_window(Window, **kw):
     w._clipboard_set = lambda text: w._clipboard.append(text)
     # Delete to trash & undo (rev 1.10, R36/R37): the undo slot:
     w.last_deleted = None
+    # Preview PiP mode (rev 1.11, R38): the second display slot:
+    w.preview_mode = False
+    w.pip_snapshot = None
+    w.pip_gen = 0
+    w.pip_enabled = True
+    w._pip_applied = None
+    w._pip_native = None
+    w._pip_poll_id = None
+    w._pip_pending = False
+    w._pip_visible = False
+    w.pip_picture = _Rec()
+    w._pip_frame = _Rec()
+    w._pip_decode_target = lambda path: (128, 128)
+    w.max_dim = 0
+    w.get_scale_factor = lambda: 1
     w.header = _Rec()
     for k, v in kw.items():
         setattr(w, k, v)
@@ -3161,11 +3213,12 @@ class TestKeyboardHelp(unittest.TestCase):
                 if a[0] == "set_text"]
 
     def test_help_text_matches_spec(self):
-        # Normative strings (spec §5.9): 15 lines — `Keys` header +
-        # 14 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines, R36/R37)
-        # — exact frame.
+        # Normative strings (spec §5.9): 16 lines — `Keys` header +
+        # 15 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines, R36/R37,
+        # plus the rev-1.11 experimental `v` line — the spec text
+        # follows the owner's live-tuning review). Exact frame.
         lines = riview.HELP_TEXT.split("\n")
-        self.assertEqual(len(lines), 15)
+        self.assertEqual(len(lines), 16)
         self.assertEqual(lines[0], "Keys")
         self.assertEqual(
             lines[1], "  Left / Right     display older / newer image")
@@ -3174,7 +3227,9 @@ class TestKeyboardHelp(unittest.TestCase):
         self.assertEqual(
             lines[8], "  Ctrl+Z           undo last delete")
         self.assertEqual(
-            lines[-2], "  i                show prompt information")
+            lines[-3], "  i                show prompt information")
+        self.assertEqual(
+            lines[-2], "  v                preview on/off")
         self.assertEqual(lines[-1], "  q                quit")
 
     def test_h_shows_help_no_feedback(self):
@@ -3374,9 +3429,97 @@ class TestPromptExtraction(unittest.TestCase):
         self.assertEqual(riview.extract_prompt(p), "compressed prompt")
 
     def test_png_itxt(self):
-        body = b"en\x00\x00parameters\x00itxt prompt"
+        # rev 1.11 layout (§12.11): key \0 flag(0) method(0)
+        # lang "en" \0 translated "Title" \0 text — the chunk's own
+        # key wins, never the translated keyword. (The pre-1.11
+        # fixture encoded the parser's wrong field order.)
+        body = b"parameters\x00\x00\x00en\x00Title\x00itxt prompt"
         p = self._f("it.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
         self.assertEqual(riview.extract_prompt(p), "itxt prompt")
+
+    def test_png_itxt_empty_lang_and_translated(self):
+        # The new stable-diffusion.cpp layout: key \0 flag(0) method(0)
+        # lang "" \0 translated "" \0 text — five NULs after the key.
+        # The pre-1.11 parser yielded b"" as the key and missed the
+        # chunk entirely (the regression; §5.10).
+        body = b"parameters\x00\x00\x00\x00\x00the prompt"
+        p = self._f("it2.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertEqual(riview.extract_prompt(p), "the prompt")
+
+    def test_png_itxt_compressed(self):
+        # flag = 1, method = 0: the text is a zlib stream.
+        body = (b"parameters\x00\x01\x00\x00\x00"
+                + zlib.compress(b"zipped itxt prompt"))
+        p = self._f("itc.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertEqual(riview.extract_prompt(p), "zipped itxt prompt")
+
+    def test_png_itxt_bad_compression_empty(self):
+        # flag = 1 with a corrupt stream: no prompt, no garbage.
+        body = b"parameters\x00\x01\x00\x00\x00" + b"\x78\x9b" + b"junk"
+        p = self._f("itb.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertIsNone(riview.extract_prompt(p))
+
+    def test_png_dgl_beside_parameters(self):
+        # Both chunks present (today's new-format files): the
+        # source-key chunk wins (first match in file order); `dgl` is
+        # the fallback source (§5.10/§12.11).
+        dgl = (b"# version: 0.0.0\n\nvar {\n    cfg_scale = 6.5\n"
+               b"    prompt = \"script prompt\"\n}\n")
+        body = b"dgl\x00\x00\x00\x00\x00" + dgl
+        p = self._f("both.png", _pc_png(
+            _pc_ihdr(),
+            _pc_chunk(b"iTXt", body),
+            _pc_chunk(b"iTXt",
+                      b"parameters\x00\x00\x00\x00\x00params prompt")))
+        self.assertEqual(riview.extract_prompt(p), "params prompt")
+
+    def test_png_dgl_alone(self):
+        # No source-key chunk: the `dgl` var block's `prompt = "…"`
+        # assignment is the prompt (trailing whitespace rstripped;
+        # `negative_prompt` does not match; the fn body's bare
+        # `prompt` references do not).
+        dgl = (b"# version: 0.0.0\n\nvar {\n"
+               b"    cfg_scale = 6.5\n"
+               b"    negative_prompt = \"\"\n"
+               b"    prompt = \"a fox in the rain \"\n"
+               b"    seed = 42\n"
+               b"\n}\n\nfn main() {\n"
+               b"    x = encode_prompt(text, prompt, width = 8)\n"
+               b"}\n")
+        body = b"dgl\x00\x00\x00\x00\x00" + dgl
+        p = self._f("dgl.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertEqual(riview.extract_prompt(p), "a fox in the rain")
+
+    def test_png_dgl_without_prompt_line(self):
+        body = (b"dgl\x00\x00\x00\x00\x00# version: 0.0.0\n\nvar {\n"
+                b"    seed = 1\n}\n")
+        p = self._f("dgl2.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertIsNone(riview.extract_prompt(p))
+
+    def test_dgl_prompt_unit(self):
+        dp = riview.dgl_prompt
+        self.assertIsNone(dp(None))
+        self.assertIsNone(dp(""))
+        self.assertIsNone(dp("var {\n    seed = 1\n}"))
+        self.assertIsNone(dp('negative_prompt = "nope"'))
+        # `\"` and `\\` unescaped; trailing whitespace rstripped;
+        # the FIRST prompt line wins; an unterminated line is skipped.
+        self.assertEqual(dp('prompt = "a \\"quoted\\" \\\\ word"'),
+                         'a "quoted" \\ word')
+        self.assertEqual(dp('prompt = "one "\nprompt = "two"'), "one")
+        self.assertIsNone(dp('prompt = "unterminated'))
+
+    def test_regression_pair_out_dir(self):
+        # §11 case 8m: the workspace regression pair — the old tEXt
+        # image and the new iTXt image both extract. Skipped when the
+        # out/ files are absent (the suite stays workspace-independent).
+        old = os.path.join(HERE, "..", "out", "SD-1.5_0_0.png")
+        new = os.path.join(HERE, "..", "out",
+                           "RBXL-v20-Obsession_0_0.png")
+        if not (os.path.exists(old) and os.path.exists(new)):
+            self.skipTest("out/ regression pair not present")
+        self.assertTrue(riview.extract_prompt(old))
+        self.assertTrue(riview.extract_prompt(new))
 
     def test_png_no_prompt(self):
         p = self._f("n.png", _pc_png(_pc_ihdr(), _pc_chunk(
@@ -4449,6 +4592,493 @@ class TestTrashAndUndo(unittest.TestCase):
             self._delete(w)
         self.assertFalse(w.cycle_mode)
         self.assertEqual(w.pinned_path, p)
+
+
+class TestPreviewClassification(unittest.TestCase):
+    """R38 (rev 1.11): preview-name classification — §11 case 8r.
+    A preview file is a candidate whose lowercased name ends in
+    `.preview.<ext>` with <ext> in the --extensions set (§5.13)."""
+
+    EXTS = set(riview.DEFAULT_EXTENSIONS.split(","))
+
+    def test_preview_names(self):
+        f = riview.is_preview_name
+        self.assertTrue(f("shot_001.preview.jpg", self.EXTS))
+        self.assertTrue(f("frame.preview.png", self.EXTS))
+        self.assertTrue(f("x.preview.jpeg", self.EXTS))
+        self.assertTrue(f("UPPER.PREVIEW.JPG", self.EXTS))  # case-insensitive
+
+    def test_non_preview_names(self):
+        f = riview.is_preview_name
+        self.assertFalse(f("shot_001.jpg", self.EXTS))        # no marker
+        self.assertFalse(f("foopreview.jpg", self.EXTS))      # no separator
+        self.assertFalse(f("shot_001.preview.jpg.png", self.EXTS))
+        self.assertFalse(f("shot_001.preview.txt", self.EXTS))  # ext not in set
+
+    def test_narrow_extension_set(self):
+        # The detection uses the --extensions set (P9): with a narrowed
+        # set, a .preview.jpg is not a preview (and not a candidate).
+        self.assertFalse(riview.is_preview_name("a.preview.jpg", {"png"}))
+
+
+class TestPreviewMode(unittest.TestCase):
+    """R38/§5.13 (rev 1.11): the preview-mode partition, the PiP target,
+    and the PiP display slot's rescan — §11 case 8s (fake clocks, fake
+    window)."""
+
+    P_A = "/d/shot_001.preview.jpg"   # an older preview file
+    P_B = "/d/shot_002.preview.jpg"   # a newer preview file
+    P_FINAL = "/d/shot_001.png"       # the finished image
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def _win(self, **kw):
+        return make_fake_window(self.Window, preview_mode=True, **kw)
+
+    def _settle(self, w, cands, now_mono=NOW_MONO, now_wall=NOW_WALL):
+        riview.update_observed(w.observer, cands, now_mono, now_wall)
+        w._rescan_pip(cands, now_mono, now_wall)
+
+    # -- partition_previews (pure) ------------------------------------
+    def test_partition_off_identity(self):
+        cands = [(self.P_FINAL, 10, 1), (self.P_A, 20, 1)]
+        main, previews = riview.partition_previews(cands, False,
+                                                   DEFAULT_EXTS)
+        self.assertIs(main, cands)
+        self.assertEqual(previews, [])
+
+    def test_partition_moves_previews_out(self):
+        cands = [(self.P_FINAL, 10, 1), (self.P_A, 20, 1),
+                 (self.P_B, 30, 1)]
+        main, previews = riview.partition_previews(cands, True,
+                                                   DEFAULT_EXTS)
+        self.assertEqual([c[0] for c in main], [self.P_FINAL])
+        self.assertEqual(sorted(c[0] for c in previews),
+                         sorted([self.P_A, self.P_B]))
+
+    def test_partition_target_file_exempt(self):
+        # A file target named like a preview stays main-displayable
+        # (the explicit file wins — the §5.1 extension-bypass
+        # precedent) and is excluded from the PiP list (P8).
+        cands = [(self.P_A, 20, 1), (self.P_B, 30, 1)]
+        main, previews = riview.partition_previews(cands, True,
+                                                   DEFAULT_EXTS,
+                                                   target_file=self.P_A)
+        self.assertEqual([c[0] for c in main], [self.P_A])
+        self.assertEqual([c[0] for c in previews], [self.P_B])
+
+    # -- pip_target (pure) ---------------------------------------------
+    def test_pip_target_newest(self):
+        ordered = riview.order_cands([(self.P_A, 20, 1), (self.P_B, 30, 1)])
+        self.assertEqual(riview.pip_target(ordered), self.P_B)
+        self.assertIsNone(riview.pip_target([]))
+
+    # -- the PiP display slot (the real _rescan_pip, fake window) ------
+    def test_hidden_when_no_previews(self):
+        # The preview set emptied (rigen removed the preview at
+        # generation end): the PiP disappears, the slot clears, and an
+        # in-flight decode is superseded (P5).
+        w = self._win(pip_snapshot=snap(self.P_A, 20, 1))
+        self._settle(w, [])
+        self.assertIsNone(w.pip_snapshot)
+        self.assertIn(("set_paintable", (None,)), w.pip_picture.calls)
+        self.assertIn(("set_visible", (False,)), w._pip_frame.calls)
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.pip_gen, -1)
+
+    def test_shows_newest_settled(self):
+        w = self._win()
+        m = int((NOW_WALL - 300.0) * 1e9)   # both settled (mtime fast path)
+        self._settle(w, [(self.P_A, m, 1), (self.P_B, m, 1)])
+        self.assertEqual(w.decoder.requests, [(-1, self.P_B)])  # newest
+        self.assertEqual(w.pip_gen, -1)
+
+    def test_holds_unsettled_rewrite(self):
+        # A rewrite of the displayed preview is still settling: the
+        # last decoded frame holds (dual buffer, §5.13).
+        m_old = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=snap(self.P_A, m_old, 1))
+        riview.update_observed(w.observer, [(self.P_A, m_old, 1)],
+                               NOW_MONO, NOW_WALL)
+        m_new = int((NOW_WALL - 0.1) * 1e9)
+        self._settle(w, [(self.P_A, m_new, 2)])
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.pip_snapshot.mtime_ns, m_old)
+        # Settled: reload (R4 semantics).
+        self._settle(w, [(self.P_A, m_new, 2)], NOW_MONO + 2.1,
+                     NOW_WALL + 2.1)
+        self.assertEqual(w.decoder.requests, [(-1, self.P_A)])
+
+    def test_handoff_unsettled_newer_keeps_frame(self):
+        # The displayed preview file is gone while a newer still-
+        # unsettled preview file exists (the handoff between rigen
+        # requests): the overlay must NOT blink off — the last frame
+        # holds until the new preview settles (P5, confirmed).
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=snap(self.P_A, m_a, 1))
+        m_b = int((NOW_WALL - 0.1) * 1e9)
+        self._settle(w, [(self.P_B, m_b, 1)])
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.pip_snapshot.path, self.P_A)   # frame held
+        self.assertNotIn(("set_visible", (False,)), w._pip_frame.calls)
+
+    def test_handoff_resolves_when_newer_settles(self):
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=snap(self.P_A, m_a, 1))
+        m_b = int((NOW_WALL - 0.1) * 1e9)
+        self._settle(w, [(self.P_B, m_b, 1)], NOW_MONO + 2.1,
+                     NOW_WALL + 2.1)
+        self.assertEqual(w.decoder.requests, [(-1, self.P_B)])
+
+    def test_failed_version_not_retried(self):
+        # A corrupt preview version is recorded (R15) and never
+        # retried; nothing ever shown → the PiP stays hidden.
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win()
+        w.failed_versions = {(self.P_A, m_a, 1)}
+        self._settle(w, [(self.P_A, m_a, 1)])
+        self.assertEqual(w.decoder.requests, [])
+        self.assertIsNone(w.pip_snapshot)
+
+    def test_v_disabled_gate(self):
+        # `v` turned the overlay off: rescans must not re-show it —
+        # no request, no hide churn (the toggle hid it already).
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_enabled=False)
+        self._settle(w, [(self.P_A, m_a, 1)])
+        self.assertEqual(w.decoder.requests, [])
+        self.assertIsNone(w.pip_snapshot)
+
+    def test_same_version_no_request(self):
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=snap(self.P_A, m_a, 1))
+        self._settle(w, [(self.P_A, m_a, 1)])
+        self.assertEqual(w.decoder.requests, [])
+
+    def test_stable_ms_zero_immediate(self):
+        # --stable-ms 0: the settle window is 0 — a fresh preview
+        # displays on first observation (§5.3/§5.13).
+        w = self._win(settle_s=0.0)
+        m_new = int((NOW_WALL - 0.05) * 1e9)
+        self._settle(w, [(self.P_B, m_new, 1)])
+        self.assertEqual(w.decoder.requests, [(-1, self.P_B)])
+
+    # -- on_rescan integration (real files) ----------------------------
+    def test_preview_never_displaces_main(self):
+        d = tempfile.mkdtemp(prefix="riview-pip-")
+        try:
+            now = time.time()
+            final = os.path.join(d, "shot_001.png")
+            prev = os.path.join(d, "shot_001.preview.jpg")
+            write(final, mtime=now - 300)
+            write(prev, mtime=now - 200)   # the newest file overall
+            w = self._win(dir_abs=d)
+            w.on_rescan()
+            # The PiP slot shows the preview; the main slot shows the
+            # finished image (the only main candidate) — the preview
+            # never displaces the main display (R38).
+            self.assertEqual(w.decoder.requests,
+                             [(-1, prev), (1, final)])
+            # Simulate both loads landing, then rescan: nothing changes.
+            w.snapshot = snap(final, os.stat(final).st_mtime_ns,
+                              os.stat(final).st_size)
+            w.pip_snapshot = snap(prev, os.stat(prev).st_mtime_ns,
+                                  os.stat(prev).st_size)
+            w.decoder.requests.clear()
+            w.on_rescan()
+            self.assertEqual(w.decoder.requests, [])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_flag_off_preview_displaces_main(self):
+        # Without --preview the preview-named file is an ordinary
+        # candidate — the pre-1.11 behaviour (the flag gates it all).
+        d = tempfile.mkdtemp(prefix="riview-pip0-")
+        try:
+            now = time.time()
+            final = os.path.join(d, "shot_001.png")
+            prev = os.path.join(d, "shot_001.preview.jpg")
+            write(final, mtime=now - 300)
+            write(prev, mtime=now - 200)
+            w = make_fake_window(self.Window, dir_abs=d)  # preview_mode False
+            w.on_rescan()
+            self.assertEqual(w.decoder.requests, [(1, prev)])  # newest wins
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class TestPipSizing(unittest.TestCase):
+    """rev 1.11 EXPERIMENTAL (live tuning): the window-relative PiP
+    sizing — the display aspect-fit into a box of PIP_WINDOW_FRAC of
+    the canvas in both axes, its scale capped at PIP_UPSCALE_MAX (2×)
+    the preview's native size, the live resize observation, and the
+    `v` toggle."""
+
+    P_A = "/d/shot_001.preview.jpg"
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def _win(self, **kw):
+        return make_fake_window(self.Window, preview_mode=True, **kw)
+
+    def test_box_is_window_fraction(self):
+        # The box is 20 % of the canvas in both axes — the MAIN image
+        # does not influence it (the old image-relative rule is gone).
+        w = self._win()
+        self.assertEqual(w._pip_box(), (256.0, 144.0))  # _FakeCanvas 1280x720
+        w.snapshot = snap("/d/final.png", 1, 1)
+        w._dims = (2000, 1000)
+        self.assertEqual(w._pip_box(), (256.0, 144.0))  # unchanged
+
+    def test_display_size_fit_and_cap(self):
+        # Canvas 1280x720 → box 256x144; the preview aspect-fits into
+        # it, the scale capped at 2× its native size.
+        w = self._win()
+        # small preview: the box would upscale 4–5×, but the 2× cap binds:
+        self.assertEqual(w._pip_display_size(48, 48), (96, 96))
+        self.assertEqual(w._pip_display_size(48, 36), (96, 72))
+        # larger than the box: aspect-fit downscale
+        self.assertEqual(w._pip_display_size(400, 400), (144, 144))
+        self.assertEqual(w._pip_display_size(800, 200), (256, 64))
+        self.assertEqual(w._pip_display_size(2000, 1000), (256, 128))
+        # moderate upscale below the cap is allowed (≤ 2×):
+        self.assertEqual(w._pip_display_size(100, 100), (144, 144))  # 1.44×
+
+    def test_decode_target_uses_display_size(self):
+        # The decode request equals the display size (the Decoder
+        # never upscales past native — an upscaled request decodes at
+        # native and the widget scales it up); a missing file falls
+        # back to the box.
+        w = self._win()
+        w._pip_decode_target = self.Window._pip_decode_target.__get__(w)
+        self.assertEqual(w._pip_decode_target("/d/x.preview.jpg"),
+                         (256, 144))   # no such file → the box
+
+    def test_v_toggles_off_and_hides(self):
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=snap(self.P_A, m_a, 1),
+                      _pip_visible=True)
+        self.assertTrue(self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0))
+        self.assertFalse(w.pip_enabled)
+        # OFF is NON-destructive (rev 1.11 experiment): the frame and
+        # the slot state are preserved for an instant re-show. The
+        # preview disappearing IS the feedback — no text overlay.
+        self.assertIsNotNone(w.pip_snapshot)
+        self.assertNotIn(("set_paintable", (None,)), w.pip_picture.calls)
+        self.assertIn(("set_visible", (False,)), w._pip_frame.calls)
+        self.assertIsNone(w._pip_poll_id)   # the size poll stopped
+        self.assertEqual(w._feedback_label.calls, [])
+        # A rescan while disabled does not re-show it.
+        n = w.pip_gen
+        riview.update_observed(w.observer, [(self.P_A, m_a, 1)],
+                               NOW_MONO, NOW_WALL)
+        w._rescan_pip([(self.P_A, m_a, 1)], NOW_MONO, NOW_WALL)
+        self.assertEqual(w.decoder.requests, [])
+        self.assertEqual(w.pip_gen, n)
+
+    def test_v_toggles_back_on(self):
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=None)
+        self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+        self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+        self.assertTrue(w.pip_enabled)
+        # both state changes are invisible (nothing shown at off; an
+        # empty directory at on) → both texts show, in order:
+        texts = [a[1][0] for a in w._feedback_label.calls
+                 if a[0] == "set_text"]
+        self.assertEqual(texts, ["preview off", "preview on"])
+        riview.update_observed(w.observer, [(self.P_A, m_a, 1)],
+                               NOW_MONO, NOW_WALL)
+        w._rescan_pip([(self.P_A, m_a, 1)], NOW_MONO, NOW_WALL)
+        # gen -1 was consumed by the off-toggle's superseding hide:
+        self.assertEqual(w.decoder.requests, [(-2, self.P_A)])
+
+    def test_v_noop_outside_preview_mode(self):
+        w = make_fake_window(self.Window)   # preview_mode False
+        self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)
+        self.assertEqual(w._feedback_label.calls, [])
+
+    def test_v_shift_tolerated(self):
+        w = self._win()
+        self.assertTrue(self.Window._on_key(w, None, self.Gdk.KEY_V, 0,
+                                       int(self.Gdk.ModifierType.SHIFT_MASK)))
+        self.assertFalse(w.pip_enabled)
+
+    def test_v_on_reshows_cached_frame_instantly(self):
+        # The delay remedy: the same settled version → the cached frame
+        # is re-shown within the (synchronous) rescan — no decode, no
+        # settle wait, and the visible restore IS the feedback.
+        d = tempfile.mkdtemp(prefix="riview-von-")
+        try:
+            now = time.time()
+            prev = os.path.join(d, "shot_001.preview.jpg")
+            write(prev, mtime=now - 300)   # settled
+            st = os.stat(prev)
+            s0 = snap(prev, st.st_mtime_ns, st.st_size)
+            s0.width, s0.height = 400, 400
+            w = self._win(dir_abs=d, pip_snapshot=s0, _pip_visible=True)
+            w._pip_native = (400, 400)
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+            self.assertEqual(w.decoder.requests, [])     # no re-decode
+            self.assertTrue(w._pip_visible)
+            self.assertIn(("set_visible", (True,)), w._pip_frame.calls)
+            self.assertEqual(w._pip_applied, (144, 144))  # size re-applied
+            self.assertEqual(w._feedback_label.calls, [])  # visible = feedback
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_v_on_holds_frame_across_unsettled_rewrite(self):
+        # The reported case: a rewrite is in flight at toggle-on — the
+        # cached frame shows immediately instead of a blank; the new
+        # version appears once it settles (the normal slot logic).
+        d = tempfile.mkdtemp(prefix="riview-vrw-")
+        try:
+            now = time.time()
+            prev = os.path.join(d, "shot_001.preview.jpg")
+            write(prev, mtime=now - 300)   # settled V1
+            st = os.stat(prev)
+            w = self._win(dir_abs=d, _pip_visible=True,
+                          pip_snapshot=snap(prev, st.st_mtime_ns,
+                                            st.st_size))
+            w._pip_native = (400, 400)
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+            write(prev, mtime=time.time())                 # rewrite → V2
+            m_b = os.stat(prev).st_mtime_ns
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+            self.assertEqual(w.decoder.requests, [])   # unsettled: hold
+            self.assertTrue(w._pip_visible)             # the cached frame
+            self.assertEqual(w.pip_snapshot.mtime_ns, st.st_mtime_ns)
+            self.assertEqual(w._feedback_label.calls, [])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_v_on_empty_set_hides_and_clears(self):
+        # The generation ended while off: toggling on does NOT pop the
+        # stale frame — the empty preview set clears the slot (the
+        # slot-level hide, via the toggle's synchronous rescan).
+        d = tempfile.mkdtemp(prefix="riview-vemp-")
+        try:
+            w = self._win(dir_abs=d, pip_snapshot=snap(self.P_A, 1, 1))
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+            self.assertIsNone(w.pip_snapshot)
+            self.assertIn(("set_paintable", (None,)), w.pip_picture.calls)
+            self.assertIn(("set_visible", (False,)), w._pip_frame.calls)
+            texts = [a[1][0] for a in w._feedback_label.calls
+                     if a[0] == "set_text"]
+            self.assertEqual(texts, ["preview off", "preview on"])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_v_on_nothing_to_show_shows_feedback(self):
+        # The one text-overlay case: toggling on with an empty
+        # directory — nothing to show (`no preview`).
+        d = tempfile.mkdtemp(prefix="riview-vno-")
+        try:
+            w = self._win(dir_abs=d)
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+            self.assertTrue(w.pip_enabled)
+            # nothing was shown at off; nothing to show at on → both
+            # state-change texts, in order
+            texts = [a[1][0] for a in w._feedback_label.calls
+                     if a[0] == "set_text"]
+            self.assertEqual(texts, ["preview off", "preview on"])
+            self.assertFalse(w._pip_visible)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_v_on_unsettled_only_shows_feedback(self):
+        # A preview file exists but nothing is settled and nothing is
+        # cached: nothing to show → feedback.
+        d = tempfile.mkdtemp(prefix="riview-vuns-")
+        try:
+            write(os.path.join(d, "shot_001.preview.jpg"),
+                  mtime=time.time())   # fresh: unsettled
+            w = self._win(dir_abs=d)      # pip_snapshot None
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+            texts = [a[1][0] for a in w._feedback_label.calls
+                     if a[0] == "set_text"]
+            self.assertEqual(texts, ["preview off", "preview on"])
+            self.assertFalse(w._pip_visible)
+            self.assertEqual(w.decoder.requests, [])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_v_on_settled_decode_imminent_no_feedback(self):
+        # A settled preview exists (nothing cached yet): the rescan
+        # issues the decode — the preview appears within a beat, which
+        # counts as the preview turning on → no text overlay.
+        d = tempfile.mkdtemp(prefix="riview-vdec-")
+        try:
+            write(os.path.join(d, "shot_001.preview.jpg"),
+                  mtime=NOW_WALL - 300.0)   # settled
+            w = self._win(dir_abs=d)        # pip_snapshot None
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+            self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # on
+            self.assertTrue(w._pip_pending)
+            self.assertFalse(w._pip_visible)
+            texts = [a[1][0] for a in w._feedback_label.calls
+                     if a[0] == "set_text"]
+            self.assertEqual(texts, ["preview off"])
+            # gen -1 was consumed by the first press's superseding bump:
+            self.assertEqual([g for g, _p in w.decoder.requests], [-2])
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+    def test_reposition_gated_while_disabled(self):
+        # A full-screen toggle while `v`-disabled must not re-decode
+        # (it would pop the overlay back on).
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        w = self._win(pip_snapshot=snap(self.P_A, m_a, 1))
+        self.Window._on_key(w, None, self.Gdk.KEY_v, 0, 0)   # off
+        n = w.pip_gen
+        self.assertFalse(self.Window._pip_reposition(w))
+        self.assertEqual(w.pip_gen, n)
+        self.assertEqual(w.decoder.requests, [])
+
+    def test_pip_poll_reapplies_size(self):
+        # The live resize observation: a changed implied size is
+        # re-applied to the widget; an unchanged one is not.
+        m_a = int((NOW_WALL - 300.0) * 1e9)
+        s0 = snap(self.P_A, m_a, 1)
+        s0.width, s0.height = 400, 400
+        w = self._win(pip_snapshot=s0)
+        w._pip_native = (400, 400)
+        w._pip_applied = (60, 60)   # stale: the poll must correct it
+        self.assertTrue(self.Window._pip_poll(w))     # keeps running
+        self.assertEqual(w.pip_picture.calls[-1],
+                         ("set_size_request", (144, 144)))
+        # Grow the window (the implied size changes) → re-applied.
+        w._canvas = _FakeCanvas(1200, 1200)           # box 240x240
+        self.assertTrue(self.Window._pip_poll(w))
+        self.assertEqual(w.pip_picture.calls[-1],
+                         ("set_size_request", (240, 240)))
+        self.assertEqual(w._pip_applied, (240, 240))
+        # Hidden → the poll stops (returns False, clears the source).
+        w.pip_snapshot = None
+        self.assertFalse(self.Window._pip_poll(w))
+        self.assertIsNone(w._pip_poll_id)
 
 
 if __name__ == "__main__":

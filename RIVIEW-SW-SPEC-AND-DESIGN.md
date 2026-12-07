@@ -1,28 +1,10 @@
 # riview — Reloading Image Viewer — Software Specification & Design
 
-**Status:** rev 1.10 — **delete to trash + undo** (new R36/R37 + new §5.12; `Delete` moves the displayed image into the target directory's `.trash` subfolder — overlay `deleted - Ctrl+Z to undo`; `Ctrl+Z` restores the last deleted image, pinned in manual mode — overlay `undo - image restored`; §1/§3.1/§4.4/§5.8/§5.9/§10 amended; D21/D22; `riview` 1.10.0 — **implemented**). Rev 1.9 — **live-mode hold** (new R35 + §5.11; §5.2/§5.3 amended; `--stable-ms` (§4.1) now sizes the **hold window** with the **settle window derived at 80 %** of it; `riview` 1.9.0 — **implemented**). Rev 1.8 — prompt information overlay: `i` (R18 conventions)
-toggles a **persistent** on-canvas overlay showing the generation prompt
-embedded in the **currently displayed** image — or `no information` — which
-updates on every display change (new R33 + §5.10; the §5.9 help list gains
-its line; `riview` 1.8.0), plus **`Ctrl+C` copies the displayed image's prompt to the clipboard** — a hidden feature (not in the §5.9 help list) with the R30 overlay `prompt copied` on an effective copy (new R34; `riview` 1.8.1). Rev 1.7: keypress feedback: a 1 s on-canvas
-overlay for the effective `c`/`p`/`n`/`Up`/`Down` keypresses in windowed
-and `--fullscreen` modes alike (new R30, §5.8; implemented as `riview` 1.7.2 — pale-yellow 2.5×
-text on a semi-transparent gray shade, bottom center with its bottom edge
-about 10% up from the canvas bottom; §11 cases 8k + 37/38), plus the `space`
-cycle/pause toggle (new R31; §11 cases 8l + 39); `--cycle` is **combinable** with `--cycle-time` (when both give a time, `--cycle-time` takes precedence — riview 1.7.3 fix, R29); a **file target** (R21) now starts in manual mode **pinned to that file** — the retired single-file mode (riview 1.7.4 amendment, §11 cases 27/30/40); a **keyboard help overlay** on `h`/`?` (new R32 + §5.9 — stays on screen until the next keypress, which dismisses it and executes it if bound — riview 1.7.5 amendment, §11 case 41). Rev 1.6: cycle mode (slide show) +
-`--cycle-time`, `Up`/`Down`
-cycle-time adjustment, `--cycle` startup flag (new R27–R29, §5.7, D18/D19;
-all detail assumptions confirmed by the spec owner, including the rev-1.6
-amendment to A10: an adjustment rescales the *current* interval — elapsed
-time preserved), implemented as `riview` 1.6.0. Rev 1.5: movement
-keys always pin; `p` pause; position-preserving
-image-gone (R23/R25 revised, new R26, D17); implemented as `riview` 1.5.1.
-Rev 1.4 is implemented as `riview` 1.4.0 (Home/End jump, R25; D16 superseded
-by D17).
-Rev 1.1 is implemented as `riview` 1.1.0 (manual navigation,
-R23; `tests/test_riview.py` at 84 tests, all headless cases passing; manual GUI
-cases 29/30 pending on a real display). Rev 1.0 is released as `riview` 1.0.0
-(65 tests); manual GUI cases §11 9–28 verified on COSMIC.
+**Status:** rev 1.11 — **preview PiP mode** (the DEFAULT; `v` toggles the
+overlay; the thumbnail is sized to 20 % of the canvas, capped at 2× its native
+size; `--no-preview` restores the pre-1.11 behaviour) plus the **prompt
+extraction repair** for the new stable-diffusion.cpp PNG metadata
+(§5.10/§12.11) — **implemented** as `riview` 1.11.0.
 
 **Workspace:** `/home/max/src/sdcpp-setup-lemonade/`
 **Target system:** Pop!_OS 24.04 LTS with COSMIC desktop (this machine — verified facts in §13)
@@ -35,7 +17,9 @@ document combines specification (§1–§11) and design (§12–§13) in one fil
 spec rev 1.0 ↔ `riview` 1.0.0, and from here on 1.1 ↔ 1.1.0, 2.0 ↔ 2.0.0. Every behavior
 change bumps both together; the major numbers always agree. Prose-only document edits do
 not force a rev bump — they append to the current rev's history entry. `riview --version`
-prints the `VERSION` constant (§12.3).
+prints the `VERSION` constant (§12.3). The **Status** line tracks only the latest
+revision and its lifecycle stage (drafted / reviewed / implemented) — the
+Revision history table is the complete record.
 
 | Rev | Change |
 |-----|--------|
@@ -58,6 +42,7 @@ prints the `VERSION` constant (§12.3).
 | 1.8 | **Prompt information overlay (new R33 + §5.10, §4.4, §5.9, §12.7/§12.9/§12.11):** the spec owner asked for the generation prompt embedded in `rigen` images to be visible while viewing. `i` (R18 conventions) **toggles** a **persistent** on-canvas overlay showing the prompt extracted from the **currently displayed** image file — or **`no information`** when none is found, which includes every state with no displayed image (waiting (R8), idle (R22), image-gone (R23)). Display: word-wrapped at **80 % of the canvas width**, pale-yellow text at **1.5×** on the R30 gray shade, bottom-center column with its bottom edge **22 %** up from the canvas bottom — **above** the R30 feedback zone (bottom edge 10 %), so a 1 s R30 feedback can appear below it without overlap and expire as usual; content beyond **50 % of the canvas height** is elided (`…` on the last visible line). **Persistence:** no timer — stays until `i` again; every **display change** (movement keys, `p`, `n`, cycle advances, live arrivals, in-place updates) re-extracts the prompt from the newly displayed file and **updates the text in place**. **Exclusivity (spec owner):** the info overlay and the keyboard help (R32) **never coexist** — `i` dismisses the help (the R32 dismiss-then-dispatch rule) and shows the info overlay; `h`/`?` dismiss the info overlay and show the help; **no state is remembered** (dismissing one does not re-show the other). `i` shows **no** R30 feedback (the overlay is its own feedback); `f`/`Esc`/double-click do **not** dismiss the info overlay — a full-screen toggle keeps it, repositioned from the new canvas dimensions. **Sources (initial set — revisitable):** PNG `tEXt`/`zTXt`/`iTXt` chunks with keys `parameters`/`prompt`/`Prompt`/`Comment` — the prompt is the text before the first `Steps:`/`CFG scale:`/`Sampler:`/`Seed:`/`Size:` line (the stable-diffusion.cpp convention); JPEG/WebP EXIF `UserComment`; the read is bounded to the **first 8 MiB** (nothing within the bound → `no information`). The §5.9 help list gains the line `i   show prompt information` (13 lines). R16 amended (the info overlay is the second full-screen exception). Purely cosmetic: R28 clock, R3 selection, R7 decode, R24 sizing unaffected — in cycle mode the timer ticks under the overlay and slide changes update its text. Nothing shown at startup; `--print` unaffected. Behaviour change: rev 1.8 ↔ `riview` 1.8.0. §11 case 42 + 8m; case 41 extended. **Pre-release amendment 5 (spec owner, `riview` 1.8.1):** **prompt copy** — with the window focused, `Ctrl+C` (Shift tolerated) **copies the generation prompt of the currently displayed image to the system clipboard** — the **same text the R33 overlay shows** (the §5.10/§12.11 extraction). An **effective** copy shows the R30 overlay `prompt copied` (1 s); when nothing can be copied — no displayed image (waiting (R8), idle (R22), image-gone (R23)) or a file without a prompt — the keypress is a no-op: **no clipboard write and no overlay** (R30 effective-only). It is a **hidden feature**: the §5.9 help list is unchanged (13 lines). With the help (R32) displayed it **dismisses it first** (the R32 dismiss-then-dispatch rule — a bound key), and the `prompt copied` overlay then appears (R30 and R32 never coexist); with the info overlay (R33) displayed it **leaves it in place** and copies the same text it shows. The **terminal** `Ctrl+C` (SIGINT) and `SIGTERM` still quit (R18 clarified — the window-focused *keypress* is the copy, not a quit). Purely cosmetic beyond the clipboard write: R28 clock, R3 selection, R7 decode, R24 sizing unaffected — cycle mode keeps ticking. `--print` unaffected (no window). New R34 + §4.4 row + §5.10 bullet; §11 case 43 + 8n; case 23 clarified. Spec stays rev 1.8; tracked as `riview` 1.8.1. **Pre-release fix (latent R18 defect, found while verifying case 43):** this GLib/PyGObject invokes the `unix_signal_add` closure with **no arguments** — the old `signum`-required signature raised a `TypeError` on the first terminal `Ctrl+C` (and, the source being one-shot, consumed the handler, so the second press had to reach Python's default path); the closure signature now accepts both calling conventions (§13.2). **Pre-release patch (spec owner, `riview` 1.8.2):** **letterboxed prompt overlay** — the R33 wrap width now follows the **rendered** image width (80 % of it, the letterbox extent under the current R24 layout), **capped at 80 % of the canvas width** (an image wider than the window: unchanged) and **floored at 50 % of the canvas width** (a letterboxed image narrower than 62.5 % of the canvas keeps a usable column); update-on-swap now re-applies the wrap width (it can change between slides) and `r` repositions the overlay while visible (a re-fit can change the rendered image width). Everything else about the overlay is unchanged. §5.10/§12.7; §11 case 8o new, case 42 extended. Spec stays rev 1.8; tracked as `riview` 1.8.2. **Pre-release patch (spec owner, `riview` 1.8.3):** **reflow on window resize** — a windowed-mode window resize (drag) now reflows the R33 overlay live: while visible, a **50 ms GLib timeout** (no resize signal, the R30 constraint) reads the canvas's allocated size and, on change, re-applies wrap / elision / bottom margin from the **cached full extracted text** (no re-extraction — a resize changes no file; unelided so a grow de-elides); installed on show, removed on hide/shutdown (zero cost when hidden). R30's 1 s feedback and the R32 help remain show-time-only (transient text). During verification the original frame-clock tick mechanism was replaced by this timeout: this PyGObject invokes tick callbacks with a non-standard argument count (a TypeError on the first frame — the §13.2 convention family); the zero-argument timeout convention is the one proven throughout the program. §5.10/§12.7; §11 case 8p new, case 42 extended. Spec stays rev 1.8; tracked as `riview` 1.8.3. |
 | 1.9 | **Live-mode hold (new R35 + new §5.11; §5.2, §5.3, §4.1, glossary amended):** in live mode, when the displayed version ceases to be a settled candidate — the file deleted/renamed away, or an in-place rewrite still settling — the display **holds the last decoded frame** instead of jumping to the newest settled other candidate or blanking into the waiting state. The hold ends, **replacement-first on every rescan**: the same path settles again (restoration, R4/R6) → display it; a **strictly newer** candidate settles → display it; otherwise, after a full **hold window** of quiet with no newer settled candidate → the previous live behavior (newest settled other, else waiting). `--stable-ms` (name unchanged — deliberately: it sizes how long the image is held "stable" and how stable a rival file must be) now sizes the **hold window**, and the **settle window is 80 % of it** (default: hold 2000 ms → settle 1600 ms) — a successor published at the moment of removal therefore settles ~20 % before expiry, and the replacement-first ordering makes even the equality case safe. Keypresses act immediately per §4.4 and end the hold (mode changes discard it); manual (image-gone, R23) and cycle (R27) modes unchanged. Motivation: rigen `--direct-sd --preview` deletes its preview buffers the instant the final image is written (rigen spec §6.10). §11 cases 44–48. Decision D20. **Implemented as `riview` 1.9.0.** |
 | 1.10 | **Delete to trash + undo (new R36/R37 + new §5.12; §1, §3.1, §4.4, §5.8, §5.9, §10 amended; D21/D22):** the spec owner asked for in-viewer deletion. `Delete`/`Del` (R18 conventions) **moves the currently displayed image** into the target directory's **trash folder** — the subfolder `.trash`, created on first use — with **no confirmation prompt**; a name collision in `.trash` never overwrites: a numbered part is appended before the extension (`photo.png` → `photo.1.png`, `photo.2.png`, …). A successful delete fills the **single undo slot** (in-memory only, one image deep) and shows the R30 overlay `deleted - Ctrl+Z to undo` (1 s); the display then follows the **current mode** — **live** stays live and displays the newest settled candidate ("one back"; waiting state R8 if none), **manual** stays manual and pins the **newer neighbour** of the deleted image if there is one, else the newest candidate (no candidates left → pin cleared, waiting state — the image-gone state is for files that disappear on their own), **cycle** stays in cycle mode but the slide **changes immediately** (newer neighbour, else newest) and the **cycle clock restarts** — the new slide is shown for a full cycle interval (spec owner: a deliberate exception to R28's not-reset rule). A **failed** move leaves the file in place, shows the R30 overlay `delete failed` (1 s) + one stderr line, and enters manual mode pinned to the unchanged display. **Undo — `Ctrl+Z` (R37):** renames the last deleted image back from `.trash` to its **original name** (numbered-part rule if the name was retaken in the meantime — never overwrite), switches to **manual mode pinned to the restored file** (exits cycle mode), displays it **immediately — no settle wait** (file-target semantics, R21), shows `undo - image restored` (1 s), and clears the slot; when the trashed file is gone (user emptied `.trash` or moved it out) or the move back fails: `undo failed` (1 s), slot cleared, one stderr line, display and mode unchanged; an empty slot is a silent no-op. `Delete` is a no-op when no image is displayed (waiting / idle / image-gone, or a live hold on an externally deleted file, §5.11). `.trash` is hidden and a subdirectory → never a candidate, never scanned (R5/§5.1) — invisible to selection and `--print`. The §5.9 help list gains the lines `Delete` and `Ctrl+Z` (15 lines); prompt copy (R34) stays hidden. Design-goal amendment: riview is no longer strictly read-only — the delete/undo renames of the displayed image are the sole writes (§3.1). No confirmation, no trash management, no multi-level or persistent undo (§10). §11 cases 8q + 49/50. Behaviour change: rev 1.10 ↔ `riview` 1.10.0. **Implemented as `riview` 1.10.0.** |
+| 1.11 | **Preview PiP mode (new R38 + new §5.13; §1, §2, §3.1, §4.1, §4.3, §5.1, §6.2, §9, §10, §11, §12.1/§12.2/§12.3/§12.5/§12.7/§12.10 amended; D23 — *implemented as `riview` 1.11.0*):** the spec owner asked for the `rigen --direct-sd --preview` workflow (rigen spec §6.10) to stop hijacking the main display: preview mode is ON **by default** (`--no-preview` restores the pre-1.11 behaviour; `--preview` remains accepted as the explicit default; the option name deliberately matches `rigen --preview` — rigen writes the preview file, riview re-stages it) — makes every candidate whose lowercased name matches **`*.preview.<ext>`** (any `--extensions` image extension, case-insensitive; e.g. `shot_001.preview.jpg`) a **preview file**, excluded from the main selection entirely: never the main image (R1/R3/R4), never in the navigation list (R23), never a cycle slide (R27), never the object of `Delete` (R36), and excluded from `--print --preview` (R12) [P1]. Instead the **newest settled preview file** (§4.3 order; several concurrent preview files → only the newest [P4]) is shown in a **picture-in-picture (PiP) overlay** — a thumbnail-sized floating image anchored in the canvas's **top-right** corner (24 logical px margin [P2]), its DISPLAY size **window-relative**: aspect-fit into a box of **20 % of the canvas in both axes**, the scale **capped at 2× the preview's native resolution** — it grows and shrinks with the window and never exceeds twice its native size (upscaling allowed to the cap) [P3]. The PiP updates in place whenever a new preview version **settles** (§5.3 unchanged — rigen's ≤ 3.0 s write cadence vs the 1.6 s default settle window; a `--stable-ms` above 3.75 s delays PiP updates as it has always delayed preview display, rigen spec §6.10; `--stable-ms 0` updates on first observation), keeps its last decoded frame while a rewrite is unsettled and on a failed decode (dual buffer R7, one stderr line per version R15) and while the displayed preview file is gone with a newer still-unsettled preview file present (the no-blink handoff bridge). While shown, the display **re-applies its size live during window drags** (a 50 ms poll — no re-decode; the next preview reload re-decodes at the new size) and a full-screen toggle re-decodes at the new box; and it **disappears only when no preview file exists any more** — on the first observation of the emptied preview set [P5, confirmed]. The main display follows the **non-preview** candidates exactly per R1–R8 (R35 unchanged): during a generation it stays on the previous finished image and switches only when the finished image settles — "the main image is only replaced when the generation finishes". The PiP is independent of the display state and mode: it shows over live, manual, cycle, and the waiting state (a generation started into an empty directory previews over the placeholder [P6]; the idle state has no directory), in windowed and `--fullscreen` alike (R16 amended: the third canvas element); the R30/R32/R33 text overlays keep their positions, the PiP sits below them in the overlay stack. The new key **`v`** toggles the overlay on/off — a pure **visibility switch** (OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan — no settle wait; the state-change-only feedback rule: the `preview on`/`preview off` R30 overlays appear only when nothing is visibly shown or hidden — the §5.9 help list grows to 16 lines). **Not interactive** [P7]: no key selects, navigates, pins, or deletes the PiP (the `v` visibility toggle excepted); it never resizes the window (R24). A **file target naming a preview file** keeps its R21 semantics (the explicit file wins — main display, pinned; the §5.1 extension-bypass precedent) and is excluded from the PiP [P8]. Preview detection uses the `--extensions` set (the single candidacy knob, §5.1) [P9]. `--no-preview` turns the whole requirement off: behaviour is exactly as before rev 1.11. **Prompt extraction repair + `dgl` source (rev-1.11 addition, spec owner: "it should definitely parse both formats"):** the latest stable-diffusion.cpp (via lemond or `--direct-sd`) changed its PNG metadata: the classic `parameters` text now arrives as an **iTXt** chunk (older builds: `tEXt`), beside a new **`dgl`** iTXt chunk — a generation-script block (`var { … }` with `prompt = "…"`, `negative_prompt = "…"`, sampler parameters, `fn` definitions). Riview ≤ 1.10's iTXt parser read the payload fields in the wrong order and yielded the **translated keyword** as the chunk key — empty in the new files — so the `parameters` chunk never matched the source-key set and `i` showed `no information` on every new-format image, while older `tEXt` images kept working (the asymmetry that masked the defect; root cause verified against `out/RBXL-v20-Obsession_0_0.png` → not found vs `out/SD-1.5_0_0.png` → extracted). The repair: (1) the iTXt payload is parsed **per the PNG spec** — key \0, compression flag (1 B), compression method (1 B), language tag \0, translated keyword \0, text (zlib when flag = 1 and method = 0) — restoring the prompt on new-format images (verified against both `out/` generations); (2) **`dgl` becomes an additional source** — when no chunk with a source key exists, the var block's `prompt = "…"` assignment is the prompt (the text between the first and last `"` of that line, `\"`/`\\` unescaped, trailing whitespace rstrip'd; no `split_parameters` — the var block has no metadata line); the `negative_prompt` assignment is deliberately **not** extracted (R33 shows the positive prompt); the source-key chunks keep the unchanged first-match-wins rule, `dgl` is the **fallback** (the A1111-style `parameters` path is the proven, interoperable one; `dgl` covers a future sd-cpp that drops `parameters` — when both are present, as in today's new-format files, they carry the same prompt and `parameters` answers). **Implemented as `riview` 1.11.0** (392 headless tests — cases 8r/8s/8t and the 8m extension): implementation notes — (1) the PiP's decode generations are **negative and disjoint** from the main slot's positive counter, so the result pump routes by sign (§12.5); (2) the original custom-`Gdk.Paintable` PiP (decoupling the §7.1-oversampled decode from the display size) **rendered nothing on screen** — the one mechanism the program had not proven — and was replaced by the proven plain-texture path decoded at the display size with an explicit size request (§12.7); (3) Gtk.Picture draws no CSS border, so the 2 px outline lives on a thin **wrapper box** (`riview-pip`); (4) the `dgl` fallback fires when no source-key chunk **yields a prompt** — an empty or metadata-only `parameters` chunk does not block it; (5) the retired prototype left no trace (§12.11). §5.10/§12.11 amended; case 8m extended. Behaviour change: rev 1.11 ↔ `riview` 1.11.0. **Detail assumptions P1–P9 confirmed by the spec owner at the rev-1.11 review (listed in §5.13).** |
 
 ---
 
@@ -111,6 +96,15 @@ Since rev 1.10 the `Delete` key also **manages images**: it moves the displayed 
 into a hidden `.trash` subfolder of the watched directory (R36), and `Ctrl+Z`
 **restores the last deleted image** — pinned in manual mode (R37).
 
+Since rev 1.11 riview runs in **preview mode by default**, complementing the
+`rigen --direct-sd --preview` workflow: preview files (`*.preview.<ext>`) are **not**
+shown as the main image any more — the newest settled one appears as a
+**picture-in-picture thumbnail** overlaying the currently displayed image (growing
+and shrinking with the window; `v` toggles it), and the main display switches to the
+finished image only once the generation has finished and the new image has settled
+(R38/§5.13). `--no-preview` restores the pre-1.11 behaviour: preview files are
+ordinary candidates, shown in the main window.
+
 Design goals, in order:
 
 1. **Reactive** — the newest settled image is shown within one settle window of the file
@@ -159,6 +153,9 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | **generation** | A monotonically increasing id attached to each decode request; used to discard stale results (§12.5). |
 | **dual buffer** | The visible image is replaced only *after* the replacement has been fully and successfully decoded (§5.4). |
 | **file version** | The triple `(path, mtime_ns, size)` — identifies one specific content of a file. |
+| **preview file** | A candidate whose lowercased name matches `*.preview.<ext>` — `<base>.preview.` plus an extension in the `--extensions` set (e.g. `shot_001.preview.jpg`); the file `rigen --direct-sd --preview` writes and removes per in-flight request (rigen spec §6.10). An ordinary candidate — and main display — unless preview mode is active (R38, §5.13). |
+| **preview mode** | The default display mode since rev 1.11 (R38, §5.13; `--no-preview` turns it off): preview files are excluded from the main selection (display, navigation, cycle, `--print`) and drive the PiP overlay instead. |
+| **PiP overlay** | Picture-in-picture: the thumbnail-sized floating image on the canvas showing the newest settled preview file in preview mode; non-interactive (`v` toggles its visibility); disappears when no preview file exists (§5.13). |
 
 ---
 
@@ -181,7 +178,7 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | R13 | Exit codes per §8. All diagnostics go to **stderr**; stdout is reserved for `--print` output and nothing else. One target per process. |
 | R14 | **Watcher resilience:** if inotify monitoring cannot be established, `riview` falls back to polling and warns on stderr. If the target directory is deleted and recreated (new inode), monitoring is re-established on the new directory. |
 | R15 | A **decode failure** of a settled file (corrupt/truncated content) is reported once per file version on stderr; the viewer keeps the previous image (or the waiting state) and retries only if the file's version changes. No retry storms. |
-| R16 | `--fullscreen` starts the window in full-screen mode, **image only**: no header bar and no waiting-state text — just the black canvas and the image; the single transient exception is the 1 s keypress-feedback overlay (R30); the second exception is the prompt information overlay (R33 — persistent until `i`, positioned above the R30 zone, §5.10). |
+| R16 | `--fullscreen` starts the window in full-screen mode, **image only**: no header bar and no waiting-state text — just the black canvas and the image; the single transient exception is the 1 s keypress-feedback overlay (R30); the second exception is the prompt information overlay (R33 — persistent until `i`, positioned above the R30 zone, §5.10); the third is the preview PiP overlay (R38 — the floating preview thumbnail, shown whenever a settled preview file exists, §5.13). |
 | R17 | The area of the window not covered by the image (letterbox) is **black**, in windowed and full-screen modes alike; the waiting-state text is white on it. |
 | R18 | **Keyboard shortcuts** (window focused; work in windowed *and* full-screen mode alike; bare keys — Shift tolerated, any other modifier leaves the key unhandled, **with one exception: `Ctrl+C` is the prompt-copy key (R34)**): `q` quits (exit 0); `f` toggles full screen ↔ windowed, both directions (header bar reappears on exit); `Esc` leaves full screen (no-op in windowed mode). `Ctrl+C` **in the terminal** (SIGINT) and `SIGTERM` quit cleanly (exit 0, no traceback) — a `Ctrl+C` **keypress with the window focused** copies the prompt instead (R34); it does not quit. |
 | R19 | A **left double-click** (two presses within 400 ms) **anywhere on the canvas** — on the image or on the black letterbox; the header bar is excluded — toggles full screen ↔ windowed, both directions, with the same effect as `f` (R18). |
@@ -195,7 +192,7 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | R27 | **Cycle mode — slide show (directory mode):** with the window focused, `c` (or `space` when not cycling, R31 — R18 key conventions) enters **cycle mode**: starting at the currently displayed image, the display **advances** one settled image at a time toward the **newer** end of the navigation list (§5.5) every **cycle time** (R28); when the newest settled image is reached, the cycle **wraps to the oldest** settled image and continues. Only **settled** candidates are ever shown — a file still inside its settle window is never a slide (§5.5 rationale). While cycling, live following is **suspended** (R3): newly settled images do **not** interrupt the display; they join the cycle list at the newest end and are shown when the cycle reaches them — the cycle **grows** as new images settle, and files deleted from the directory drop out of the list. Each advance is a normal decode request (dual-buffered, R7); a slide whose version fails to decode (R15) is skipped by subsequent advances, never retried. The cycle position is **re-derived from an anchor on every advance** (the displayed version's entry in the list, or its virtual `(mtime, path)` position when the displayed file is not a settled candidate — §5.5 anchor rules), never stored as an index, so the list may grow and shrink underneath the cycle. Any keypress that selects a display mode **exits cycle mode first**, then applies its normal semantics: `Left`/`Right`/`Home`/`End`/`p` are two-phase as usual (R23/R25/R26) — the attempt resolves against the currently displayed image and then pins it (→ manual mode); `n` exits to **live** mode (newest, R3 resumed). Keys that do not select a display mode — `f`, `Esc`, `r`, the canvas double-click — leave cycle mode running. `c` while already in cycle mode is a no-op. If the currently shown slide ceases to be a candidate (deleted, renamed away), the canvas **holds the last decoded slide** (no image-gone state while cycling); the next advance continues from where that image was (virtual anchor). If no settled candidate exists (nothing on the list), the display shows the waiting state (R8) and cycle mode **stays active** — the first settling candidate becomes a slide at the next advance. `c` in the waiting state enters cycle mode immediately (armed): no advance occurs until the first candidate settles. An in-place update of the displayed slide reloads once settled (R4), as with pinning; the next advance anchors on the new version. In the idle state (R22) there is no directory. For a file target (R21) the cycle starts from the target file, which is a member of the navigation list (§5.1). Advances never resize the window (R24); `--print` unaffected. |
 | R28 | **Cycle time:** the cycle time is set by `--cycle-time` — **integer seconds, minimum 1, default 9** (`0` or negative → usage error, exit 2). `Up`/`Down` (R18 key conventions) **increase / decrease the cycle time by 1 second** at any time — during *or* outside cycle mode — without changing the mode or the display; `Down` at the minimum (1 s) has no effect. An adjustment **rescales the current interval immediately**: the elapsed time of the in-progress slide is preserved — its deadline becomes `now + (new time − elapsed)`; if the new time is **shorter** than the elapsed time (the slide has already outlived its new allotment) the advance fires at the next tick; every following interval is the new full cycle time (worked example: 9 s with 2 s elapsed, `Down`×2 → 7 s → this slide advances after 5 s, the next image gets a full 7 s). The first advance occurs a full cycle time after `c` (the starting image is shown for one full interval), and the cycle clock is not reset by new-image arrivals or by decode failures. While cycling, the header subtitle shows the current value — the R10 subtitle plus ` · cycle {N}s` — so `Up`/`Down` adjustments are visible; the header is hidden in `--fullscreen` (R16), where the R30 overlay (`cycle: {N}s`, `cycle on: {N}s`) is the visible feedback instead. |
 | R29 | **Cycle mode at startup (`--cycle`):** with the flag `--cycle`, `riview` enters **cycle mode automatically at process start** — before any display — instead of starting in live mode: the **first displayed image is the oldest settled candidate** (the last entry of the cycle list, §5.7), not the newest that R3 would show at startup; from there the cycle advances toward the newer end every cycle time and wraps from the newest to the oldest exactly as usual (R27). If no candidate is settled at startup, the waiting state (R8) is shown with cycle mode armed (as for `c` in the waiting state, R27) and the first displayed image is the **oldest** candidate of the first non-empty settled list. No live-mode window ever opens: the first display already belongs to the cycle. All other `--cycle`/cycle-mode semantics are R27/R28 (keys, rescale, wrap, failed-skip, image-gone hold). `--cycle` takes an **optional value — the initial cycle time in seconds** (the flag alone = the R28 default of 9 s; a value must be an integer ≥ 1, §4.2) and is **combinable with `--cycle-time`** — when both give a time, **`--cycle-time` takes precedence** (the dedicated interval option; the flag's value is then ignored — rev 1.7.3 fix). For a **file target** (R21) the first slide is **the target file** — the oldest-start rule does not apply, the explicit file is the start anchor (rev 1.7.4); in `--print` mode (R12) the flag is inert (no window, no cycle state). |
-| R30 | **Keypress feedback (overlay):** an **effective** keypress of `c`, `p`, `n`, `Up`, `Down`, `space`, `Ctrl+C` (R34), `Delete` (R36), or `Ctrl+Z` (R37) shows a **brief text overlay** on the canvas for **1 second**, in **windowed and `--fullscreen` (R16) modes alike**, then it disappears: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s`, `space` → the text of the action it dispatches (R31), `Ctrl+C` → `prompt copied` (R34), `Delete` → `deleted - Ctrl+Z to undo` (a move performed) or `delete failed` (a move failed) (R36), `Ctrl+Z` → `undo - image restored` or `undo failed` (R37) (N = the current cycle time). An overlay appears **only when the keypress effects its named change** — no-op keypresses show nothing (`c` while already cycling / in the idle state; `p` in manual mode, the image-gone state, or the waiting state (R26); `n` when already in live mode (R23); `Down` at the 1 s floor (R28); `space` when its dispatch is a no-op (R31); `Ctrl+C` when nothing can be copied (R34); `Delete` when no image is displayed (R36); `Ctrl+Z` when the undo slot is empty (R37)). The overlay appears **in both modes** (pre-release amendment, tracked as `riview` 1.7.1): in windowed mode the header (R10 subtitle, `· cycle {N}s` indicator, R28) keeps its **persistent** status — the overlay is the **transient** confirmation (the original no-doubling rationale is retired). Position: bottom center of the canvas, its bottom edge **10% up from the canvas bottom** (below the header bar in windowed mode; canvas == window in full screen), computed from the canvas container's allocated height at show time. A further feedback keypress within the 1 s **replaces the text and restarts the 1 s timer** (last wins). A full-screen toggle (`f`/`Esc`/canvas double-click) **dismisses an active overlay immediately**. The overlay is purely cosmetic: it does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24); nothing is shown at startup (e.g. `--cycle --fullscreen` opens without one); `f`/`Esc`/`r`/`h`/`?`/`i`/double-click/`q` show no overlay (`h`/`?` have their own overlay, R32; `i` likewise, R33); `--print` mode is unaffected (no window, R12). |
+| R30 | **Keypress feedback (overlay):** an **effective** keypress of `c`, `p`, `n`, `Up`, `Down`, `space`, `Ctrl+C` (R34), `Delete` (R36), `Ctrl+Z` (R37), or `v` (R38) shows a **brief text overlay** on the canvas for **1 second**, in **windowed and `--fullscreen` (R16) modes alike**, then it disappears: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s`, `space` → the text of the action it dispatches (R31), `Ctrl+C` → `prompt copied` (R34), `Delete` → `deleted - Ctrl+Z to undo` (a move performed) or `delete failed` (a move failed) (R36), `Ctrl+Z` → `undo - image restored` or `undo failed` (R37), `v` → `preview on` or `preview off` (R38 — state-change-only: shown only when the toggle's visible change does not happen by itself, §5.13) (N = the current cycle time). An overlay appears **only when the keypress effects its named change** — no-op keypresses show nothing (`c` while already cycling / in the idle state; `p` in manual mode, the image-gone state, or the waiting state (R26); `n` when already in live mode (R23); `Down` at the 1 s floor (R28); `space` when its dispatch is a no-op (R31); `Ctrl+C` when nothing can be copied (R34); `Delete` when no image is displayed (R36); `Ctrl+Z` when the undo slot is empty (R37); `v` when the toggle's change is visibly applied — the preview appearing or disappearing is the feedback (R38/§5.13)). The overlay appears **in both modes** (pre-release amendment, tracked as `riview` 1.7.1): in windowed mode the header (R10 subtitle, `· cycle {N}s` indicator, R28) keeps its **persistent** status — the overlay is the **transient** confirmation (the original no-doubling rationale is retired). Position: bottom center of the canvas, its bottom edge **10% up from the canvas bottom** (below the header bar in windowed mode; canvas == window in full screen), computed from the canvas container's allocated height at show time. A further feedback keypress within the 1 s **replaces the text and restarts the 1 s timer** (last wins). A full-screen toggle (`f`/`Esc`/canvas double-click) **dismisses an active overlay immediately**. The overlay is purely cosmetic: it does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24); nothing is shown at startup (e.g. `--cycle --fullscreen` opens without one); `f`/`Esc`/`r`/`h`/`?`/`i`/double-click/`q` show no overlay (`h`/`?` have their own overlay, R32; `i` likewise, R33); `--print` mode is unaffected (no window, R12). |
 | R31 | **`space` — the cycle/pause toggle (directory mode, rev 1.7.2):** `space` toggles between **cycle mode** (R27) and **pause** (R26), the action being chosen by the current mode: while **not** cycling it acts *exactly* as `c` — it starts cycle mode from the currently displayed image (all R27 semantics, including the no-op in the idle state); while **cycling** it acts *exactly* as `p` — it stops the cycle and pins the current slide (manual mode, the R26 stop-and-pin). Pressing it again reverses: from the pause it restarts the cycle at the currently displayed image (as `c`). It shows the R30 overlay of the action it dispatches (`cycle on: {N}s` / `pause`) exactly when that action is effective; a no-op dispatch shows nothing. No new mode, state, or message — `space` is an alias, and every existing `c`/`p` rule applies to it unchanged. |
 | R32 | **Keyboard help overlay:** with the window focused, `h` or `?` (R18 key conventions — bare key, Shift tolerated) shows a **keyboard help overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the list of all function keys with a short description for each (normative text in §5.9), **centered** on the canvas (both axes), the same visual family as R30 (pale-yellow text on a semi-transparent gray shade) but at **normal** font size (not 2.5× — the list must be readable at the default window size, 900×675, R24). The overlay **stays on screen until the next keypress**: that keypress **always** dismisses the overlay; if the key is a **bound function key** (the §4.4 table) it is then **executed as usual** (a no-op dispatch also dismisses — the overlay disappears either way); any other key simply dismisses it and the current image or message screen keeps showing. While the help is displayed, `h`/`?` themselves **only dismiss** (no re-show — the overlay can always be closed with `h`). The **dismissing keypress's R30 feedback shows as usual** (e.g. `n` with the help displayed → the help closes and then the `newest live image` overlay appears for 1 s) — the two overlays **never coexist** (the keypress closes the help first); `h`/`?` themselves show no R30 overlay (joining `f`/`Esc`/`r`/`q` on the no-overlay list). **Nothing is shown at startup**; `--print` (R12) unaffected (no window). **Purely cosmetic:** the help overlay does not affect the cycle clock (R28), selection (R3), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and slides may change while it is displayed; a later keypress acts on the *current* slide. **Exclusivity with the prompt information overlay (R33, rev 1.8):** showing the help dismisses an active info overlay, and `i` (a bound key — the dismiss-then-dispatch rule above) dismisses the help and then shows the info overlay — the two **never coexist**, and **no state is remembered** (dismissing the help later does not re-show the info overlay). *(Rev 1.7, pre-release amendment 4 — riview 1.7.5.)* |
 | R33 | **Prompt information overlay:** with the window focused, `i` (R18 key conventions — bare key, Shift tolerated) **toggles** a **prompt information overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the **generation prompt** extracted from the **currently displayed** image file (sources and the 8 MiB read bound in §5.10) — or **`no information`** when no prompt is found, which includes every state with no displayed image. Display: word-wrapped at **80 % of the rendered image width** — the width the image actually occupies on the canvas under the current R24 layout — **capped at 80 % of the canvas width** (an image wider than the window: unchanged) and **floored at 50 % of the canvas width** (a letterboxed image narrower than 62.5 % of the canvas keeps a usable column) (1.8.2 patch), pale-yellow text at **1.5×** the normal font size on a semi-transparent gray shade (the R30 visual family), in the bottom-center column with its bottom edge **22 % up from the canvas bottom** — above the R30 feedback zone (bottom edge 10 %), so a 1 s R30 feedback can appear below it without overlap and expire as usual while the overlay stays; content taller than **50 % of the canvas height** is elided, the last visible line ending in `…`. **Persistence:** the overlay has **no timer** — it stays on screen until `i` is pressed again; every **display change** (movement keys, `p`, `n`, cycle advances (R27), live arrivals (R1/R3), in-place updates (R4) — any new displayed image version, §5.4) re-extracts the prompt from the newly displayed file and **updates the text in place** (to another prompt, or to `no information`). **Exclusivity with the help overlay (R32):** the two **never coexist**, and **no state is remembered** — `i` with the help displayed dismisses the help (the R32 dismiss-then-dispatch rule) and then shows the info overlay; `h`/`?` with the info overlay displayed dismiss the info overlay and then show the help; dismissing the help later does not re-show the info overlay (`i` again does). **No R30 feedback for `i`** (the overlay is its own feedback — `i` joins `f`/`Esc`/`r`/`h`/`?`/`q` on the no-overlay list); a concurrent R30 feedback (e.g. `c` while the overlay is displayed) appears **below** it as usual and expires after 1 s. `f`/`Esc`/canvas double-click **do not dismiss** the overlay — a full-screen toggle keeps it, **repositioned** from the new canvas dimensions; `r` re-fits and **repositions** the overlay while visible (a re-fit can change the rendered image width — 1.8.2); a **windowed-mode window resize (drag) reflows the overlay live** — while visible, a **50 ms size poll** (a GLib timeout; GTK4 has no resize signal — the R30 constraint) reads the canvas's allocated size and, when it changes, re-applies the wrap, elision, and bottom margin from the **cached extracted text** (no re-extraction — the text did not change) — the reflow follows the drag within one poll period; the poll is installed on show and removed on hide/shutdown (zero cost when hidden) (1.8.3). **Purely cosmetic:** the overlay does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and each advance updates its text. Nothing is shown at startup; `--print` (R12) unaffected (no window). *(Rev 1.8 — `riview` 1.8.0.)* |
@@ -203,6 +200,7 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | R35 | **Live-mode hold (rev 1.9):** in live mode, when the currently displayed version ceases to be a settled candidate — the file deleted or renamed away, or an in-place rewrite still settling — the display **holds the last decoded frame**: unchanged, no waiting message, and **never switching to an older settled candidate**. The hold ends, checked **replacement-first on every rescan**: (a) the same path is a candidate again **and settled** → display it (restoration, R4/R6); (b) a candidate with `mtime_ns` **strictly greater** than the held snapshot's has settled → display it; (c) otherwise, after the **hold window** (`--stable-ms`) has elapsed since the hold began with neither (a) nor (b) → the hold expires and the previous live behavior applies (newest settled candidate per §5.2, else the waiting state, R8). The **settle window is 80 % of `--stable-ms`** (§5.3), so a successor published at the removal instant settles before expiry. Any keypress acts immediately per §4.4 and ends the hold (mode changes discard it). Manual (image-gone, R23) and cycle (R27) modes unchanged. (§5.11) |
 | R36 | **Delete to trash (`Delete` key, rev 1.10):** with the window focused, `Delete`/`Del` (R18 key conventions) **moves the currently displayed image file** into the target directory's **trash folder** — the subfolder `.trash`, created on first use — with **no confirmation prompt** (§5.12). A **name collision** in `.trash` never overwrites: the destination gets a **numbered part before the extension** — the first free name `name.1.ext`, `name.2.ext`, … The move is a same-directory **rename** (atomic; mtime preserved). **No-op when no image is displayed** — the waiting (R8), idle (R22), and image-gone (R23) states, and a live hold (R35/§5.11) whose file was deleted or renamed away externally: nothing to move, no overlay, no undo-slot change. After a **successful** move: the **undo slot** is filled (R37), the R30 overlay `deleted - Ctrl+Z to undo` shows for 1 s, and the display follows the **current mode** (delete is not a mode-selecting key) — **live:** stays live and displays the newest settled candidate ("one back"; the waiting state R8 if none; the hold ends — any keypress does, §5.11); **manual:** stays manual and the pin moves to the **newer neighbour** of the deleted image in the navigation list (§5.5 order) if there is one, else to the **newest** candidate — no candidates left → the pin is cleared and the waiting state (R8) shows (the image-gone state is for files that disappear on their own, not for a deliberate delete); **cycle:** stays in cycle mode, the slide **changes immediately** — newer neighbour, else newest — and the **cycle clock restarts**: the next deadline is `now + cycle time`, so the new slide is shown for a **full interval** (a deliberate exception to R28's not-reset rule). A **file target** (R21) follows ordinary directory-mode rules — including deleting the target file itself (the manual rule applies to the pin). On a **failed move** (rename error — permissions, a race): the file stays in place, the display is unchanged, the viewer enters **manual mode pinned to the displayed image**, the R30 overlay `delete failed` shows for 1 s, and one line goes to stderr (R13); the undo slot is **not** filled. The trash folder is **invisible to riview**: hidden and a subdirectory — never a candidate, never scanned (R5/§5.1). `--print` (R12) unaffected. (§5.12) |
 | R37 | **Undo — `Ctrl+Z` (rev 1.10):** with the window focused, `Ctrl+Z` (Shift tolerated) **restores the last deleted image** — the **single undo slot**: the most recent successful delete's record (trashed path + original path), in-memory only, **one image deep**, overwritten by a newer delete, cleared by an undo (success or failure), lost on exit (§5.12). The file is renamed **back from `.trash` into the target directory under its original name**; if that name is occupied in the meantime (the file reappeared — e.g. regenerated by the pipeline), the **numbered-part rule** applies (`photo.png` → `photo.1.png`) — never overwrite. On success: the viewer switches to **manual mode pinned to the restored file** (exits cycle mode), the restored image displays **immediately — no settle wait** (file-target semantics, R21: the rename preserves mtime, so the file would otherwise wait out the settle window), the R30 overlay `undo - image restored` shows for 1 s, and the slot is cleared. When the trashed file is **gone** (the user emptied `.trash` or moved it out) or the move back **fails**: the R30 overlay `undo failed` shows for 1 s, the slot is cleared, one line goes to stderr (R13), and **display and mode are unchanged**. An **empty slot** is a silent no-op — no overlay, no stderr. As a bound key (R32) it dismisses an open keyboard help first, then executes; after a successful undo the display change updates an open prompt information overlay in place (R33). `--print` (R12) unaffected. (§5.12) |
+| R38 | **Preview PiP mode (the DEFAULT since rev 1.11; `--no-preview` opts out):** a candidate whose lowercased name matches **`*.preview.<ext>`** (`<ext>` in the `--extensions` set, §5.1) is a **preview file**, and preview mode applies: (a) preview files are **never the main display** — excluded from selection (R1/R3/R4), the navigation list (R23/§5.5), the cycle list (R27/§5.7), and `Delete`'s reach (R36 acts on the displayed image, which is never a preview file); `--print` (R12) excludes them from the answer — what the GUI would display — unless `--no-preview` is given [P1]; (b) the **PiP (picture-in-picture) overlay** — a thumbnail-sized floating image over the canvas, anchored top-right (24 px margin [P2]); its DISPLAY size is **window-relative**: the preview aspect-fits into a box of **20 % of the canvas in both axes**, the scale **capped at 2× the preview's native resolution** — it grows and shrinks with the window and never exceeds twice its native size (upscaling allowed to the cap) [P3] — and shows the **newest settled preview file** (§4.3 order; several concurrent preview files → only the newest [P4]); it updates in place whenever a newer preview version settles (§5.3 unchanged — the settle machinery applies to previews too), keeps its last decoded frame while a rewrite is unsettled, on a failed decode (R7/R15), and while the displayed preview file is gone with a newer still-unsettled preview file present (the no-blink handoff bridge). While shown, the display **re-applies its size live during window drags** (a 50 ms poll — no re-decode; the next preview reload re-decodes at the new size) and a full-screen toggle re-decodes at the new box; and it **disappears only when no preview file exists any more** — on the first observation of the emptied preview set [P5, confirmed]; (c) the **main display** follows the non-preview candidates exactly per R1–R8 — it stays on the previous finished image during a generation and switches only when the finished image settles; the live-mode hold (R35) applies unchanged; (d) the PiP is independent of the display state and mode — it shows over live, manual, cycle, and the waiting state (R8) [P6], in windowed and `--fullscreen` (R16 — the third canvas element) alike; the key **`v`** toggles it — a pure **visibility switch** (OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan — no settle wait; the state-change-only feedback: the `preview on`/`preview off` R30 overlays appear only when nothing is visibly shown or hidden, §4.4/§5.13); it is otherwise **not interactive** [P7] — no key selects, navigates, pins, or deletes it, and it never resizes the window (R24); (e) a **file target naming a preview file** (R21) keeps its file-target semantics — displayed as the main image (pinned) and excluded from the PiP [P8]; preview detection uses the `--extensions` set [P9]. `--no-preview` turns every behaviour of this requirement off: preview files are ordinary candidates exactly as before rev 1.11 (`--preview` remains accepted as the explicit default). (§5.13) |
 
 ### 3.1 Non-functional
 
@@ -221,7 +219,9 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
   time) — unit-testable without a display (see `tests/test_riview.py`, §12.2). The
   window-fit geometry (§5.6) is likewise a pure function of (fit mode, image
   dimensions, monitor box, header height, scale factor), and the cycle target
-  (§5.7) a pure function of (settled list, anchor, failed versions).
+  (§5.7) a pure function of (settled list, anchor, failed versions); the preview
+  classification/partition and the PiP target (§5.13) are pure functions of (names,
+  extension set) and (settled preview list).
 
 ---
 
@@ -247,6 +247,7 @@ it may be a `file://` URI (the desktop entry's `%U`, R20).
 | `--max-dim` | int px ≥ 0 | `0` | Absolute cap on the **longer side** of the decoded image, in pixels. `0` (default) means no cap beyond the decode-target scaling (§7.1). |
 | `--fit` (synonym `--fit-window`) | `ratio` / `exact` / `off` | `ratio` | Window fit mode (R24, §5.6): how the window is sized to the first displayed image — `ratio`: the image's aspect ratio within the 80 % budget box (itself capped at the D15 COSMIC box, 1600×1200 logical px, until the upstream COSMIC clamping bug is fixed); `exact`: 1:1 logical pixels, capped at the screen minus the header; `off`: the D11 pre-image size only. Inert in `--print`/`--fullscreen`. |
 | `--fullscreen` | flag | off | Start full-screen, image only: no header bar, no waiting-state text (R16) — the 1 s keypress-feedback overlay may still appear (R30), and the prompt information overlay may be shown (R33). Usage error (exit 2) when no target resolves (R22). |
+| `--preview` / `--no-preview` | flag pair | `--preview` (on) | **Preview PiP mode (R38, §5.13) — the default**: files matching `*.preview.<ext>` (any `--extensions` extension, case-insensitive) are never the main display; the newest settled preview file shows as a picture-in-picture thumbnail in the canvas's top-right corner (sized to 20 % of the canvas, capped at 2× its native size; `v` toggles it), updating as new preview versions settle and disappearing when no preview file exists; the main display changes only when a non-preview image — the finished one — settles. `--no-preview` restores the pre-1.11 behaviour: preview files are ordinary candidates, shown in the main window. The option name deliberately matches `rigen --preview`, which writes these files (rigen spec §4.1/§6.10). Combinable with `--fullscreen`, `--cycle`, `--fit`, `--stable-ms`, …; `--print` follows the mode (preview files excluded unless `--no-preview`, §4.3); inert with `--install-desktop`/`--uninstall-desktop`. |
 | `--print` | flag | off | Headless query mode (R12): print the absolute path of the image `riview` would display (`none` if a directory has no candidates) and exit. No GUI, no settle wait. |
 | `--install-desktop` | flag | off | Install the per-user `.desktop` entry + icon (R20), then exit 0. Headless. |
 | `--uninstall-desktop` | flag | off | Remove the per-user `.desktop` entry + icon (R20), then exit 0. Headless. |
@@ -291,6 +292,11 @@ it may be a `file://` URI (the desktop entry's `%U`, R20).
   are simply ignored by it. It imports no GTK and needs no display (§13.3).
 - Manual navigation (R23) does not affect `--print`: there is no viewer state in a separate
   process — it always answers the newest (point-in-time).
+- `--print` follows the display mode (R38): preview files (`*.preview.<ext>`,
+  §5.13) are excluded from the answer by default — it reports what the GUI would
+  display: the newest **non-preview** candidate (a file target still answers
+  itself, R21). `--print --no-preview` restores the pre-1.11 answer:
+  preview-named files are ordinary candidates there.
 
 ### 4.4 Keyboard shortcuts (R18)
 
@@ -311,6 +317,7 @@ changes immediately and the cycle clock restarts, R36); only a **failed** delete
 | `q` | Quit (exit 0). |
 | `h` or `?` | **R32:** show the keyboard help overlay (§5.9) — all windowed states, windowed and full-screen alike. Stays until the next keypress; that keypress always dismisses it and, if it is a bound function key, executes it as usual (any other key simply dismisses). `h`/`?` only dismiss (no re-show). Dismisses an active prompt information overlay (R33 — the two never coexist). |
 | `i` | **R33:** toggle the **prompt information overlay** (§5.10) — the generation prompt of the currently displayed image, or `no information`, all windowed states, windowed and full-screen alike. **Stays until `i` again**; every display change updates its text. No R30 feedback (the overlay is its feedback). Dismisses an active keyboard help overlay (R32 — the two never coexist). |
+| `v` | **R38:** toggle the **preview PiP overlay** on/off (§5.13) — preview mode only, a no-op with `--no-preview`. A display key: cycle mode keeps running. The visible change is the feedback; the `preview on`/`preview off` overlays appear only when the state change is not visible by itself (nothing shown to hide / nothing to show). |
 | `Ctrl+C` (window focused) | **R34 (hidden — not in the §5.9 help):** copy the **currently displayed image's prompt** — the same text the R33 overlay shows — to the **system clipboard** (Shift tolerated: `Ctrl+Shift+C` alike). R30 overlay `prompt copied` when a copy is actually performed; nothing to copy (no prompt / no displayed image) → no-op, no overlay, clipboard unchanged. Dismisses an active keyboard help overlay (R32) first. |
 | `Ctrl+C` (terminal) / `SIGTERM` | Quit cleanly (exit 0, no traceback — the signal path; §11 case 22). |
 | `f` | Toggle full screen ↔ windowed, both directions. |
@@ -406,6 +413,13 @@ For a **file target** (R21) the scan is over the *containing* directory and cove
 **all** of its candidate entries, with the target file included as a candidate **even
 when its extension is not in the `--extensions` set** (the target file's own extension
 bypasses the filter; its extension must be in the *default* set — §4.2).
+
+In **preview mode** (R38, `--preview`) the candidate set is **partitioned**: candidates
+whose lowercased name matches `*.preview.<ext>` (`<ext>` in the set) are **preview
+files** — they remain candidates (the §5.1 rules and the settle machinery, §5.3, apply
+to them unchanged) but are excluded from the main selection and drive the PiP overlay
+instead (§5.13). A file target whose own name matches the pattern is exempt (the
+explicit file wins, as with the extension bypass above).
 
 ### 5.2 Ordering, the newer-only rule, and in-place updates (R3, R4)
 
@@ -763,6 +777,7 @@ the message stays readable over any image (appearance per §12.7):
 | `Ctrl+C` (R34 — a copy actually performed) | `prompt copied` |
 | `Delete` (R36 — a move performed / failed) | `deleted - Ctrl+Z to undo` / `delete failed` |
 | `Ctrl+Z` (R37 — an undo performed / failed) | `undo - image restored` / `undo failed` |
+| `v` (R38 — state-change-only) | `preview on` / `preview off` |
 
 ("{N}" is the current cycle time in seconds.) `space` (R31) shows the text
 of the action it dispatches — `cycle on: {N}s` (as `c`) or `pause` (as `p`);
@@ -828,6 +843,7 @@ Keys
   f / Esc          toggle full screen
   h / ?            show this help
   i                show prompt information
+  v                preview on/off
   q                quit
 ```
 
@@ -847,6 +863,31 @@ Keys
   |--------|-------|---------------|
   | PNG | `tEXt` / `zTXt` / `iTXt` chunks, key `parameters`, `prompt`, `Prompt`, or `Comment` (first match wins) | the text **before the first line that begins** (after leading whitespace) with `Steps:` / `CFG scale:` / `Sampler:` / `Seed:` / `Size:` — the stable-diffusion.cpp metadata convention (that line and everything after it is generator metadata, not displayed); with no such line, the whole value |
   | JPEG / WebP | EXIF `UserComment` (CIPA ASCII or Unicode) | the comment text |
+
+  **PNG text chunks — encodings and the new stable-diffusion.cpp output
+  (rev-1.11 repair + addition):** the three text-chunk encodings are
+  `tEXt` (`key\0value`), `zTXt` (`key\0` + compression-method byte + zlib
+  stream) and `iTXt` (`key\0` + compression flag (1 B) + compression
+  method (1 B) + language tag `\0` + translated keyword `\0` + text;
+  zlib-compressed when flag = 1 and method = 0) — the payload layout is
+  parsed **per the PNG spec**, and the chunk **key** is the key, never the
+  translated keyword (riview ≤ 1.10 read the translated keyword as the
+  key — empty in the new files — which is the rev-1.11 defect, §12.11).
+  The latest stable-diffusion.cpp (via lemond or `--direct-sd`) writes its
+  `parameters` text as **iTXt** (older builds: `tEXt`) and adds a second
+  iTXt chunk keyed **`dgl`** — a generation-script block (`var { … }`
+  carrying `prompt = "…"`, `negative_prompt = "…"`, sampler parameters and
+  `fn` definitions). **`dgl` is an additional source** (spec owner: parse
+  both formats): when no chunk with a source key exists, the var block's
+  `prompt = "…"` assignment is the prompt — the text between the first and
+  last `"` of that line, `\"`/`\\` unescaped, trailing whitespace
+  rstrip'd, **no** `split_parameters` (the var block has no metadata
+  line); the `negative_prompt` assignment is deliberately **not**
+  extracted (R33 shows the positive prompt — displaying the negative
+  prompt would be a separate feature). Source-key chunks keep the
+  unchanged first-match-wins rule in file order; `dgl` is the fallback —
+  consulted when no source-key chunk **yields a prompt** (an empty or
+  metadata-only `parameters` chunk does not block it) (§12.11).
 
   The read is **bounded to the first 8 MiB** of the file (embedded metadata
   sits at the file head; the bound keeps large files from stalling the main
@@ -1034,6 +1075,147 @@ would otherwise jump to the newest settled *other* candidate or blank into the w
   list, deleted entry, mode) — unit case 8q; the on-screen surface (popups, mode
   switches, the immediate restore display) is manual cases 49/50.
 
+### 5.13 Preview PiP mode (R38; rev 1.11)
+
+- **Default.** Preview mode is ON by default since rev 1.11 — no flag needed.
+  `--no-preview` (§4.1) turns it off for the whole process: preview-named files
+  are ordinary candidates — displayed as the main image, navigable, deletable —
+  exactly as before rev 1.11. `--preview` remains accepted as the explicit
+  default. (The option name deliberately matches `rigen --preview`, which
+  *writes* the files this mode *re-stages*, rigen spec §4.1/§6.10.)
+- **Preview files.** A candidate (§5.1) whose **lowercased** name matches
+  **`*.preview.<ext>`** — the name ends in `.preview.` plus an extension in the
+  `--extensions` set; the match is case-insensitive — is a **preview file**
+  (`shot_001.preview.jpg`, `frame.preview.png`; `shot_001.jpg` (no marker),
+  `foopreview.jpg` (no `.preview.` separator) and `shot_001.preview.jpg.png` (the
+  final suffix is `.png`, not `.preview.png`) are not). In preview mode the candidate
+  set is partitioned (§5.1): preview files never reach the main display — not via
+  selection (R1/R3/R4), the navigation list (§5.5), cycle mode (§5.7), or `Delete`
+  (R36 acts on the displayed image, which is never a preview file). They remain
+  candidates for the settle machinery (§5.3) and drive the PiP overlay. `--print`
+  (R12): with `--preview` the answer excludes preview files; without it, unchanged
+  [P1].
+- **The PiP overlay.** The viewer maintains a second display slot — the **PiP
+  (picture-in-picture) overlay**: a thumbnail-sized floating image over the canvas,
+  anchored in the **top-right** corner with a 24 logical px margin [P2]. Its
+  DISPLAY size is **window-relative**: the preview is
+  **aspect-fit into a box of 20 % of the canvas in both axes** (`PIP_WINDOW_FRAC`;
+  the canvas is the window below the header bar — the whole window in
+  `--fullscreen`) — it grows and shrinks with the window — with its **scale
+  capped at 2× the preview's native resolution** (`PIP_UPSCALE_MAX`): a preview
+  smaller than the box is upscaled, but never beyond twice its native size [P3].
+  Its content is the
+  **newest settled preview version** — newest by the §4.3 order (greatest
+  `mtime_ns`, ties → greatest name); with several preview files (e.g. concurrent
+  rigen runs) only the newest is shown [P4]. Behaviour over time:
+  - **live resize (rev 1.11):** while the overlay is shown, a **50 ms
+    observation** (`PIP_POLL_MS`; the R33 1.8.3 pattern) re-applies the widget
+    size whenever the implied size changes — a window drag-resize or a
+    main-image change re-sizes the PiP live, with no re-decode (the texture
+    scales; the next preview reload re-decodes at the new size, so it is sharp
+    again). A full-screen toggle additionally re-decodes the current version at
+    the new box (one-shot deferred; gated on the toggle being enabled). The
+    poll is installed on show and removed on hide/shutdown;
+  - a new preview version (in-place rewrite) or a newer preview file is shown once it
+    **settles** (§5.3 — the same gate as the main display; rigen's ≤ 3.0 s write
+    cadence against the 1.6 s default settle window means every write becomes
+    displayable, and a `--stable-ms` above 3.75 s delays PiP updates exactly as it has
+    always delayed preview display, rigen spec §6.10; `--stable-ms 0` updates on
+    first observation);
+  - while a rewrite is still settling, after a **failed decode**, and while the
+    displayed preview file is gone with a **newer, still unsettled preview file
+    present**, the PiP keeps its last decoded frame (dual buffer, R7; one stderr
+    line per failed version, R15);
+  - **visibility (P5, confirmed):** the PiP is visible iff **at least one preview
+    file exists** in the target directory — settled or not — and it **disappears
+    only when none exists any more**, on the first observation of the emptied
+    preview set (≤ one coalesce interval + rescan; rigen removes the preview the
+    instant the request settles, rigen spec §6.10). A newer *unsettled* preview
+    file present at that moment (the handoff between consecutive rigen requests —
+    each request writes its own `<first-image>.preview.jpg`) keeps the overlay
+    alive: the last decoded frame is held until the new preview file settles, so
+    the overlay never blinks off and on again. After a disappearance the slot is
+    cleared — a later generation re-appears only when its first preview version
+    settles. (The finished image still needs its own settle window after the
+    preview set empties: for ≈ one settle window the main keeps the previous
+    finished image with no PiP — inherent to the §5.3 gate.)
+- **The `v` toggle (rev 1.11).** With the window focused, `v` (R18 conventions —
+  bare key, Shift tolerated) toggles the PiP overlay on and off — a pure
+  **visibility switch** over the display slot, in preview mode only (a no-op
+  with `--no-preview`). It is a display key: cycle mode keeps running, the
+  window is never resized, and it dismisses an open keyboard help first (the
+  R32 bound-key rule).
+  - **OFF** hides the overlay but **preserves** the decoded frame and the slot
+    state (the non-destructive `_pip_disable` — in contrast to the slot's
+    `_pip_hide`, which destroys the frame on an emptied preview set / at
+    shutdown): in-flight PiP decodes are superseded and no new requests are
+    issued while off, but the displayed version, its native size, and the
+    paintable stay cached.
+  - **ON** restores the cached frame **instantly** — the toggle runs its rescan
+    synchronously and the slot's hold / same-version paths re-show the frame
+    within it (no settle wait, no re-decode) — and the normal slot logic then
+    applies: a newer settled version decodes and swaps in; a still-unsettled
+    rewrite holds the cached frame until it settles. The settle gate is
+    untouched. (If the preview set emptied while off — the generation ended —
+    the rescan clears the slot instead: no stale frame pops up.)
+  - **Feedback — state-change-only (rev 1.11):** the preview visibly turning on
+    or off IS the feedback; the R30-style text overlays appear only when the
+    state change is **not visible by itself**: turning ON with nothing to show
+    (no preview file, or only still-unsettled ones and no cached frame) →
+    `preview on`; turning OFF while nothing was shown → `preview off`. Both are
+    1 s overlays in the R30 family. (A decode issued at toggle-ON — the preview
+    appearing within a beat — counts as turning on, no overlay.)
+- **Main display.** The main display follows the **non-preview** candidates exactly
+  per R1–R8: during a generation it stays on the previous finished image; the finished
+  image — written after the last preview, its mtime strictly newer — replaces the
+  display once it settles: *the main image is only replaced when the generation
+  finishes*. The newer-only rule (§5.2) and the live-mode hold (R35) apply unchanged;
+  in preview mode the hold no longer interacts with the preview lifecycle (previews
+  are out of the main candidate set) — it still covers ordinary in-place rewrites and
+  deletions of non-preview files.
+- **States & modes.** The PiP is independent of the main display state and mode: it
+  shows over live, manual, and cycle mode, and over the **waiting state** — a
+  generation started into an empty directory shows its preview PiP over the
+  placeholder [P6]; the idle state (R22) has no directory, hence no previews and no
+  PiP. It shows in windowed and `--fullscreen` (R16 — amended: the PiP is the third
+  canvas element) alike. The text overlays (R30 feedback, R32 help, R33 info) keep
+  their bottom-center positions; the PiP sits **below them in the overlay stack**
+  (where they ever coincide, the text stays readable).
+- **Not interactive.** The PiP is never selectable: movement keys, `p`, `n`,
+  `c`/`space`, `Delete`, and `Ctrl+Z` act on the main display only; no key shows,
+  moves, or resizes the PiP [P7] — the one key-level exception is the `v`
+  visibility toggle (above); it never resizes the window (R24).
+- **File target.** A file target (R21) whose name matches the preview pattern keeps
+  its file-target semantics — the explicit file is the main display (pinned; the
+  explicit file wins, as with the §5.1 extension bypass) and is excluded from the
+  PiP (no duplicate); the directory's *other* preview files still drive the PiP [P8].
+- **Detection set.** Preview detection uses the `--extensions` set — the same
+  candidacy knob as §5.1 rule 3, so `--extensions png` also hides a
+  `foo.preview.jpg` from the PiP [P9; alternative considered: detecting against the
+  full §7.2 loader set regardless of `--extensions` — rejected as a second, divergent
+  knob].
+- **Cosmetic invariants.** The PiP touches no main-selection state (R3/R5), the cycle
+  clock (R28), or the window size (R24); `--max-dim` caps its decode as usual
+  (§7.1); the decode target is the DISPLAY size in pixels — the widget's natural
+  allocation is the texture's intrinsic size, so the decode must be exactly the
+  on-canvas size (the §7.1 2× oversample is deliberately not applied to the PiP;
+  see the §12.7 implementation note).
+- **Headless-testable:** the preview-name classification, the partition, and the PiP
+  target (newest settled preview) are pure functions (§12.3); §11 cases 8r/8s/8t;
+  the on-screen surface (corner placement, update cadence, disappearance timing,
+  the live resize, the `v` toggle and its feedback) is manual cases 51–53.
+- **Rev-1.11 review (spec owner).** P1–P9 confirmed at the review;
+  P5 was restated as the no-blink rule above: the overlay disappears **only**
+  when the preview set is empty; a newer *unsettled* preview file present at the
+  displayed file's removal keeps the overlay alive (last frame) until it
+  settles. (2) **non-overlapping handoff** —
+  consecutive rigen requests write *different* preview file names (the filename
+  template carries the prompt/image counters, rigen spec §6.10), and rigen removes
+  one request's preview before the next request's poller writes its first frame, so
+  between two requests the preview set is briefly empty: the overlay disappears and
+  re-appears once the new request's first preview version settles (the settle gate
+  applies) — accepted for rev 1.11.
+
 ## 6. Directory watching
 
 ### 6.1 Mechanisms (R2)
@@ -1060,7 +1242,9 @@ would otherwise jump to the newest settled *other* candidate or blank into the w
 
 A rescan (always on the main thread) is: enumerate the directory (`os.scandir`) → stat each
 entry → update observed state (§5.3) → pick the best settled candidate (§5.2) → issue a decode
-request if the display should change (§5.4). For the expected workload (a few thousand files at
+request if the display should change (§5.4). In preview mode (R38) the rescan additionally
+partitions out the preview files (§5.1) and issues a PiP decode request when the newest
+settled preview version changes (§5.13). For the expected workload (a few thousand files at
 most) this is a sub-millisecond operation and costs nothing on the main thread.
 
 The first rescan happens at startup, so pre-existing files are displayed without waiting for an
@@ -1133,6 +1317,11 @@ riview out/frame_012.png
 # Full-screen preview while a long batch runs.
 riview out --fullscreen
 
+# Companion to `rigen --direct-sd --preview` (rigen spec §6.10): the in-flight
+# preview thumbnail overlays the current image picture-in-picture (top-right);
+# the main image switches only when the finished image is written (R38).
+riview out --preview
+
 # Network filesystem or inotify-quota problems: poll every half second.
 riview /mnt/renders --poll 0.5
 
@@ -1195,6 +1384,10 @@ riview --install-desktop
   relaunches cheap).
 - No notifications, tray icon, or D-Bus interface.
 - No Windows/macOS port (Linux; inotify with a polling fallback).
+- No PiP interaction (R38): the preview overlay is not selectable, navigable,
+  deletable, or movable, and no key controls it; a single PiP only — with several
+  concurrent preview files only the newest is shown, no tiling; no preview management
+  beyond the overlay itself (no listing, opening, or deleting of preview files as such).
 
 ---
 
@@ -1310,6 +1503,16 @@ Headless cases (runnable in a plain shell, no display needed — `tests/test_riv
    format, and a prompt beyond the 8 MiB read bound (→ not found) — each
    asserts the extracted text or "not found" (the waiting / idle /
    image-gone states likewise yield `no information` — no displayed file).
+   **Rev-1.11 iTXt/`dgl` fixtures:** an iTXt `parameters` chunk with empty
+   language tag and empty translated keyword (the new sd-cpp layout — the
+   pre-1.11 parser yielded `b''` as the key and missed it); an iTXt with
+   non-empty language tag / translated keyword (the chunk's own key still
+   wins); a zlib-compressed iTXt (flag = 1, method = 0); a `dgl` chunk
+   beside a `parameters` chunk (the parameters path wins — first match);
+   a lone `dgl` chunk (the var-block `prompt = "…"` is extracted,
+   `negative_prompt` is not); a `dgl` chunk without a prompt line (→ not
+   found); and the regression pair from `out/` (the old `tEXt` image and
+   the new iTXt image both extract).
 8n. **Prompt copy seam (R34, rev 1.8 amendment 5, unit — no display)** → the
    text `Ctrl+C` hands to the clipboard is a pure function of the pre-press
    state: a displayed image with an embedded prompt → **exactly that prompt**
@@ -1348,6 +1551,42 @@ Headless cases (runnable in a plain shell, no display needed — `tests/test_riv
    live → newest settled, else waiting. The undo target is the slot's original path with
    the same collision rule; an empty slot → no-op. `.trash` itself never appears in a
    candidate scan (hidden, §5.1).
+8r. **Preview-name classification (R38, rev 1.11, unit)** → `is_preview_name` is a pure
+   function of (name, exts): `shot_001.preview.jpg`, `frame.preview.png`,
+   `x.preview.jpeg`, `UPPER.PREVIEW.JPG` (case-insensitive) → preview;
+   `shot_001.jpg`, `foopreview.jpg` (no `.preview.` separator),
+   `shot_001.preview.jpg.png` (the final suffix is `.png`, not `.preview.png`) →
+   not; an extension outside `--extensions` (e.g. `.preview.txt`) → not a candidate
+   at all (§5.1). With `--preview` off, a preview-named file classifies as an
+   ordinary candidate.
+8s. **Preview-mode selection & PiP target (R38, rev 1.11, unit, fake clocks)** →
+   with the flag on: `partition_previews` keeps preview files out of `main` — a
+   newest preview file does not displace the display (`pick_best` over `main`
+   never returns one), the navigation list and `cycle_target` never contain one,
+   and `--print --preview` excludes them while `--print` alone does not; the PiP
+   target (`pip_target` over the settled previews) is the newest by §4.3 order —
+   two preview files → the newer; an unsettled rewrite of the newest → the
+   previously decoded frame holds (dual buffer); the preview set emptied → the PiP
+   hides (slot cleared); the displayed preview file removed while a newer unsettled
+   preview file exists → the last frame holds until that file settles (no blink,
+   fake clock); a new preview settling → the PiP shows it; the settle gate applies
+   to previews identically (§5.3 — `--stable-ms 0` → immediate). With the flag off
+   the same directory behaves exactly as before rev 1.11.
+8t. **PiP sizing, live resize, `v` toggle & feedback (R38, rev 1.11, unit, fake
+   window/clocks)** → the PiP box is **20 % of the canvas in BOTH axes** and does
+   NOT depend on the main image (`_pip_box`); the display aspect-fits into it with
+   the scale capped at **2× the preview's native size** — a small preview
+   upscales to the cap, a large one downscales into the box, a moderate one is
+   untouched; the decode target equals the display size (an unprobeable file →
+   the box); the **50 ms poll** re-applies a changed implied size (a window drag,
+   a main-image change) and stops when the PiP hides; the parser default is
+   preview mode on, `--no-preview` off, `--preview` the explicit default (§4.1);
+   **`v`** flips `pip_enabled` — OFF is non-destructive (the frame and slot state
+   are preserved, the poll stops, an in-flight decode is superseded) and shows
+   `preview off` only when nothing was shown; ON runs the rescan synchronously —
+   the cached frame re-shows with no re-decode (same version), a settled preview
+   decodes (imminent — no text), nothing-to-show → `preview on`; a reposition
+   while disabled is gated.
 
 GUI cases (require a graphical session — run inside COSMIC; this workspace's shell has no X
 authority, so these are manual/semi-automated):
@@ -1635,6 +1874,45 @@ authority, so these are manual/semi-automated):
    stderr line, the file stays in place, the viewer is now manual-pinned to it. With the
    help overlay (R32) open, `Delete` dismisses it first and then deletes (the bound-key
    rule).
+51. **Preview PiP (R38, rev 1.11)** → run `rigen --direct-sd --preview … -o out`
+    (rigen spec §6.10) against `riview out --preview`: during the request the PiP
+    thumbnail (top-right) shows the in-flight preview over the previously finished
+    image, updating in place as new preview versions settle (≈ every 3 s with the
+    defaults); the main display does **not** switch to the preview; when the request
+    settles, rigen removes the preview file → with no other preview file present
+    the PiP disappears (≈ 200 ms later, observed), and ≈ one settle window later
+    the main display switches to the finished image. The PiP **grows and shrinks
+    with the window** — live during a drag — and never exceeds twice the preview's
+    native size. Preview mode is the default; `riview out --no-preview` shows
+    the previews as the main image (the pre-1.11 behaviour). In `--fullscreen` the
+    PiP shows headerless; in cycle mode the slides change under the PiP; `i`/`h`/
+    R30 overlays keep their bottom-center positions; `Left`/`Right`/`p`/`n`/
+    `Delete`/`Ctrl+Z` never act on the PiP; the window never resizes because of it.
+52. **PiP edge cases (R38)** → a generation started into an empty directory: the PiP
+    shows over the waiting placeholder (P6), and the main display enters waiting →
+    finished image as usual; a generation that **fails** (rigen removes the preview,
+    no final written) → the PiP disappears (no preview file left), the main display
+    unchanged; two concurrent rigen runs (two preview files) → only the newest
+    shows (P4); the **handoff between two consecutive requests of one run**
+    (different preview file names, non-overlapping — §5.13 review note) → the
+    overlay re-appears when the new request's first preview version settles; an
+    **overlapping handoff** (a newer unsettled preview file present when the
+    displayed one is removed) → no blink: the last frame holds until the new
+    preview settles; a corrupt preview
+    version → one stderr line, the PiP keeps the previous frame (R15/R7);
+    `--stable-ms 0` → the PiP tracks every write; a file target naming a preview
+    file (P8) → it displays as the main image (pinned) and the PiP shows the
+    directory's *other* previews.
+53. **`v` toggle & feedback (R38, rev 1.11)** → preview mode is the default
+    (`riview out` shows the PiP); `v` → off: the overlay disappears with no text
+    (the visible change is the feedback), the frame is cached — `v` → on
+    restores it **instantly** (no settle wait, even mid-rewrite: the new
+    version appears when it settles); `v` → on with nothing to show (empty
+    directory, or only still-settling previews and no cached frame) → the 1 s
+    `preview on` overlay; `v` → off while nothing was shown → the 1 s
+    `preview off` overlay; `--no-preview`: preview files are ordinary
+    candidates in the main window and `v` is a no-op; `v` works in full screen
+    and while cycling (the cycle keeps running).
 
 ---
 
@@ -1674,6 +1952,7 @@ final rev-1.6 amendment).
 | D20 | The live-mode hold (R35) keeps the last decoded frame, and the **settle window is 80 % of `--stable-ms`**, which now sizes the **hold window**. | Spec owner decision. One knob sizes both durations, and the 20 % gap guarantees that a successor published at the same instant as the predecessor's removal settles before the hold expires; the replacement-first rescan ordering makes the equality case safe. The name `--stable-ms` is kept deliberately — it sizes how long an image is held "stable" and how stable a rival file must be. Implementation is confined to the live rescan path (§12.3): held-snapshot + `hold_started_mono` state; no decoder changes (§5.4 dual buffer untouched — holding a frame means simply not replacing it). Motivation: rigen `--direct-sd --preview` (rigen spec §6.10). |
 | D21 | **Delete to trash (rev 1.10, R36):** `Delete` renames the displayed image into the target directory's hidden `.trash` subfolder (created on first use; a collision gets a numbered part before the extension — never overwrite); no confirmation; mode-transparent display rule — live → newest settled ("one back"), manual → newer neighbour else newest (pinned; pin cleared → waiting if no candidates remain), cycle → immediate change + **cycle clock restart** (full interval for the new slide); failure → `delete failed` overlay + manual pin at the unchanged display. | Spec owner's rev-1.10 request: "the current image shall then be moved to a subfolder `.trash`"; "no confirmation prompt; if the user inadvertently deletes something, they can get it back from the .trash folder"; manual → "move to the next **newer** image (if there is one, else to the newest)"; cycle → "change the image immediately like in manual mode, then continue to cycle from there" plus "the cycle clock would restart after delete" (a deliberate exception to R28's not-reset rule); failure → "pop up 1s message `delete failed` and enter manual mode (pin) at that image". `.trash` is hidden + a subdirectory → automatically never a candidate and never scanned (§5.1) — no selection-layer change; the move is a same-directory rename (atomic, main thread — microseconds, no worker needed); mtime is preserved, which the undo's immediate display (D22) relies on. |
 | D22 | **Undo — single in-memory slot (rev 1.10, R37):** `Ctrl+Z` renames the last deleted image back from `.trash` to its original name (numbered-part collision rule on the way back — never overwrite), pins it in **manual mode** (exits cycle mode), displays it **immediately — no settle wait** (file-target semantics, R21), overlay `undo - image restored`; trashed-file-gone / move-failed → `undo failed` + slot cleared + one stderr line, display and mode unchanged; empty slot → silent no-op. One slot: overwritten by a newer delete, cleared by an undo (success or failure), lost on quit. | Spec owner's rev-1.10 addition: "on delete, I want a 1s pop-up that says `deleted - Ctrl+Z to undo`. When user types `Ctrl+Z`, the last [deleted] image is restored and re-displayed. In this case the mode switches to manual and the restored image is pinned and shown with a 1s pop-up `undo - image restored`"; the single slot, the numbered rename on a restore collision, the `undo failed` overlay, and the immediate display were each confirmed by the spec owner. The immediate display follows the file-target precedent (R21: an explicitly selected file displays without a settle wait); the settle machinery itself stays untouched (§12.5) — the undo pins the file, and pinning never blocks a later in-place reload (R4). |
+| D23 | **Preview PiP mode (rev 1.11, R38) — the default; `--no-preview` opts out:** the candidate set is partitioned — `*.preview.<ext>` files never reach the main selection, navigation, cycle, or `--print` (what the GUI would display) — and a second display slot shows the newest settled preview file as a thumbnail PiP overlay in the canvas's top-right corner, **sized window-relative**: aspect-fit into a box of 20 % of the canvas in both axes, the scale capped at 2× the preview's native size (upscaling allowed to the cap); the slot dual-buffers like the main one (settled updates only; the last frame held across unsettled rewrites, failed decodes, and a removed displayed preview with a newer unsettled preview file present — no blink) and disappears only when no preview file exists any more; the main display follows the non-preview candidates per the unchanged R1–R8/R35 rules; the `v` key toggles the overlay (a pure visibility switch — OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan) with the state-change-only feedback rule. | Spec owner's rev-1.11 request: "When riview is called with the --preview option, the preview images … will overlay the currently displayed image like a picture-in-picture. The main image will only be replaced when the generation finishes (after the last preview for this image). When there currently is no preview image, the preview PiP overlay will disappear." The option name deliberately matches `rigen --preview`. Provisional detail assumptions P1–P9 (§5.13) were confirmed by the owner at the rev-1.11 review. The final sizing — **20 % of the window capped at 2× the preview's native resolution, re-applied live during window resizes** — the `v` toggle (default-on preview mode, `--no-preview` escape) and its state-change-only feedback are the owner's design. |
 
 ### 12.2 Deliverables
 
@@ -1683,9 +1962,10 @@ sdcpp-setup-lemonade/
 ├── RIVIEW-SW-SPEC-AND-DESIGN.md   # this document
 └── tests/
     └── test_riview.py        # headless suite: selection + settle + navigation +
-                              # fit geometry (fake clocks), trash naming, --print
-                              # mode, CLI validation, desktop install, launch
-                              # context (no display required)
+                              # fit geometry (fake clocks), trash naming, preview
+                              # partition + PiP target, --print mode, CLI
+                              # validation, desktop install, launch context
+                              # (no display required)
 ```
 
 No `.desktop` file is *shipped* in the repository: the entry is generated at runtime by
@@ -1705,7 +1985,10 @@ and runs the app).
    `DEFAULT_CYCLE_S=9`, `MIN_CYCLE_S=1`, `TRASH_DIRNAME=".trash"` (§5.12),
    `CYCLE_CHECK_MS=250` (the short
    main-thread timeout that fires cycle advances when the deadline is due,
-   §5.7/§12.9)); desktop strings
+   §5.7/§12.9), `PREVIEW_MARKER=".preview."` (§5.13), `PIP_MARGIN_PX=24` (the
+   corner margin), `PIP_WINDOW_FRAC=0.20` / `PIP_UPSCALE_MAX=2.0` (the
+   window-relative PiP box and the native-size scale cap) and `PIP_POLL_MS=50`
+   (the live resize observation, the R33 1.8.3 pattern; §5.13)); desktop strings
    (`APP_ID`, `ICON_SVG`, `DESKTOP_MIMETYPES`, `IDLE_TEXT`, `WAITING_TEXT`,
    `IMAGE_GONE_TEXT`).
 2. **Data** — `Observed` (per-path: `mtime_ns, size, last_change_mono`); `Snapshot`
@@ -1732,6 +2015,15 @@ and runs the app).
    `delete_target(ordered, deleted_entry) -> path|None` (§5.12 the post-delete display
    target: the first candidate strictly newer than the deleted entry, else the first
    (newest) entry; `None` = clear the pin → waiting state);
+   `is_preview_name(name, exts) -> bool` (§5.13: the lowercased name ends in
+   `.preview.<ext>` with `<ext>` ∈ exts);
+   `partition_previews(cands) -> (main, previews)` (§5.13: splits the candidate list
+   in preview mode — previews stay candidates for the settle machinery but never reach
+   the main selection, navigation, or cycle lists; a file target whose name matches is
+   exempt, P8);
+   `pip_target(previews_ordered) -> path|None` (§5.13: the newest settled preview in
+   §4.3 order — the frame to display; `None` = hold the current state; visibility
+   itself is *any preview file exists*, P5);
    `fit_window(mode, img_w, img_h, box_w, box_h, screen_w, screen_h, header_h, sf)
    -> (win_w, win_h)|None` (§5.6/R24 window-fit geometry; `None` = no fit — `off`
    mode or missing monitor box);
@@ -1755,7 +2047,7 @@ and runs the app).
    load orchestration (§5.4 swap), initial-size/fullscreen policy (§7.1, D11), idle state
    (R22), file target (R21), manual navigation `pinned_path` + `Left`/`Right`/`n`
    (R23, §12.9), delete-to-trash + undo — the `last_deleted` slot + `Delete`/`Ctrl+Z`
-   handlers (R36/R37, §12.9), window fit `fit_mode`/`fitted` + `r` + `_monitor_box()` (R24, §5.6/§12.7), window icon (R20).
+   handlers (R36/R37, §12.9), window fit `fit_mode`/`fitted` + `r` + `_monitor_box()` (R24, §5.6/§12.7), window icon (R20), the preview PiP slot + overlay (R38, §12.5/§12.7).
    **The GTK/GdkPixbuf `gi` imports happen only in this section and are imported lazily**
    (inside the GUI code path), so `--print` never imports them (§13.3).
 8. **CLI** — `build_parser()`, `validate(args)` (raises `UsageError`; maps to exit 2;
@@ -1797,8 +2089,39 @@ on_rescan():
     cands   = scan_candidates(dir, exts, target_file)
         # §5.1 — file target (R21, rev 1.7.4): the directory's candidates plus
         # the target file itself (its extension bypasses exts, §5.1/§4.2)
-    obs     = update_observed(obs_map, cands, mono_now)
-    settled = [c for c in cands if is_settled(obs[c.path], mono_now, wall_now, window)]
+    main, previews = partition_previews(cands)        # §5.13 — preview mode only
+        # (no --preview → main = cands, previews = []; the file-target exemption
+        # P8 keeps a preview-named target in main; the pinned/cycle existence
+        # checks below keep using the full cands — only the live selection and
+        # the navigation/cycle lists are built from main)
+    obs     = update_observed(obs_map, cands, mono_now)   # previews settle-tracked too
+    # PiP display slot (R38/§5.13) — independent of the mode branches below;
+    # gated on the `v` toggle (pip_enabled):
+    if not pip_enabled:                               # `v`-off: the slot state
+        if not previews and pip_snapshot is not None: #   is preserved; only the
+            hide_pip()                                #   emptied set clears it
+        return
+    if not previews:                                  # no preview file anywhere (P5):
+        hide_pip()                                    #   the PiP disappears, slot
+                                                      #   cleared (a later generation
+                                                      #   re-appears on its first
+                                                      #   settled preview version)
+        return
+    settled_prev = [c for c in previews
+                    if is_settled(obs[c.path], mono_now, wall_now, window)]
+    best_prev = pip_target(order_cands(settled_prev))  # newest settled preview
+    if best_prev is None:                              # rewrite in flight / failed:
+        ensure_pip_visible()                           #   hold — the cached frame
+        return                                         #   stays (re-shown after `v`)
+    if version(best_prev) == pip_snapshot.version:
+        ensure_pip_visible()                           # already showing (re-shown
+        return                                         #   after `v` back on)
+    pip_gen -= 1; pip_pending = True
+    request PiP decode (display size; small decode target, §5.13)
+    # dual buffer: the last frame is kept while a rewrite is unsettled, on
+    # a failed decode, and while the displayed preview file is gone with a
+    # newer still-unsettled preview file present (no-blink handoff, P5)
+    settled = [c for c in main if is_settled(obs[c.path], mono_now, wall_now, window)]
     # file target (R21, rev 1.7.4): its FIRST display is an immediate load at
     # process start (as a manual selection); this settle-gated branch re-displays
     # the pin only after it has settled (reappearance restoration, R23).
@@ -1835,7 +2158,9 @@ on_rescan():
         # NOTE: display is NOT touched here — the swap happens only in on_result on success.
 
 on_result(gen, path, pixbuf|error):                   # main thread, via pump
-    if gen != current_generation: discard             # superseded
+    if gen != current_generation: discard             # superseded (slot-scoped — the
+                                                      #   main and PiP generation
+                                                      #   counters are independent)
     if error:
         failed_versions.add(version(path))            # R15: no retry of same version
         warn(stderr, path, error)
@@ -1883,6 +2208,16 @@ on_cycle_adjust(delta):                              # Up = +1, Down = -1 (R28)
 ```
 
 `pick_best` returns the same path+version as the snapshot → nothing happens (no decode).
+
+**PiP results (R38, §5.13):** decode results carry their **slot** — main or PiP — and are
+matched against that slot's own generation counter (`current_generation` vs
+`pip_generation`); the two slots supersede independently and share the one worker queue
+(§12.4 — a PiP decode is small and simply queues behind any pending main decode). A
+**main-slot** result runs the fit pass and swaps the big picture as above; a **PiP-slot**
+result only swaps the PiP widget's texture and updates `pip_snapshot` — it never triggers
+the fit pass, never touches the header, the waiting state, or the main snapshot. A failed
+PiP version is recorded in the same failed-version set (R15 — one stderr line, the last
+PiP frame stays).
 
 `r` (R24, §4.4): re-runs `fit_window` on the *snapshot's* dimensions and
 `window.resize` when the result is defined — no `fitted` bookkeeping, no rescan;
@@ -1944,6 +2279,18 @@ Adw.ApplicationWindow  (icon: com.lemonade.riview if installed, else image-x-gen
                                 CSS class; hidden by default; no timer —
                                 stays until `i` again, text updated on every
                                 display change, §5.10)
+        ├── Gtk.Picture         (preview PiP, R38: top-right corner — halign
+                                END, valign START, 24 px margins; widget
+                                sized to 20 % of the canvas in both axes
+                                (the preview aspect-fit inside, its scale
+                                capped at 2× native — upscaling allowed to
+                                the cap), re-applied live by the 50 ms
+                                size poll during window resizes;
+                                content_fit=CONTAIN;
+                                `riview-pip` CSS class — a 2 px dark outline
+                                separates it from the image; hidden by
+                                default; driven by the PiP display slot,
+                                §12.5/§5.13; `v` toggles it)
         └── Gtk.Box (center)
             └── Gtk.Label      (waiting/idle state, wrapped, max 60 chars, class
                                 riview-waiting; never shown in --fullscreen:
@@ -2043,6 +2390,37 @@ Adw.ApplicationWindow  (icon: com.lemonade.riview if installed, else image-x-gen
   1.8.3). No timer of its own (unlike R30's one-shot
   hide). Purely cosmetic — it touches no cycle, selection, decode, or sizing
   state; cycle slides continue underneath, updating the text.
+- **Preview PiP overlay (R38, §5.13):** a `Gtk.Picture` (inside a thin
+  wrapper `Gtk.Box` — Gtk.Picture draws no CSS border, so the outline
+  lives there) in the same `Gtk.Overlay`
+  (`halign=END`, `valign=START` — the top-right corner, 24 logical px margins
+  [P2]); the paintable is a **plain `Gdk.Texture` decoded at exactly the
+  DISPLAY size** per the live rule — the preview aspect-fit into a box of
+  **20 % of the canvas in both axes**, the scale capped at **2× the native
+  size** (upscaling allowed to the cap) — the same proven paintable path as
+  the main picture, and an explicit `set_size_request(dw, dh)` at result
+  time guarantees the overlay's allocation at the thumbnail size even where
+  the natural-size chain fails;
+  `content-fit=CONTAIN`;
+  CSS class `riview-pip`
+  on the shared USER-priority provider — a 2 px `rgba(0,0,0,.55)` outline
+  separates the thumbnail from the image underneath (cosmetic, tweakable).
+  Hidden by default; shown/updated/hidden by the PiP display slot (§12.5).
+  **Implementation note (post-first-render fix):** the original design
+  decoded at display × scale factor × 2 behind a custom `Gdk.Paintable`
+  wrapper reporting the display size as its intrinsic size — the wrapper
+  dispatched correctly headless but produced **no visible overlay on
+  screen**, so the PiP was moved onto the proven plain-texture path at the
+  cost of 1× logical sharpness for the thumbnail.
+  While shown, a **50 ms size poll** (the R33 1.8.3 pattern; installed on
+  show, removed on hide/shutdown) re-applies the widget size live — a
+  window drag-resize or a main-image change re-sizes the PiP with no
+  re-decode (the texture scales; the next preview reload re-decodes at the
+  new size), and a full-screen toggle additionally re-decodes at the new
+  box. It sits **below** the R30/R32/R33 text overlays in the overlay
+  stack; no key selects, moves, or resizes it — `v` toggles its visibility
+  (§12.9); purely a second display slot — it touches no selection, cycle,
+  or sizing state.
 - **Window fit (R24):** the window is sized through two paths. **Early fit**
   (at construction, §5.6): if a candidate is already settled, the size is the
   `fit_window` result for that file's `probe_dimensions` header size (header
@@ -2186,6 +2564,21 @@ Adw.ApplicationWindow  (icon: com.lemonade.riview if installed, else image-x-gen
   indicator cleared) and then applies the semantics above against the
   currently displayed slide (a settled candidate — the anchor is its own
   entry).
+- **Preview toggle (R38, rev 1.11 experiment):** `v` — preview mode only
+  (a no-op with `--no-preview`): `pip_enabled` flips and the visibility
+  follows the state-change-only feedback rule. **ON:** the rescan runs
+  SYNCHRONOUSLY (cheap) so the outcome is known — the cached frame
+  re-shows (`_pip_ensure_visible`, no re-decode), a settled preview
+  decodes (imminent, `_pip_pending`), or nothing-to-show → the R30
+  overlay `preview on`. **OFF:** `_pip_disable` hides the overlay but
+  PRESERVES the decoded frame and slot state (the poll stops, an
+  in-flight decode is superseded via a gen bump, no requests while
+  disabled) and shows the overlay `preview off` only when nothing was
+  shown (nothing visibly hidden otherwise — the visible change is the
+  feedback). A display key: cycle mode keeps running; the help is
+  dismissed first (the bound-key rule, R32); `_pip_reposition` is gated
+  on enabled. `_pip_pending`/`_pip_visible` mirror "a decode is in
+  flight"/"the overlay is shown" for the feedback decision.
 - **Cycle keys (R27/R28, §5.7):** `c` — idle state: no-op; already cycling:
   no-op; else (live, manual, or the waiting state — armed) →
   `pinned_path = None`, `cycle_mode = True`,
@@ -2283,6 +2676,11 @@ is_gui_context(): DESKTOP_STARTUP_ID set  OR  /dev/tty not openable
     (after it settles) restores the display.
   - `none` (R22) — no watcher, no decoder, no pump; label = `IDLE_TEXT` (wrapped, max
     60 chars), subtitle `no file`.
+- **Preview PiP (R38, rev 1.11):** in preview mode the rescan partitions the
+  candidates (`partition_previews`, §12.3) and drives the second display slot
+  (§12.5); the file target is exempt from the partition's preview side (a
+  preview-named target file stays main-displayable, P8) and is dropped from the
+  PiP list.
 - **File-target settle (rev 1.7.4):** the first display is immediate (above);
   subsequent in-place updates of the pinned file are settle-gated as usual
   (R4/R6 — the file must be static for the window before it reloads).
@@ -2307,13 +2705,24 @@ extract_prompt(path, bound=8 MiB) -> str | None:
     data = read(path, first `bound` bytes)         # OSError -> None
     if PNG (magic \x89PNG):
         walk the chunks after the 8-byte signature
-        (4-byte BE length + 4cc + body + CRC); for a tEXt / zTXt / iTXt
-        chunk with key in {parameters, prompt, Prompt, Comment} (zTXt:
-        zlib-decompress the body after key + method byte; iTXt: skip the
-        lang tag and the UTF-8 flag):
-            return split_parameters(decode-utf8-replace(body))
-        return None                                 # first match wins;
-                                                    # no such key -> None
+        (4-byte BE length + 4cc + body + CRC); payload layouts (rev-1.11:
+        the iTXt layout is per the PNG spec — the pre-1.11 parser read
+        the translated keyword as the chunk key and missed the new
+        stable-diffusion.cpp files entirely):
+            tEXt: key \0 value
+            zTXt: key \0 compression-method byte + zlib stream
+            iTXt: key \0 compression-flag (1 B) + compression-method (1 B)
+                  + language tag \0 + translated keyword \0 + text
+                  (zlib-decompress the text when flag = 1, method = 0)
+        dgl_value = None
+        for each text chunk, in file order:
+            if key in {parameters, prompt, Prompt, Comment}:
+                return split_parameters(decode-utf8-replace(value))
+                                               # first match wins (unchanged)
+            if key == "dgl" and dgl_value is None:
+                dgl_value = value              # remember the first dgl chunk
+        return dgl_prompt(dgl_value)           # the fallback source; None
+                                               # when there was no dgl chunk
     if JPEG (\xff\xd8):    payload = the APP1 "Exif\0\0" segment
     if WebP (RIFF/WEBP):   payload = the "EXIF" chunk
         return tiff_usercomment(payload)            # tag 0x9286, CIPA ASCII
@@ -2329,15 +2738,32 @@ split_parameters(value) -> str:
            ("Steps:", "CFG scale:", "Sampler:", "Seed:", "Size:"):
             return value[:i].rstrip()
     return value.rstrip("\n")
+
+dgl_prompt(value) -> str | None:
+    # the `dgl` generation-script chunk (new stable-diffusion.cpp): the
+    # `var { … }` block's prompt assignment — the first line whose
+    # stripped form starts with `prompt = "`; the value is the text
+    # between the first and the last `"` of that line (`\"` and `\\`
+    # unescaped, trailing whitespace rstrip'd; a line with fewer than
+    # two `"` → not found). `negative_prompt = "…"` does not match (it
+    # starts with `negative_`); the `fn` bodies reference `prompt`
+    # without `= "`. No matching line → None.
 ```
 
-The `prompt_extract` prototype (a standalone script next to `riview`, not
-imported by it) implements this algorithm; it was validated against
-`lemonade` (stable-diffusion.cpp service) images, where the prompt arrives in
-a `tEXt` chunk with key `parameters`, the metadata line following the
-prompt. The source set in §5.10 is the **change point** as other generators
+**Source precedence (rev-1.11):** the source-key chunks keep the unchanged
+first-match-wins rule in file order; the `dgl` chunk is the **fallback** —
+consulted only when no chunk with a source key exists. Rationale: the
+A1111-style `parameters` path is the battle-tested, interoperable one (the
+`split_parameters` split at the metadata line is what A1111-family tools
+expect), while the `dgl` script format is young (`# version: 0.0.0`) — it
+is the safety net for a future sd-cpp that drops `parameters`. In today's
+new-format files both chunks are present and carry the same prompt;
+`parameters` answers.
+
+The source set in §5.10 remains the **change point** as other generators
 are used (e.g. ComfyUI's JSON `prompt` chunk, A1111 variants) — the
-`split_parameters` split keys and the chunk/key set are the two knobs.
+`split_parameters` split keys, the chunk/key set, and the `dgl` rule are
+the knobs.
 
 ## 13. Environment (verified on this machine, 2026-02)
 
@@ -2387,6 +2813,15 @@ are used (e.g. ComfyUI's JSON `prompt` chunk, A1111 variants) — the
   `Gtk.EventControllerPointer`** (verified by symbol scan) even though both exist in GTK 4 —
   double-click is therefore detected manually via `Gtk.GestureClick` + a 0.4 s press
   window (§12.9). `Gtk.GestureDrop` is also missing — drag-and-drop is a non-goal (§10).
+- **GObject subclassing inside `_gui_classes()` (rev 1.11):** a GType
+  registers its `__gtype_name__` once per process — `_gui_classes()` runs
+  more than once (every GUI-dependent test class calls it), so an
+  explicit name raises `could not create new GType` on the second call;
+  omit the name and PyGObject auto-generates unique ones (`…-v2`, `-v3`,
+  …). Implementing the `Gdk.Paintable` interface (vfunc dispatch of
+  `do_get_intrinsic_width`/`do_snapshot`) works headless — but the
+  wrapper built on it rendered nothing on screen (§12.7, rev 1.11) and
+  was retired.
 - **This PyGObject's calling conventions deviate from the C docs in both
   directions (1.8.1 / 1.8.3):** `unix_signal_add` closures are invoked
   with **zero arguments** (not the C-doc signal number — §12.9), and
