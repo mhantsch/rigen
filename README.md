@@ -59,7 +59,12 @@ the invoking user needs the `render` group (GPU device access — lemond mode ha
 requirement); the preview file (`<image>.preview.jpg`) is rewritten in place about every
 3 s — riview displays it once it has been quiet for its settle window (80 % of
 `--stable-ms`, 1.6 s by default), and its live-mode hold keeps the last frame on canvas
-while each rewrite settles (riview rev 1.9 or newer). Everything else
+while each rewrite settles (riview rev 1.9 or newer). Since riview 1.11 the
+in-flight thumbnail shows as a picture-in-picture overlay in the viewer's
+top-right corner by default (preview mode — `v` toggles the overlay) and the
+main image only changes when the finished image is written;
+`riview --no-preview` restores the old behaviour of preview files appearing
+in the main window (see the riview section below). Everything else
 (`--start`, `--json`, `--exact`, seeds, `--fmt`) behaves as usual.
 
 ### Filename patterns (`--fmt`)
@@ -163,8 +168,18 @@ cd out && ./riview
 ./riview out --fit exact
 ./riview out --fit off
 
+# Preview PiP mode is the DEFAULT (rev 1.11), matching
+# `rigen --direct-sd --preview`: the in-flight preview thumbnail shows
+# as a picture-in-picture overlay in the top-right corner; the main
+# image only changes when the finished image is written. `v` toggles
+# the overlay; --no-preview restores the pre-1.11 behaviour (preview
+# files are ordinary candidates, shown in the main window).
+./riview out
+./riview out --no-preview
+
 # Headless: print the path of the image riview would display (or "none"),
-# no GUI, no settle wait — for scripts.
+# no GUI, no settle wait — for scripts. By default preview files are
+# excluded from the answer; --no-preview includes them.
 ./riview --print out
 ./riview --print out/frame_012.png
 
@@ -189,6 +204,21 @@ compositor's job). After the fit the window is yours. A file only becomes
 decoded (dual buffer, so a corrupt/in-progress file is never shown).
 GIFs show their first frame. To watch something else, quit and relaunch (no
 in-app re-targeting, no drag-and-drop in v1).
+
+Since rev 1.11 the viewer runs in **preview PiP mode by default**,
+complementing `rigen --direct-sd --preview`: files named `*.preview.<ext>`
+are never shown as the main image — the newest settled preview file appears
+as a thumbnail in the canvas's top-right corner, updating in place as new
+preview frames settle, and it disappears
+as soon as no preview file exists any more. A newer still-settling preview
+file keeps the overlay alive when the displayed one is removed — no flicker
+between consecutive generation requests (a brief gap remains when the next
+request's preview has not been written yet). The main display only changes
+when a non-preview image — the finished one — settles. The overlay is not
+interactive: no key selects, moves, or deletes it; `v` toggles it on and
+off (a pure visibility switch — off caches the frame, on restores it
+instantly, no settle wait). `--no-preview` restores the pre-1.11
+behaviour: preview files are ordinary candidates, shown in the main window.
 
 Keyboard (window focused): `q` or `Ctrl+C` quit; `f` — or a left double-click
 anywhere on the canvas (image or black letterbox) — toggles full screen both
@@ -231,7 +261,8 @@ next keypress, which dismisses it and — if the key is bound — executes it
 as usual, so the help overlay and the feedback overlay never appear at the
 same time (1.7.5). `i` shows a **prompt information overlay**: the
 generation prompt embedded in the currently displayed image (PNG text
-chunks, JPEG/WebP EXIF `UserComment`) as pale-yellow text, centered,
+chunks — including the new stable-diffusion.cpp `dgl` script chunk —
+JPEG/WebP EXIF `UserComment`) as pale-yellow text, centered,
 word-wrapped to 80% of the image's rendered width on the canvas (an
 image wider than the window: 80% of the canvas; a letterboxed image
 narrower than 62.5% of the canvas: a 50%-of-canvas floor — 1.8.2), its

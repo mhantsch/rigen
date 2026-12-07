@@ -31,10 +31,21 @@ and r re-fits on demand (R24). In live mode, when the displayed version
 is deleted or is being rewritten in place, the last decoded frame is
 held on canvas until it (or a strictly newer file) settles, or the
 hold window (--stable-ms) expires — the settle window is 80 % of
---stable-ms (R35, rev 1.9).
+--stable-ms (R35, rev 1.9). Since rev 1.11 the viewer runs in
+preview PiP mode BY DEFAULT: files matching *.preview.<ext> are never
+the main display — the newest settled preview file shows as a
+picture-in-picture thumbnail in the canvas's top-right corner
+(updating as new preview versions settle, disappearing when no
+preview file exists; `v` toggles the overlay), while the main display
+changes only when the finished image settles. --no-preview restores
+the pre-1.11 behaviour: preview files are ordinary candidates,
+shown in the main window. The prompt extraction (R33) reads the new
+stable-diffusion.cpp PNG metadata: the iTXt payload layout per the
+PNG spec, and the `dgl` generation-script chunk as an additional
+prompt source.
 
 Specification & design: RIVIEW-SW-SPEC-AND-DESIGN.md (spec §§1–11,
-design §§12–13), rev 1.8.
+design §§12–13), rev 1.11.
 
 Single file, no pip dependencies: Python 3.10+ with system PyGObject
 (GTK 4 + libadwaita) for GUI mode. `--print` and the desktop flags need no
@@ -55,7 +66,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.10.0"
+VERSION = "1.11.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -103,6 +114,19 @@ DEFAULT_CYCLE_S = 9    # R28: cycle time, seconds (--cycle-time default)
 MIN_CYCLE_S = 1        # R28: cycle-time floor (Down at the floor: no-op)
 TRASH_DIRNAME = ".trash"  # R36 (rev 1.10): the trash subfolder name (§5.12)
 CYCLE_CHECK_MS = 250   # R27/§12.9: cycle-deadline check period (main thread)
+# R38 (rev 1.11): preview PiP mode (§5.13) — the preview-filename marker
+# and the PiP overlay's geometry. EXPERIMENTAL live tuning (spec update
+# pending the owner's tests): the PiP is displayed at PIP_WINDOW_FRAC of
+# the canvas in BOTH axes (the preview aspect-fit inside that box), its
+# scale capped at PIP_UPSCALE_MAX × the preview's native resolution — it
+# grows and shrinks with the window and never exceeds twice its native
+# size (the previous image-relative 10–25 % rule and the absolute
+# 128/384 px clamps are retired).
+PREVIEW_MARKER = ".preview."
+PIP_MARGIN_PX = 24     # the PiP's top-right corner margin, logical px
+PIP_WINDOW_FRAC = 0.20  # the PiP box = 20 % of the canvas, both axes
+PIP_UPSCALE_MAX = 2.0   # the display scale cap: 2× the preview's native size
+PIP_POLL_MS = 50        # the live resize observation period (the R33 1.8.3 pattern)
 FEEDBACK_MS = 1000     # R30: keypress-overlay lifetime, ms
 FEEDBACK_BOTTOM_FRAC = 0.10  # R30: overlay bottom edge, fraction of canvas height
 INFO_BOTTOM_FRAC = 0.22    # R33: info overlay bottom edge, fraction of canvas height
@@ -134,6 +158,7 @@ HELP_TEXT = (
     "  f / Esc          toggle full screen\n"
     "  h / ?            show this help\n"
     "  i                show prompt information\n"
+    "  v                preview on/off\n"
     "  q                quit")
 
 # -------------------------------------------------------------------
@@ -141,8 +166,7 @@ HELP_TEXT = (
 #
 # The generation prompt embedded in an image file, or None when none is
 # found. Pure functions of the file's bytes — no display, no GTK
-# (case 8m). The reference implementation is the prompt_extract
-# prototype next to this file.
+# (case 8m).
 
 def _png_text_chunks(data):
     """Yield (key_bytes, value_bytes) for tEXt / zTXt / iTXt chunks.
@@ -173,18 +197,26 @@ def _png_text_chunks(data):
                     pass
             yield k, v
         elif typ == b"iTXt":
-            # lang-tag \0 compression-flag \0 keyword \0 value
-            _lt, _, rest = body.partition(b"\x00")
-            if not rest:
+            # rev 1.11 (§12.11): the payload layout is per the PNG spec —
+            # key \0, compression flag (1 B), compression method (1 B),
+            # language tag \0, translated keyword \0, then the text. The
+            # pre-1.11 parser read these fields in the wrong order and
+            # yielded the *translated keyword* as the chunk key — empty
+            # in the new stable-diffusion.cpp files, whose `parameters`
+            # text (and `dgl` script) arrive as iTXt — so the source-key
+            # set never matched and `i` showed `no information` (the
+            # older tEXt output kept working, which masked the defect).
+            k, _, rest = body.partition(b"\x00")
+            if len(rest) < 2:
                 continue
-            flag = rest[:1]
-            _flag, _, kv = rest.partition(b"\x00")
-            k, _, v = kv.partition(b"\x00")
-            if flag == b"\x01" and v:
+            cflag, cmethod = rest[0:1], rest[1:2]
+            _lang, _, rest = rest[2:].partition(b"\x00")
+            _translated, _, v = rest.partition(b"\x00")
+            if cflag == b"\x01" and cmethod == b"\x00" and v:
                 try:
                     v = zlib.decompress(v)
                 except zlib.error:
-                    pass
+                    v = b""
             yield k, v
         off += 12 + ln
         if typ == b"IEND":
@@ -202,6 +234,33 @@ def split_parameters(value):
         if any(line.strip().startswith(lead) for lead in PROMPT_META_LEADS):
             return "\n".join(lines[:i]).rstrip()
     return value.rstrip("\n")
+
+
+def dgl_prompt(value):
+    """rev 1.11 (§5.10/§12.11): the prompt inside a `dgl`
+    generation-script chunk — the new stable-diffusion.cpp metadata —
+    i.e. the `var { … }` block's `prompt = "…"` assignment.
+
+    The first line whose stripped form starts with `prompt = "` wins;
+    the value is the text between the first and the last `"` of that
+    line, with `\\"` and `\\\\` unescaped and trailing whitespace
+    rstripped (no split_parameters — the var block has no metadata
+    line). `negative_prompt = "…"` does not match (it starts with
+    `negative_`); the fn bodies reference `prompt` without `= "`. A
+    line with fewer than two `"` characters is skipped. None when no
+    matching line exists (or the value is empty)."""
+    if not value:
+        return None
+    for line in value.split("\n"):
+        s = line.strip()
+        if not s.startswith("prompt = \""):
+            continue
+        if s.count('"') < 2:
+            continue
+        inner = line[line.index('"') + 1:line.rindex('"')]
+        inner = inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner.rstrip() or None
+    return None
 
 
 def _tiff_usercomment(seg):
@@ -352,6 +411,7 @@ def extract_prompt(path, bound=PROMPT_READ_BOUND):
         return None
     if data[:8] == b"\x89PNG\r\n\x1a\n":
         keys = tuple(k.encode() for k in PROMPT_TEXT_KEYS)
+        dgl_value = None
         for key, val in _png_text_chunks(data):
             if key in keys:
                 txt = val.decode("utf-8", "replace").rstrip("\x00 \t\r\n")
@@ -360,7 +420,19 @@ def extract_prompt(path, bound=PROMPT_READ_BOUND):
                 prompt = split_parameters(txt)
                 if prompt:
                     return prompt
-        return None
+            elif key == b"dgl" and dgl_value is None:
+                # rev 1.11 (§5.10): the `dgl` generation-script chunk is
+                # the FALLBACK source — consulted only when no chunk with
+                # a source key yields a prompt (the source-key chunks
+                # keep the unchanged first-match-wins rule in file
+                # order; the A1111-style `parameters` path is the
+                # proven, interoperable one, while the `dgl` script
+                # format is young and covers a future sd-cpp that drops
+                # `parameters`).
+                dgl_value = val
+        # No source-key chunk yielded a prompt: the `dgl` var block's
+        # `prompt = "…"` assignment answers, or None.
+        return dgl_prompt((dgl_value or b"").decode("utf-8", "replace"))
     if data[:2] == b"\xff\xd8":
         for payload in _jpeg_exif_payloads(data):
             uc = _tiff_usercomment(payload)
@@ -749,6 +821,58 @@ def delete_target(ordered, deleted_entry):
         if (mtime, path) > (dmtime, dpath):
             return path
     return ordered[0][0]
+
+
+def is_preview_name(name, exts):
+    """Preview-file classification (R38, rev 1.11, §5.13). Pure.
+
+    True iff the lowercased name ends in `.preview.<ext>` with <ext> in
+    `exts` (the --extensions set — the same candidacy knob as §5.1
+    rule 3). `shot_001.preview.jpg`, `frame.preview.png` and
+    `UPPER.PREVIEW.JPG` are previews; `shot_001.jpg` (no marker),
+    `foopreview.jpg` (no `.preview.` separator) and
+    `shot_001.preview.jpg.png` (the final suffix is `.png`, not
+    `.preview.png`) are not."""
+    low = name.lower()
+    i = low.rfind(PREVIEW_MARKER)
+    if i < 0:
+        return False
+    return low[i + len(PREVIEW_MARKER):] in exts
+
+
+def partition_previews(cands, preview_mode, exts, target_file=None):
+    """The preview-mode candidate split (R38, rev 1.11, §5.13). Pure.
+
+    Returns (main, previews): in preview mode the candidates whose
+    names match the preview pattern move to `previews` (they drive the
+    PiP overlay) and are excluded from `main` — never the main display,
+    never in the navigation or cycle lists, never deletable. A file
+    target whose own name matches the pattern is EXEMPT (the explicit
+    file wins, like the §5.1 extension bypass): it stays in `main` and
+    is excluded from `previews` (no duplicate). With preview mode off
+    the split is a no-op: (cands, [])."""
+    if not preview_mode:
+        return cands, []
+    main, previews = [], []
+    for path, mtime_ns, size in cands:
+        if (path != target_file
+                and is_preview_name(os.path.basename(path), exts)):
+            previews.append((path, mtime_ns, size))
+        else:
+            main.append((path, mtime_ns, size))
+    return main, previews
+
+
+def pip_target(previews_ordered):
+    """The PiP display target (R38, rev 1.11, §5.13). Pure.
+
+    previews_ordered: the settled preview candidates in order_cands()
+    order (index 0 = newest, §4.3 order). Returns the newest settled
+    preview version's path — the frame to display — or None (the caller
+    holds the current state: the last decoded frame, or hidden until
+    the first preview version settles; visibility itself is 'any
+    preview file exists', §5.13)."""
+    return previews_ordered[0][0] if previews_ordered else None
 
 
 def feedback_message(key, effective, cycle_s):
@@ -1209,6 +1333,18 @@ def build_parser():
                         "r re-fits on demand (any mode except off).")
     p.add_argument("--fullscreen", action="store_true",
                    help="start in full screen")
+    p.add_argument("--preview", action=argparse.BooleanOptionalAction,
+                   default=True,
+                   help="preview PiP mode (R38) — the DEFAULT since "
+                        "rev 1.11: files matching *.preview.<ext> are "
+                        "never the main display; the newest settled "
+                        "preview file shows as a picture-in-picture "
+                        "thumbnail in the canvas's top-right corner (v "
+                        "toggles it on/off). --no-preview restores the "
+                        "pre-1.11 behaviour: preview files are ordinary "
+                        "candidates, shown in the main window. With "
+                        "--print, preview files are excluded from the "
+                        "answer unless --no-preview is given")
     p.add_argument("--print", action="store_true",
                    help="print the absolute path of the image riview would "
                         "display (or 'none') and exit; no GUI, no settle wait")
@@ -1279,11 +1415,18 @@ def validate(args):
 
 def run_print(mode, path, args):
     """R12: headless query — print the path of the image riview would
-    display (absolute path, or 'none'); point-in-time, no settle wait."""
+    display (absolute path, or 'none'); point-in-time, no settle wait.
+    Preview mode is the DEFAULT (rev 1.11): preview files are excluded
+    from the answer — it reports what the GUI would display, the newest
+    non-preview candidate; --no-preview restores the pre-1.11 answer
+    (the newest candidate, preview files included). A file target
+    always answers itself (R21)."""
     if mode == "file":
         print(path)
         return OK
     cands = scan_candidates(path, args.exts)
+    if args.preview:
+        cands, _previews = partition_previews(cands, True, args.exts)
     best = newest_for_report(cands)
     print(os.path.abspath(best) if best else "none")
     return OK
@@ -1622,6 +1765,35 @@ def _gui_classes():
             # (one image deep, overwritten by a newer delete, cleared by
             # an undo, lost on quit — §5.12).
             self.last_deleted = None
+            # Preview PiP mode (R38, rev 1.11, §5.13): the second display
+            # slot — the newest settled preview file as a thumbnail
+            # overlay. pip_snapshot is the displayed PiP version (None =
+            # hidden); pip_gen is the PiP decode generation — NEGATIVE and
+            # decremented, disjoint from the main slot's positive counter,
+            # so a result routes by sign and stale results are discarded
+            # (§12.5). Visibility (P5, confirmed): the PiP shows iff any
+            # preview file exists (settled or not) and hides only when
+            # none does; the last frame is held across unsettled
+            # rewrites, failed decodes, and the file handoff (no blink).
+            self.preview_mode = args.preview
+            self.pip_snapshot = None
+            self.pip_gen = 0
+            # The `v` toggle (rev 1.11 experiment): the PiP overlay's
+            # on/off switch within preview mode — the candidate
+            # partition is unaffected (preview files never become the
+            # main display either way).
+            self.pip_enabled = bool(args.preview)
+            # The live resize observation (rev 1.11 experiment): the
+            # applied widget size, the poll source (installed while
+            # the overlay is shown, removed on hide/shutdown), and the
+            # pip slot's in-flight marker (a decode issued but not yet
+            # routed — the `v` feedback reads it: an imminent display
+            # counts as the preview turning on).
+            self._pip_applied = None
+            self._pip_native = None
+            self._pip_poll_id = None
+            self._pip_pending = False
+            self._pip_visible = False
             # Keypress feedback (rev 1.7, R30): the pending
             # 1 s hide timeout (None when no overlay is up).
             self._feedback_id = None
@@ -1647,7 +1819,8 @@ def _gui_classes():
                 "border-radius: 8px; }\n"
                 ".riview-info { color: #ffffb5; font-size: 1.5em; "
                 "background-color: rgba(70, 70, 70, 0.65); "
-                "padding: 12px 20px; border-radius: 8px; }")
+                "padding: 12px 20px; border-radius: 8px; }\n"
+                ".riview-pip { border: 2px solid rgba(0, 0, 0, 0.55); }")
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(),
                 css,
@@ -1692,6 +1865,29 @@ def _gui_classes():
             overlay.set_child(self.picture)
             self._canvas = overlay  # the canvas container (below the header bar)
             overlay.add_overlay(wrap)
+
+            # -- preview PiP overlay (R38, rev 1.11, §5.13) -----------------
+            # The newest settled preview file as a thumbnail in the
+            # canvas's top-right corner (24 logical px margins); hidden
+            # by default; driven by the PiP display slot (_pump →
+            # _on_pip_result). Added FIRST among the text overlays so it
+            # sits BELOW the R30/R32/R33 overlays in the overlay stack
+            # (where they ever coincide, the text stays readable); no
+            # key affects it — not interactive (§5.13). Gtk.Picture
+            # draws no CSS border, so the 2 px dark outline (riview-pip)
+            # lives on this thin wrapper box.
+            self._pip_frame = Gtk.Box()
+            self._pip_frame.add_css_class("riview-pip")
+            self.pip_picture = Gtk.Picture()
+            self.pip_picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+            self.pip_picture.set_can_shrink(True)
+            self._pip_frame.append(self.pip_picture)
+            self._pip_frame.set_halign(Gtk.Align.END)
+            self._pip_frame.set_valign(Gtk.Align.START)
+            self._pip_frame.set_margin_top(PIP_MARGIN_PX)
+            self._pip_frame.set_margin_end(PIP_MARGIN_PX)
+            self._pip_frame.set_visible(False)
+            overlay.add_overlay(self._pip_frame)
 
             # -- keypress feedback overlay (R30, §5.8) ---------------------
             # Bottom center of the canvas: its bottom edge sits 10% up
@@ -1879,6 +2075,7 @@ def _gui_classes():
                         else None
                 cands = scan_candidates(self.dir_abs, self.exts)
                 update_observed(self.observer, cands, now_mono, now_wall)
+                cands = self._main_cands(cands)  # R38: no preview early fit
                 settled = [c for c in cands
                            if is_settled(self.observer.get(c[0]), now_mono,
                                          now_wall, self.settle_s)]
@@ -1985,11 +2182,336 @@ def _gui_classes():
             return W, H
 
         # -- rescan + selection (spec §5/§6) ---------------------------------
+        def _main_cands(self, cands):
+            """R38 (rev 1.11, §5.13): the main candidate list — the scan
+            result with the preview files partitioned out in preview mode
+            (the file target exempt, partition_previews). The caller keeps
+            using the full scan for update_observed: preview files
+            settle-track too (§5.3)."""
+            if not self.preview_mode:
+                return cands
+            main, _previews = partition_previews(cands, True, self.exts,
+                                                 self.only_path)
+            return main
+
+        # -- preview PiP display slot (R38, rev 1.11, §5.13) -----------------
+        def _pip_box(self):
+            """EXPERIMENTAL (rev 1.11 live tuning): the PiP box in
+            logical px — PIP_WINDOW_FRAC of the canvas in BOTH axes
+            (the canvas is the window below the header bar; the whole
+            window in full screen). The preview is aspect-fit inside it
+            with its scale capped at PIP_UPSCALE_MAX × its native size
+            (_pip_display_size) — it grows and shrinks with the window
+            and never exceeds twice its native resolution."""
+            cw = self._canvas.get_width() or 900
+            ch = self._canvas.get_height() or 675
+            return cw * PIP_WINDOW_FRAC, ch * PIP_WINDOW_FRAC
+
+        def _pip_display_size(self, nw, nh):
+            """EXPERIMENTAL (rev 1.11 live tuning): the PiP widget size
+            for a preview of nw × nh native pixels — the preview
+            aspect-fit into the PIP_WINDOW_FRAC box (20 % of the
+            canvas, both axes), its scale capped at PIP_UPSCALE_MAX
+            (2×) the native size: it grows and shrinks with the window
+            and never exceeds twice its native resolution (smaller
+            previews are upscaled up to that cap). Pure given the
+            box."""
+            bw, bh = self._pip_box()
+            if nw <= 0 or nh <= 0:
+                return 1, 1
+            k = min(bw / nw, bh / nh, PIP_UPSCALE_MAX)
+            return max(1, int(round(nw * k))), max(1, int(round(nh * k)))
+
+        def _pip_decode_target(self, path):
+            """EXPERIMENTAL (rev 1.11 live tuning): the PiP decode
+            request size for `path` — the DISPLAY size per the live
+            rule (_pip_display_size: 20 % of the canvas in both axes,
+            aspect-fit, the scale capped at 2× the native size); the
+            Decoder never upscales past the file's native size, so an
+            upscaled request decodes at native and the widget scales it
+            up. The texture's intrinsic size drives the widget's
+            natural allocation, so the decode must be exactly the
+            on-canvas size (the §7.1 2× oversample is deliberately not
+            applied to the PiP). When the header probe cannot resolve
+            the native size, the request is the box itself — the
+            loader preserves the aspect, and the native size is derived
+            from the decoded pixbuf at result time (_on_pip_result).
+            Stores the probed native size for the live resize
+            observation (_pip_poll)."""
+            bw, bh = self._pip_box()
+            native = probe_dimensions_file(path)
+            if native is None or native[0] <= 0 or native[1] <= 0:
+                self._pip_native = None
+                W, H = max(1, int(round(bw))), max(1, int(round(bh)))
+            else:
+                self._pip_native = native
+                W, H = self._pip_display_size(*native)
+            if self.max_dim > 0:
+                L = max(W, H)
+                if L > self.max_dim:
+                    k2 = self.max_dim / L
+                    W, H = max(int(W * k2), 1), max(int(H * k2), 1)
+            return W, H
+
+        def _rescan_pip(self, previews, now_mono, now_wall):
+            """R38 (§5.13): the PiP display slot's rescan — independent
+            of the main display mode and state (live / manual / cycle /
+            waiting alike; the idle state has no directory).
+
+            Visibility (P5, confirmed): the PiP shows iff at least one
+            preview file exists (settled or not) and hides ONLY when
+            none does — on the first observation of the emptied preview
+            set, with the slot cleared (a later generation re-appears on
+            its first settled preview version). A newer still-unsettled
+            preview file present at the displayed file's removal keeps
+            the overlay alive: the last decoded frame is held until it
+            settles (the no-blink handoff). Content: the newest settled
+            preview version (pip_target), skipping failed versions (R15
+            — a corrupt preview is never retried); a new version is
+            decoded once it settles; while unsettled the last frame
+            stays (dual buffer — the widget is touched only in
+            _on_pip_result)."""
+            if not self.preview_mode or not self.pip_enabled:
+                return
+            if not previews:
+                if self.pip_snapshot is not None:
+                    _dbg("pip: preview set empty -> hide")
+                    self._pip_hide()
+                return
+            settled_prev = [c for c in previews
+                            if is_settled(self.observer.get(c[0]),
+                                          now_mono, now_wall,
+                                          self.settle_s)
+                            and (c[0], c[1], c[2])
+                            not in self.failed_versions]
+            best = pip_target(order_cands(settled_prev))
+            if best is None:
+                # hold: the last frame stays (and is re-shown after `v`
+                # back on — no settle wait, rev 1.11 experiment)
+                self._pip_ensure_visible()
+                return
+            obs = self.observer[best]
+            if (self.pip_snapshot is not None
+                    and best == self.pip_snapshot.path
+                    and obs.mtime_ns == self.pip_snapshot.mtime_ns
+                    and obs.size == self.pip_snapshot.size):
+                self._pip_ensure_visible()  # already showing (re-shown after v)
+                return  # already showing this exact preview version
+            target = self._pip_decode_target(best)
+            self.pip_gen -= 1
+            _dbg(f"pip: request gen {self.pip_gen} "
+                 f"{os.path.basename(best)} target {target[0]}x{target[1]}")
+            self._pip_pending = True
+            self.decoder.request(self.pip_gen, best, *target)
+
+        def _pip_hide(self):
+            """R38: the PiP disappears (no preview file exists any
+            more) — the widget hides, the slot clears, the live size
+            poll stops, and an in-flight PiP decode is superseded (a
+            later generation re-appears on the first settled preview
+            version, §5.13). The slot-level, DESTRUCTIVE hide: the
+            frame is discarded. (`v` uses the non-destructive
+            _pip_disable instead.)"""
+            self.pip_gen -= 1
+            self.pip_snapshot = None
+            self._pip_native = None
+            self._pip_applied = None
+            self._pip_pending = False
+            self._pip_visible = False
+            self.pip_picture.set_paintable(None)
+            self._pip_frame.set_visible(False)
+            if self._pip_poll_id is not None:
+                GLib.source_remove(self._pip_poll_id)
+                self._pip_poll_id = None
+
+        def _pip_poll(self):
+            """EXPERIMENTAL (rev 1.11 live tuning): the live PiP size
+            observation while the overlay is shown — a 50 ms GLib
+            timeout (the R33 1.8.3 pattern) comparing the currently
+            implied display size against the applied one; on change (a
+            window drag-resize, a main-image change) the widget size is
+            re-applied from the pip snapshot's native dimensions — no
+            re-decode (the texture scales; the next preview reload
+            re-decodes at the new size). Zero-argument + a True return
+            keeps the source; removed in _pip_hide / shutdown (§13.2)."""
+            snap = self.pip_snapshot
+            if snap is None:
+                self._pip_poll_id = None
+                return False
+            nw, nh = self._pip_native or (snap.width, snap.height)
+            dw, dh = self._pip_display_size(nw, nh)
+            if (dw, dh) != self._pip_applied:
+                self._pip_applied = (dw, dh)
+                self.pip_picture.set_size_request(dw, dh)
+            return True
+
+        def _on_pip_result(self, path, pixbuf, error):
+            """R38: a PiP-slot decode result (routed in _pump by the
+            negative generation). Failure: the version is recorded once
+            (R15) and the last frame stays (dual buffer, R7) — or the
+            PiP stays hidden when no frame was ever shown. Success: the
+            texture is a plain Gdk.Texture decoded at the DISPLAY size
+            per the live rule — the same proven paintable path as the
+            main picture — and an explicit set_size_request guarantees
+            the overlay's allocation at the thumbnail size; the overlay
+            becomes visible and the live size observation starts."""
+            if not self.pip_enabled:
+                # `v`-disabled: no requests are issued while disabled and
+                # the OFF toggle supersedes in-flight decodes — a
+                # defensive drop so the overlay can never pop back on
+                # from a stale result (rev 1.11 experiment).
+                return
+            if error is not None:
+                _dbg(f"pip: decode error for {os.path.basename(path)}: "
+                     f"{error}")
+                obs = self.observer.get(path)
+                version = (path, obs.mtime_ns if obs else -1,
+                           obs.size if obs else -1)
+                if version not in self.failed_versions:
+                    self.failed_versions.add(version)
+                    print(f"riview: warning: could not load {path}: "
+                          f"{error}", file=sys.stderr)
+                return  # the last PiP frame stays (or stays hidden)
+            self._pip_pending = False
+            obs = self.observer.get(path)
+            pw, ph = pixbuf.get_width(), pixbuf.get_height()
+            nw, nh = self._pip_native or (pw, ph)
+            dw, dh = self._pip_display_size(nw, nh)
+            _dbg(f"pip: displayed {os.path.basename(path)} "
+                 f"native {nw}x{nh} -> widget {dw}x{dh}")
+            self.pip_picture.set_size_request(dw, dh)
+            self.pip_picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            self.pip_snapshot = Snapshot(path, obs.mtime_ns if obs else 0,
+                                         obs.size if obs else 0, pw, ph)
+            self._pip_applied = (dw, dh)
+            self._pip_visible = True
+            self._pip_frame.set_visible(True)
+            if self._pip_poll_id is None:
+                self._pip_poll_id = GLib.timeout_add(PIP_POLL_MS,
+                                                     self._pip_poll)
+
+        def _pip_reposition(self):
+            """R38 (§5.13): one-shot deferred PiP re-derivation after a
+            full-screen toggle — the PiP size depends on the canvas
+            size, which lands only after the change (no resize signal;
+            the R30 constraint). Re-requests the CURRENT preview
+            version's decode at the new size (a small decode; the last
+            frame stays until the swap — dual buffer). The live size
+            observation (_pip_poll) re-applies the widget size on its
+            own; this re-decode restores the sharpness at the new size.
+            Gated on `v` being enabled (a re-decode while the overlay is
+            toggled off would pop it back on). No-argument + False
+            return — the GLib timeout contract (§13.2)."""
+            snap = self.pip_snapshot
+            if (snap is None or not self.pip_enabled
+                    or self.decoder is None):
+                return False
+            self.pip_gen -= 1
+            self._pip_pending = True
+            self.decoder.request(self.pip_gen, snap.path,
+                                 *self._pip_decode_target(snap.path))
+            return False
+
+        def _toggle_preview(self):
+            """`v` (rev 1.11 experiment): toggle the preview PiP overlay
+            on or off. Only meaningful in preview mode (--preview):
+            elsewhere it is a no-op with no feedback.
+
+            A pure VISIBILITY switch over the display slot: OFF hides
+            the overlay but PRESERVES the decoded frame and the slot
+            state (_pip_disable — contrast the slot-level _pip_hide,
+            which destroys the frame); ON restores it instantly and the
+            synchronous rescan then follows the normal slot logic (a
+            newer settled version swaps in; a still-unsettled rewrite
+            holds the cached frame).
+
+            Feedback (rev 1.11 experiment): the preview visibly turning
+            on or off IS the feedback — no text overlay. The text
+            overlays appear only when the state change is NOT visible
+            by itself: turning ON with nothing to show (no preview
+            file, or only still-unsettled ones and no cached frame) →
+            `preview on`; turning OFF while nothing was shown →
+            `preview off`. The settle gate is untouched. The candidate
+            partition is UNAFFECTED: preview files never become the
+            main display either way."""
+            if not self.preview_mode:
+                return
+            self.pip_enabled = not self.pip_enabled
+            if self.pip_enabled:
+                # The rescan runs synchronously so the feedback can
+                # reflect its outcome (it is cheap, sub-millisecond).
+                self.on_rescan()
+                if not (self._pip_visible or self._pip_pending):
+                    # nothing to show: no cached frame, nothing settled —
+                    # the state change is not visible by itself
+                    self._show_feedback("preview on")
+            else:
+                if not self._pip_visible:
+                    # nothing was shown: the state change is not visible
+                    # by itself
+                    self._show_feedback("preview off")
+                # else: the preview disappearing is the feedback
+                self._pip_disable()
+
+        def _pip_disable(self):
+            """`v` OFF (rev 1.11 experiment): hide the overlay but
+            PRESERVE the decoded frame and the slot state — `v` back on
+            restores it instantly (no settle wait, no re-decode), which
+            the destructive _pip_hide could not: it blanked the slot, so
+            a toggle-on during an in-flight preview rewrite waited out
+            the settle window. In-flight PiP decodes are superseded
+            (their results are dropped while disabled; no new requests
+            are issued — _rescan_pip gates on pip_enabled). Contrast
+            _pip_hide (the slot-level hide on an emptied preview set /
+            shutdown), which destroys the frame."""
+            self.pip_gen -= 1          # supersede any in-flight PiP decode
+            self._pip_applied = None
+            self._pip_pending = False
+            self._pip_visible = False
+            self._pip_frame.set_visible(False)
+            if self._pip_poll_id is not None:
+                GLib.source_remove(self._pip_poll_id)
+                self._pip_poll_id = None
+            # pip_snapshot / pip_native / the paintable stay cached.
+
+        def _pip_ensure_visible(self):
+            """rev 1.11 experiment: (re)show the cached PiP frame —
+            idempotent; the widget size is re-derived from the current
+            canvas (the size poll keeps it fresh while visible). Used by
+            the slot's hold / same-version paths, so `v` back on
+            restores the frame within the same rescan — the settle gate
+            is untouched, the frame the user had simply never
+            disappears."""
+            snap = self.pip_snapshot
+            if snap is None:
+                return
+            nw, nh = self._pip_native or (snap.width, snap.height)
+            dw, dh = self._pip_display_size(nw, nh)
+            if (dw, dh) != self._pip_applied:
+                self.pip_picture.set_size_request(dw, dh)
+                self._pip_applied = (dw, dh)
+            self._pip_visible = True
+            self._pip_frame.set_visible(True)
+            if self._pip_poll_id is None:
+                self._pip_poll_id = GLib.timeout_add(PIP_POLL_MS,
+                                                     self._pip_poll)
+
         def on_rescan(self):
             cands = scan_candidates(self.dir_abs, self.exts, self.only_path)
             now_mono = time.monotonic()
             now_wall = time.time()
             update_observed(self.observer, cands, now_mono, now_wall)
+            # Preview PiP mode (R38, rev 1.11, §5.13): partition the
+            # candidates — preview files never reach the main selection
+            # (the file target is exempt) and drive the PiP display slot
+            # instead. The union keeps the observer's settle tracking
+            # (previews settle too, §5.3).
+            if self.preview_mode:
+                main, previews = partition_previews(cands, True, self.exts,
+                                                    self.only_path)
+            else:
+                main, previews = cands, []
+            self._rescan_pip(previews, now_mono, now_wall)
             if self._pin_first_display:
                 # File target first display (R21, rev 1.7.4): an
                 # immediate load — no settle wait (later in-place updates
@@ -2005,12 +2527,12 @@ def _gui_classes():
                 # Target file absent at the first rescan (deletion race):
                 # fall through — the pinned branch lands in image-gone.
             if self.cycle_mode:  # slide show (R27, §5.7): hold the display
-                self._rescan_cycle(cands, now_mono, now_wall)
+                self._rescan_cycle(main, now_mono, now_wall)
                 return
             if self.pinned_path is not None:  # manual mode (R23, §5.5)
-                self._rescan_pinned(cands, now_mono, now_wall)
+                self._rescan_pinned(main, now_mono, now_wall)
                 return
-            settled = [c for c in cands
+            settled = [c for c in main
                        if is_settled(self.observer[c[0]], now_mono, now_wall,
                                      self.settle_s)]
             # Live-mode hold (R35, §5.11): while the displayed version is not
@@ -2075,7 +2597,10 @@ def _gui_classes():
 
         def _rescan_pinned(self, cands, now_mono, now_wall):
             """Manual-mode rescan (R23, §5.5): the display is pinned to
-            self.pinned_path; live following (R1/R3) is suspended."""
+            self.pinned_path; live following (R1/R3) is suspended.
+            `cands` is the MAIN candidate list (preview files already
+            partitioned out in preview mode, R38) — the pin is always a
+            main member (the file target is exempt there, §5.13)."""
             self.hold_started_mono = None  # hold is live-mode state (R35)
             pinned = self.pinned_path
             if pinned not in [c[0] for c in cands]:
@@ -2107,7 +2632,10 @@ def _gui_classes():
             a deleted shown slide holds the last decoded frame (no
             image-gone state while cycling). The first display (armed
             `c` / `--cycle`, snapshot None) selects the first slide and
-            starts the in-progress interval at the display."""
+            starts the in-progress interval at the display. `cands` is
+            the MAIN candidate list (preview files already partitioned
+            out in preview mode, R38) — the cycle list never contains a
+            preview file."""
             self.hold_started_mono = None  # hold is live-mode state (R35)
             settled = [c for c in cands
                        if is_settled(self.observer[c[0]], now_mono, now_wall,
@@ -2487,6 +3015,7 @@ def _gui_classes():
             cands = scan_candidates(self.dir_abs, self.exts)
             now_wall = time.time()
             update_observed(self.observer, cands, now, now_wall)
+            cands = self._main_cands(cands)  # R38: previews never cycle
             settled = [c for c in cands
                        if is_settled(self.observer[c[0]], now, now_wall,
                                      self.settle_s)]
@@ -2605,6 +3134,16 @@ def _gui_classes():
 
         def _pump(self):
             for gen, path, pixbuf, error in self.decoder.results():
+                if gen < 0:
+                    # R38 (rev 1.11): the PiP display slot — its
+                    # generations are NEGATIVE and disjoint from the main
+                    # slot's positive counter, so a result routes by sign;
+                    # a stale PiP result (an older, more-negative
+                    # generation — superseded or after a hide) is
+                    # discarded here (§12.5).
+                    if gen == self.pip_gen:
+                        self._on_pip_result(path, pixbuf, error)
+                    continue
                 if gen != self.current_gen:
                     continue  # superseded (design §12.5)
                 if error is not None:
@@ -2697,7 +3236,9 @@ def _gui_classes():
             Delete = move the displayed image into the .trash folder,
             overlay `deleted - Ctrl+Z to undo`; Ctrl+Z = restore the last
             deleted image, pinned in manual mode (R36/R37, rev 1.10,
-            §5.12).
+            §5.12). v = toggle the preview PiP overlay on/off — a
+            display key, no-op outside preview mode (rev 1.11
+            experiment).
             The effective c/p/n/Up/Down/space keypresses show a 1 s on-canvas
             overlay in windowed and full-screen modes alike (the header
             keeps its persistent status in windowed mode) (R30, §5.8).
@@ -2816,6 +3357,12 @@ def _gui_classes():
                 else:
                     self._show_info()
                 return True
+            if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+                # rev 1.11 experiment: toggle the preview PiP overlay
+                # on/off (§5.13) — a display key, cycle mode keeps
+                # running; no-op outside preview mode.
+                self._toggle_preview()
+                return True
             if keyval in (Gdk.KEY_c, Gdk.KEY_C):
                 started = self._cycle_start()  # no-op while already cycling
                 self._show_feedback(
@@ -2877,6 +3424,7 @@ def _gui_classes():
             # Keep the observer current: a file rewritten since the last
             # rescan must not count as settled on its *old* observed state.
             update_observed(self.observer, cands, now_mono, now_wall)
+            cands = self._main_cands(cands)  # R38: previews never navigable
             settled = [c for c in cands
                        if is_settled(self.observer.get(c[0]), now_mono,
                                      now_wall, self.settle_s)]
@@ -2922,6 +3470,7 @@ def _gui_classes():
             now_mono = time.monotonic()
             now_wall = time.time()
             update_observed(self.observer, cands, now_mono, now_wall)
+            cands = self._main_cands(cands)  # R38: previews never navigable
             settled = [c for c in cands
                        if is_settled(self.observer.get(c[0]), now_mono,
                                      now_wall, self.settle_s)]
@@ -3060,6 +3609,7 @@ def _gui_classes():
             now_mono = time.monotonic()
             now_wall = time.time()
             update_observed(self.observer, cands, now_mono, now_wall)
+            cands = self._main_cands(cands)  # R38: previews unaffected
             settled = [c for c in cands
                        if is_settled(self.observer[c[0]], now_mono, now_wall,
                                      self.settle_s)]
@@ -3183,6 +3733,13 @@ def _gui_classes():
             # resize signal, §12.7).
             if self._info_visible:
                 GLib.timeout_add(250, self._info_reposition)
+            # R38 (§5.13): the PiP box (25 % of the canvas's shorter
+            # side) is re-derived after the toggle too — a one-shot
+            # deferred re-decode of the CURRENT preview version at the
+            # new size (a small decode; the last frame stays until the
+            # swap — dual buffer).
+            if self.pip_snapshot is not None:
+                GLib.timeout_add(250, self._pip_reposition)
 
         def _on_canvas_click(self, gesture, n_presses, x, y):
             """R19: a left double-click on the canvas toggles full screen,
@@ -3240,6 +3797,7 @@ def _gui_classes():
                 self.window._feedback_hide()
                 self.window._hide_help()
                 self.window._hide_info()
+                self.window._pip_hide()  # R38: the PiP is hidden on shutdown
                 if self.window.watcher is not None:
                     self.window.watcher.stop()
                 if self.window.decoder is not None:
