@@ -577,7 +577,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.5.0", p.stdout)
+        self.assertIn("rigen 1.6.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
@@ -792,7 +792,11 @@ class DirectModeTestCase(RigTestCase):
             [sys.executable, str(RIGEN), *args],
             stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-            cwd=self.tmp, env=env)
+            cwd=self.tmp, env=env, start_new_session=True)
+        # start_new_session: rigen becomes a session/group leader, so a test can
+        # emulate a terminal Ctrl+C — os.killpg(p.pid, SIGINT) hits rigen and its
+        # in-group children (an unshielded poller) but not the test runner, the
+        # fake sd-server (own session, D20/§12.3) or the mock lemond.
         if stdin is not None:
             p.stdin.write(stdin)
             p.stdin.close()
@@ -830,6 +834,13 @@ class DirectModeTestCase(RigTestCase):
                            capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0,
                             f"orphan fake sd-server process(es): {r.stdout}")
+
+    def assert_no_poller(self):
+        """No rigen --_sd-poll process may outlive the parent (spec §6.10)."""
+        r = subprocess.run(["pgrep", "-f", "_sd-poll"],
+                           capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0,
+                            f"orphan poller process(es): {r.stdout}")
 
     def write_hf_fixture(self, root: Path, with_refs=True):
         """A minimal HuggingFace cache: models--stabilityai--sd-turbo."""
@@ -911,6 +922,66 @@ class DirectModeTestCase(RigTestCase):
         # name for filenames (as in lemond mode)
         self.assertEqual(self.files_in(), ["user.SD-1.5_0_0.png"])
         self.assertIn("-m " + str(self.checkpoint), self.sd_lifecycle()[0])
+
+    def test_direct_multicomponent_model(self):
+        # spec §11 case 29: a `checkpoints` role record starts sd-server the way
+        # lemond itself does (D21): --diffusion-model + per-role flags, no -m.
+        main_cp = self.tmp / "checkpoints" / "zimage.safetensors"
+        te_cp = self.tmp / "checkpoints" / "qwen_3_4b.safetensors"
+        vae_cp = self.tmp / "checkpoints" / "ae.safetensors"
+        for f in (main_cp, te_cp, vae_cp):
+            f.write_bytes(b"fake-weights")
+        catalog = json.loads(self.metadata.read_text())
+        catalog.append({"id": "ZImageTest", "recipe": "sd-cpp", "downloaded": True,
+                        "components": [],
+                        "checkpoints": {"main": str(main_cp),
+                                        "text_encoder": str(te_cp),
+                                        "vae": str(vae_cp)},
+                        "recipe_options": {"steps": 9, "cfg_scale": 1}})
+        self.metadata.write_text(json.dumps(catalog))
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "ZImageTest", "-o", "out",
+                           "--base-url", self.base)
+        self.assertEqual(self.files_in(), ["ZImageTest_0_0.png"])
+        start = self.sd_lifecycle()[0]
+        self.assertIn(f"--diffusion-model {main_cp}", start)
+        self.assertIn(f"--llm {te_cp}", start)
+        self.assertIn(f"--vae {vae_cp}", start)
+        self.assertNotIn(" -m ", start)
+        # the record's recipe_options feed the request body (no CLI steps/cfg)
+        body = self.sd_requests()[0]["body"]
+        self.assertEqual((body.get("steps"), body.get("cfg_scale")), (9, 1))
+        self.assert_no_orphans()
+
+    def test_direct_multicomponent_main_only_and_failures(self):
+        # a `checkpoints` mapping with only `main` behaves like the single-file
+        # form (-m); an unknown role or an unresolvable component fails that
+        # model in pre-flight (exit-4 semantics, §6.7/§7.3)
+        main_cp = self.tmp / "checkpoints" / "mainonly.safetensors"
+        main_cp.write_bytes(b"fake-weights")
+        catalog = json.loads(self.metadata.read_text())
+        catalog += [
+            {"id": "MainOnly", "recipe": "sd-cpp", "downloaded": True,
+             "components": [], "checkpoints": {"main": str(main_cp)}},
+            {"id": "BadRole", "recipe": "sd-cpp", "downloaded": True,
+             "components": [],
+             "checkpoints": {"main": str(main_cp), "clip_vision": str(main_cp)}},
+            {"id": "MissingTE", "recipe": "sd-cpp", "downloaded": True,
+             "components": [],
+             "checkpoints": {"main": str(main_cp),
+                             "text_encoder": str(self.tmp / "nope.safetensors")}},
+        ]
+        self.metadata.write_text(json.dumps(catalog))
+        p = self.run_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
+                           "-p", "A", "-m", "BadRole", "-m", "MissingTE",
+                           "-m", "MainOnly", "-o", "out",
+                           "--base-url", self.base, expect_exit=4)
+        self.assertIn("[BadRole] FAILED: unknown checkpoint role 'clip_vision'", p.stderr)
+        self.assertIn("[MissingTE] FAILED: role text_encoder: checkpoint file not found",
+                      p.stderr)
+        self.assertIn("wrote MainOnly_0_0.png", p.stderr)
+        self.assertIn("-m " + str(main_cp), self.sd_lifecycle()[0])
+        self.assert_no_orphans()
 
     def test_direct_resolution_failures(self):
         # extend the catalog with failure cases, then run good+bad mixed
@@ -1262,30 +1333,61 @@ class DirectModeTestCase(RigTestCase):
     # -- 26. interrupts ------------------------------------------------------------
 
     def test_direct_interrupt_graceful(self):
-        self.sd_control.write_text("DELAY 3000", encoding="utf-8")
+        # spec §11 case 26 (rev 1.6): SIGINT mid-request → the interrupt
+        # message is printed, but the poller — in its own session (D20) —
+        # keeps polling: sampling lines and preview rewrites continue until
+        # the response arrives; then the usual settle sequence.
+        self.sd_control.write_text("DELAY 7000 PREVIEW 1", encoding="utf-8")
         p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
                               "-p", "A", "-m", "SD-1.5", "-o", "out",
-                              "--base-url", self.base)
+                              "--preview", "--base-url", self.base)
         self.wait_for_sd_requests(1)
-        p.send_signal(signal.SIGINT)
+        time.sleep(0.8)  # first poll (~0.5 s) → first preview write exists
+        path = self.outdir / "SD-1.5_0_0.preview.jpg"
+        self.assertTrue(path.exists(), "preview must exist before the interrupt")
+        pre_versions = {os.stat(path).st_mtime_ns}
+        os.killpg(p.pid, signal.SIGINT)  # a terminal Ctrl+C: the whole group
+        versions = set(pre_versions)
+        deadline = time.monotonic() + 20
+        while p.poll() is None and time.monotonic() < deadline:
+            try:
+                versions.add(os.stat(path).st_mtime_ns)
+            except FileNotFoundError:
+                if not path.exists():
+                    break  # settle removed the preview — nothing more to see
+            time.sleep(0.05)
         out, err = p.communicate(timeout=20)
         self.assertEqual(p.returncode, 130)
         self.assertEqual(self.files_in(), ["SD-1.5_0_0.png"],
                          "graceful stop must save the in-flight image")
-        self.assertIn("interrupt requested - exiting after current generation", err)
+        self.assertFalse(list(self.outdir.glob("*.preview.jpg")),
+                         "the preview file must be removed when the request settles")
+        err_lines = err.splitlines()
+        idx = next(i for i, l in enumerate(err_lines)
+                   if "interrupt requested - exiting after current generation" in l)
         self.assertIn("stopping after interrupt: 1 of 1 planned", err)
         self.assertIn("STOP", "\n".join(self.sd_lifecycle()))
+        # the poller survived the SIGINT: sampling lines continue after the
+        # interrupt message (pre-rev-1.6 the poller died with the group and
+        # the remainder of the request was silent)
+        post = [l for l in err_lines[idx + 1:] if re.search(r"sampling \d+/\d+", l)]
+        self.assertTrue(post,
+                        "sampling lines must continue after the interrupt message")
+        # ... and the preview file keeps being rewritten (frames differ per step)
+        self.assertGreaterEqual(len(versions), 2,
+                                f"preview must be rewritten after the interrupt ({len(versions)})")
         self.assert_no_orphans()
+        self.assert_no_poller()
 
     def test_direct_interrupt_abort(self):
-        self.sd_control.write_text("DELAY 6000", encoding="utf-8")
+        self.sd_control.write_text("DELAY 6000 PREVIEW 1", encoding="utf-8")
         p = self._spawn_rigen("--direct-sd", "--sd-server", str(FAKE_SD),
                               "-p", "A", "-m", "SD-1.5", "-o", "out", "--json",
-                              "--base-url", self.base)
+                              "--preview", "--base-url", self.base)
         self.wait_for_sd_requests(1)
-        p.send_signal(signal.SIGINT)
+        os.killpg(p.pid, signal.SIGINT)  # a terminal Ctrl+C: the whole group
         time.sleep(0.4)
-        p.send_signal(signal.SIGINT)
+        os.killpg(p.pid, signal.SIGINT)
         t0 = time.monotonic()
         out, err = p.communicate(timeout=15)
         elapsed = time.monotonic() - t0
@@ -1295,6 +1397,10 @@ class DirectModeTestCase(RigTestCase):
         self.assertIn("aborting immediately, discarding current generation", err)
         self.assertNotIn('"type": "summary"', out)
         self.assert_no_orphans()
+        time.sleep(0.3)  # let any stray poller exit before checking
+        self.assert_no_poller()
+        self.assertFalse(list(self.outdir.glob("*.preview.jpg")),
+                         "the abort must remove the preview file")
 
     # -- 27. model-major ordering / filenames ---------------------------------------
 

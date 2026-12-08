@@ -27,7 +27,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 PROG = "rigen"
 
 # Exit codes (spec §8)
@@ -569,32 +569,65 @@ def resolve_hf_checkpoint(repo_id: str, filename: str):
     return None
 
 
-def _resolve_entry_checkpoint(entry: dict) -> tuple:
-    """checkpoint field → (error, local_path). Absolut user paths are used
-    verbatim; builtin HF specs `org/repo:file` are located in the HF cache."""
-    cp = entry.get("checkpoint")
-    if not isinstance(cp, str) or not cp:
-        return "model record has no usable 'checkpoint'", None
-    if os.path.isabs(cp):
-        if Path(cp).is_file():
-            return None, cp
-        return f"checkpoint file not found: {cp}", None
-    m = re.fullmatch(r"([^:\s]+)/([^:\s]+):(\S+)", cp)
+# sd-cpp checkpoint roles (spec §6.7, D21): the role name selects the sd-server
+# launch flag; `main` is the diffusion model itself.
+SD_CPP_ROLE_FLAGS = (("text_encoder", "--llm"), ("t5xxl", "--t5xxl"),
+                     ("vae", "--vae"))
+
+
+def _resolve_checkpoint_ref(ref) -> tuple:
+    """One checkpoint reference → (error, local_path). Absolut user paths are
+    used verbatim; builtin HF specs `org/repo:file` are located in the HF cache."""
+    if not isinstance(ref, str) or not ref:
+        return "checkpoint reference is not a usable string", None
+    if os.path.isabs(ref):
+        if Path(ref).is_file():
+            return None, ref
+        return f"checkpoint file not found: {ref}", None
+    m = re.fullmatch(r"([^:\s]+)/([^:\s]+):(\S+)", ref)
     if m:
         path = resolve_hf_checkpoint(m.group(1) + "/" + m.group(2), m.group(3))
         if path is not None:
             return None, str(path)
-        return (f"checkpoint {cp!r} not found in the HuggingFace cache "
+        return (f"checkpoint {ref!r} not found in the HuggingFace cache "
                 f"(run lemonade pull first)"), None
-    return f"unsupported checkpoint reference: {cp!r}", None
+    return f"unsupported checkpoint reference: {ref!r}", None
+
+
+def _resolve_entry_components(entry: dict) -> tuple:
+    """A model record's checkpoints → (error, components) where components maps
+    each checkpoint role to a resolved local file (spec §6.7, D21).
+
+    Two record shapes: a plain `checkpoint` (single-file checkpoint — components
+    = {"main": path}), or a role-mapped `checkpoints` dict (`main` plus optional
+    `text_encoder`/`t5xxl`/`vae`; every role resolved like the singular one; an
+    unknown role or unresolvable file fails the model). A `checkpoints` mapping
+    containing only `main` behaves like the plain form.
+    """
+    cps = entry.get("checkpoints")
+    if isinstance(cps, dict) and cps:
+        components = {}
+        for role, ref in cps.items():
+            if role != "main" and role not in dict(SD_CPP_ROLE_FLAGS):
+                return f"unknown checkpoint role {role!r} in the model record", None
+            err, path = _resolve_checkpoint_ref(ref)
+            if err is not None:
+                return f"role {role}: {err}", None
+            components[role] = path
+        return None, components
+    err, path = _resolve_checkpoint_ref(entry.get("checkpoint"))
+    if err is not None:
+        return err, None
+    return None, {"main": path}
 
 
 def resolve_direct_models(args: argparse.Namespace, records: list) -> list:
     """Map each requested model to its record (spec §6.7).
 
-    Returns per-model outcomes: {model, model_idx, entry, checkpoint, error}.
-    checkpoint is the resolved local file path; entry the raw record. An error
-    marks that model as failed pre-flight (exit-4 semantics, spec §7.3).
+    Returns per-model outcomes: {model, model_idx, entry, components, error}.
+    components maps each checkpoint role ("main" plus optional "text_encoder",
+    "t5xxl", "vae") to a resolved local file path (D21); entry the raw record.
+    An error marks that model as failed pre-flight (exit-4 semantics, §7.3).
     """
     by_id = {}
     for rec in records:
@@ -605,7 +638,7 @@ def resolve_direct_models(args: argparse.Namespace, records: list) -> list:
         entry = by_id.get(model)
         if entry is None and model.startswith("user."):
             entry = by_id.get(model[len("user."):])
-        error, path = None, None
+        error, components = None, None
         if entry is None:
             error = "not found in lemond's model records"
         elif entry.get("recipe") != "sd-cpp":
@@ -616,9 +649,9 @@ def resolve_direct_models(args: argparse.Namespace, records: list) -> list:
             error = ("multi-component recipe not supported in --direct-sd "
                      f"({len(entry['components'])} component(s))")
         else:
-            error, path = _resolve_entry_checkpoint(entry)
+            error, components = _resolve_entry_components(entry)
         outcomes.append({"model": model, "model_idx": model_idx, "entry": entry,
-                         "checkpoint": path, "error": error})
+                         "components": components, "error": error})
     return outcomes
 
 
@@ -693,14 +726,33 @@ def pick_free_port() -> int:
         s.close()
 
 
-def start_sd_server(binary: Path, env: dict, checkpoint: str, port: int) -> subprocess.Popen:
-    """Start a dedicated sd-server instance (spec §6.8).
+def _sd_argv_tail(components: dict) -> list:
+    """The checkpoint part of the sd-server launch argv (spec §6.8, D21):
+    `["-m", file]` for a single-file checkpoint, else `--diffusion-model <main>`
+    plus one flag per component role in canonical order."""
+    if set(components) == {"main"}:
+        return ["-m", components["main"]]
+    tail = ["--diffusion-model", components["main"]]
+    for role, flag in SD_CPP_ROLE_FLAGS:
+        if role in components:
+            tail += [flag, components[role]]
+    return tail
+
+
+def start_sd_server(binary: Path, env: dict, components: dict, port: int) -> subprocess.Popen:
+    """Start a dedicated sd-server instance (spec §6.8, D21).
+
+    The launch argv mirrors lemond's own spawn: a single-file checkpoint (a
+    components mapping of only "main") starts with `-m <file>`; a role-mapped
+    record starts with `--diffusion-model <main>` plus one flag per component
+    role (`text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae`).
+    No architecture flags: sd-server detects the model family from the weights.
 
     start_new_session=True: the server is shielded from a terminal Ctrl+C so the
     R14 graceful path can let the in-flight request complete; rigen stops it
     explicitly (stop_sd_server) whenever the run ends — gracefully or not.
     """
-    argv = [str(binary), "--listen-port", str(port), "-m", checkpoint]
+    argv = [str(binary), "--listen-port", str(port)] + _sd_argv_tail(components)
     try:
         return subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
@@ -853,13 +905,22 @@ def stop_poller(proc) -> None:
 def spawn_progress_poller(port: int, preview: str, label: str):
     """Re-exec rigen as the progress poller (D12: subprocess, never a thread).
 
+    The poller runs in its own session (start_new_session, D20) like the
+    sd-server: a terminal Ctrl+C is delivered to the whole foreground process
+    group and must kill neither helper — the R14 graceful path keeps the
+    poller's sampling lines, ETA suffix and preview writes alive until the
+    in-flight request settles (spec rev 1.6, §6.10); the parent stops the
+    poller itself at settle and in the abort cleanup (stop_poller), and the
+    orphan guard (os.getppid check) covers a parent killed outright.
+
     Best-effort: if the re-exec cannot be spawned, generation continues without
     sampling progress (returns None).
     """
     try:
         script = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else PROG
         return subprocess.Popen([sys.executable, script, "--_sd-poll",
-                                 str(port), preview, label])
+                                 str(port), preview, label],
+                                start_new_session=True)
     except OSError:
         return None
 
@@ -1448,7 +1509,7 @@ def run_direct(args: argparse.Namespace, prompts: list, prog: Progress,
             port = pick_free_port()
             try:
                 try:
-                    proc = start_sd_server(server_bin, env, outcome["checkpoint"], port)
+                    proc = start_sd_server(server_bin, env, outcome["components"], port)
                     holder["proc"] = proc
                     wait_sd_ready(proc, port)
                 except BackendUnreachable as e:
@@ -1591,8 +1652,9 @@ def cmd_dry_run_direct(args: argparse.Namespace, prompts: list, prog: Progress) 
             sys.stdout.write(f"## UNRESOLVED: {outcome['model']}: {outcome['error']}\n")
             continue
         entry = outcome["entry"]
+        tail = " ".join(_sd_argv_tail(outcome["components"]))
         sys.stdout.write(f"## sd-server: {server_bin} --listen-port <auto> "
-                         f"-m {outcome['checkpoint']}\n")
+                         f"{tail}\n")
         for prompt_idx, prompt in enumerate(prompts):
             if prompt_idx < args.start:
                 continue

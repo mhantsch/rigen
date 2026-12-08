@@ -1,6 +1,6 @@
 # rigen — Rapid Image GENeration — Software Specification
 
-**Status:** Implemented — first release (software `rigen` 1.0.0)
+**Status:** rev 1.6 implemented (software `rigen` 1.6.0)
 **Workspace:** `/home/max/src/sdcpp-setup-lemonade/`
 **Target backend:** local [Lemonade](https://lemonade-server.ai) service (`lemond`)
 
@@ -24,6 +24,7 @@ do not force a rev bump — they append to the current rev's history entry.
 | 1.3 | Exact‑size output (R15): new `--exact` flag (requires `--size WxH`) — each returned image is **center‑cropped** to exactly WxH when the backend returned something larger; when the backend returned an image too small on either edge, a warning is printed and the image is saved as‑is. A cropped re‑encode carries the source's non‑pixel chunks (e.g. the sd‑cpp `parameters` text) through verbatim. The request body is unchanged: `size` is sent exactly as the user specified it. New §5.4, §4.1/§4.2 `--exact`, §6.2 note, §9 example, §11 cases 19–20. Software at `rigen` 1.3.0. |
 | 1.4 | Direct mode (R16–R18): new opt-in `--direct-sd` stop-gap — `rigen` starts the already-installed `sd-server` (the stable-diffusion.cpp server from lemond's backend cache) itself, resolves models read-only from lemond's model records (`GET /api/v1/models` — covering lemonade-supplied models such as `SD-Turbo`, `SDXL-Base-1.0`, `SD-1.5` as well as user-installed ones), and generates via the sd-cpp SDAPI (`POST /sdapi/v1/txt2img`) with A1111-style progress polling, so per-image sampling progress (R17) and, with `--preview`, a live preview file in `--out` (R18) work on today's installed software. Default lemond mode is unchanged. New §4.6, §6 retitle + §6.6–6.10, §4.1/§4.2 options, §7.3 note, §8 note, §9 examples, §10, §11 cases 21–27. `--list` now enumerates via the same models API (`GET {base-url}/api/v1/models?show_all=false`, §7.2) instead of parsing the `lemonade list` CLI table — `--lemonade-cmd` is removed (the CLI itself queries that API over HTTP). Preview writes are throttled to riview's settle window (§6.10). Software at `rigen` 1.4.0 — **implemented**. **Patch 1.4.1:** preview writes are also **skipped when the frame is identical to the last written one** — no-op rewrites made `preview-1`/`preview-2` often identical and reset riview's settle clock needlessly (§6.10). Software at `rigen` 1.4.1. |
 | 1.5 | The preview double buffer (introduced provisionally in rev 1.4 as a compatibility measure for riview builds without the live-mode hold) is **removed**: `--preview` writes a **single** `<out>/<first-image-name>.preview.jpg` again (R18, §6.10). Smooth display now relies on riview rev 1.9's live-mode hold (R35 there), which keeps the last decoded frame on canvas while each rewrite settles and across the end-of-run boundary. §6.10 rewritten; the end-of-run boundary caveat is gone (the hold covers it) and the "custom `--stable-ms`" note is re-derived for the 80 % settle window (threshold now 3.75 s). New: the direct-mode sampling line carries a **per-request ETA suffix** (`M:SS left`, `H:MM:SS` at or over an hour) — a linear extrapolation of the polled progress, re-derived at step advances with the countdown re-timed to glide continuously to the forecast next value (no jumps; brief upward ticks when the system slows) (§6.10, R17, D19, §11 case 28). Software at `rigen` 1.5.0. |
+| 1.6 | **Interrupts keep the live view (R14, §4.5, §6.10):** the first Ctrl+C during a direct-mode request no longer silences the run. The progress poller is spawned in its **own session** (like the `sd-server` instance), so the terminal's group-wide SIGINT kills neither helper: after the `interrupt requested` message, the sampling-progress lines, the ETA suffix (R17/D19) and the `--preview` writes (R18) continue at their usual cadence until the in‑flight request settles; the graceful stop then proceeds exactly as before — poller stopped, final images saved, preview removed, `stopping after interrupt` line, exit 130, no further requests. The second Ctrl+C abort is unchanged: the cleanup stops the poller and the server immediately (the response is discarded). Before this rev the poller died on the first Ctrl+C (design §12.5 called its output best-effort), leaving the remainder of the generation silent and the preview frozen — unacceptable once the riview preview workflow (riview rev 1.11's PiP) made the live preview the point of `--preview`. **Multi-component sd-cpp models (R16, §6.7/§6.8 — added within this rev after live verification):** lemond's model records distinguish single-file checkpoints (a plain `checkpoint` — 7 models, e.g. SD-1.5) from role-mapped `checkpoints` records (`main` plus `text_encoder`/`t5xxl`/`vae` — 6 models, e.g. Z-Image-Turbo, whose bare diffusion file is useless alone). rigen now resolves every role like the singular checkpoint (absolute path or HF-cache spec) and starts sd-server the way lemond itself does — `--diffusion-model <main>` plus `text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae` — instead of the always-`-m` launch that made these models fail at startup (332 × `Conditioner model tensor … not in model metadata`, exit 1); plain records keep `-m`, and a `checkpoints` mapping with only `main` counts as single-file. No architecture flags are needed (sd-server detects the model family from the weights). Unknown roles or unresolvable component files fail that model in pre-flight (exit-4 semantics). Mapping and spawn verified live: `POST /v1/load` for Z-Image-Turbo and SD-1.5 with `/proc/<pid>/cmdline` captured, plus a standalone boot of the exact arg set. §4.5, R14, R16, §6.7, §6.8, §6.10, §7.3, §10, §11 cases 26 and 29; design D15/D16 amended, D20/D21 added. Software at `rigen` 1.6.0 — **implemented**. |
 
 ---
 
@@ -88,9 +89,9 @@ of the list and processes the rest, with filenames identical to those of an unin
 | R11 | If the backend is unreachable, the program fails fast with a clear message and a non‑zero exit code. |
 | R12 | An interrupted run can be resumed: `--start S` (S ≥ 0, default 0) ignores prompts with index < S and processes the rest; all indices keep their full-list positions so filenames are unchanged (§4.4, §5.2). |
 | R13 | Seed policy: `--seed N` (N ≥ 0) is sent to the backend as `N`; `--seed` omitted ⇒ `rigen` generates a random non‑negative seed; `--seed N` (N < 0) is sent verbatim, letting the backend's own randomiser apply. The `seed` key is therefore **always present** in the request body (§6.2). |
-| R14 | Interrupt handling (Ctrl+C): in generation mode, the first Ctrl+C requests a graceful stop — the in‑flight request is allowed to complete and all its images are saved, no further requests are started, and the run exits with code 130. A second Ctrl+C aborts immediately with code 130, discarding the in‑flight response. (§4.5) |
+| R14 | Interrupt handling (Ctrl+C): in generation mode, the first Ctrl+C requests a graceful stop — the in‑flight request is allowed to complete and all its images are saved, no further requests are started, and the run exits with code 130; in direct mode the sampling-progress reporting and the preview file keep updating until the request settles — the interrupt silences neither (§6.10). A second Ctrl+C aborts immediately with code 130, discarding the in‑flight response (in direct mode the cleanup also stops the poller and the server). (§4.5) |
 | R15 | Exact‑size output: `--exact` (requires `--size WxH`) center‑crops each returned image to exactly WxH when the backend returned a larger, croppable image; when the backend returned an image too small on either edge, or in an uncroppable PNG flavor, a warning is printed and the image is saved as‑is. The request body is **not** modified — `size` is sent exactly as the user specified it (§5.4). |
-| R16 | Direct mode (`--direct-sd`): instead of calling `lemond`, `rigen` starts the installed `sd-server` binary for each requested model, sends generation requests via the sd-cpp SDAPI, and stops the server at the end of the run (§6.6–6.9). Models are resolved read-only from lemond's model records (`GET {base-url}/api/v1/models`), covering both lemonade-supplied models (e.g. `SD-Turbo`, `SDXL-Base-1.0`, `SD-1.5`) and user-installed ones; models that are missing, not of recipe `sd-cpp`, not downloaded, or multi-component count as that model failing (§7.3). Exit codes are unchanged (§8). |
+| R16 | Direct mode (`--direct-sd`): instead of calling `lemond`, `rigen` starts the installed `sd-server` binary for each requested model, sends generation requests via the sd-cpp SDAPI, and stops the server at the end of the run (§6.6–6.9). Models are resolved read-only from lemond's model records (`GET {base-url}/api/v1/models`), covering both lemonade-supplied models (e.g. `SD-Turbo`, `SDXL-Base-1.0`, `SD-1.5`) and user-installed ones; models that are missing, not of recipe `sd-cpp`, not downloaded, or whose checkpoint(s) cannot be resolved count as that model failing (§7.3). Multi-component sd-cpp records (a `checkpoints` role mapping — e.g. `Z-Image-Turbo`) are supported: every role is resolved like the singular checkpoint and maps to its own sd-server launch flag (§6.8). Exit codes are unchanged (§8). |
 | R17 | In direct mode, while a generation request is in flight, sampling progress is reported on stderr as `sampling <step>/<steps> (<pct>%)` under the usual `[x/y (z%)]` prefix, derived from polling the A1111 progress endpoint of the running `sd-server` (§6.10); once the estimate is meaningful, the line carries an ETA suffix `M:SS left` (`H:MM:SS` at or over an hour) covering the remainder of the in-flight request — re-derived when the sampling step advances, with the countdown re-timed to glide continuously between steps (§6.10, D19). Suppressed by `--quiet` like all progress. |
 | R18 | `--preview` (direct mode only): while a request is in flight, the latest sampling preview frames are written to **one preview file**, `<out>/<first-image-name>.preview.jpg`, at most once per 3 s (first frame immediately, and only when the frame differs from the last written one) — riview (rev 1.9 or newer) displays it once it has been quiet for its settle window (80 % of `--stable-ms`), and riview's live-mode hold keeps the last frame on canvas while each rewrite settles, so the display never regresses to older stable files or blanks; the file is removed when the request settles — after the final image is written, and also on failure/abort (§6.10). |
 
@@ -222,11 +223,16 @@ Applies in generation mode, from the connectivity check through the last request
 - **First Ctrl+C — graceful stop.** The in‑flight request is *not* cancelled: `rigen`
   waits for the backend response, decodes and saves **all** images of that request (a
   request may carry several images with `-n N`), then exits with code **130** without
-  starting any further request. If no request is in flight, it exits before the next one
+  starting any further request. In direct mode, the wait keeps the run's live
+  output: sampling-progress lines with the ETA suffix (R17) and `--preview` writes (R18)
+  continue at their usual cadence until the request settles — the poller is shielded
+  from the terminal signal like the server (§6.10). If no request is in flight, it
+  exits before the next one
   starts. Message on stderr (never suppressed by `--quiet`):
   `rigen: interrupt requested - exiting after current generation (Ctrl+C again to abort immediately)`.
 - **Second Ctrl+C — immediate abort.** `rigen` exits at once with code **130**; any
-  in‑flight response is discarded and no further files are written. Message:
+  in‑flight response is discarded and no further files are written (in direct mode the abort cleanup stops the poller
+  and the `sd-server` instance, §6.10). Message:
   `rigen: aborting immediately, discarding current generation`.
 - The graceful path ends with a status line in place of the usual `done:` line:
   `rigen: stopping after interrupt: {succeeded} of {total} planned images written to {out_dir}`.
@@ -457,7 +463,7 @@ positional (§5.2) and unaffected. `--start` behaves identically (§4.4).
 
 Direct mode resolves models from lemond's model records: one read-only query
 `GET {base-url}/api/v1/models` (the same base URL as lemond mode), whose entries provide
-`id`, `recipe`, `checkpoint`, `components`, `downloaded`, and `recipe_options`
+`id`, `recipe`, `checkpoint`, `checkpoints`, `components`, `downloaded`, and `recipe_options`
 (generation defaults). Lookup: exact display name first, then with a leading `user.`
 stripped. Only `recipe: "sd-cpp"` entries are eligible.
 
@@ -472,10 +478,18 @@ stripped. Only `recipe: "sd-cpp"` entries are eligible.
   order: `$HF_HUB_CACHE`, `$HF_HOME/hub`, the platform default `~/.cache/huggingface/hub`,
   and lemond's service cache `/var/cache/huggingface/hub` — the first root containing
   the model's cache directory wins.
+- **Multi-component records** (`checkpoints`, a role mapping — e.g. `Z-Image-Turbo` with
+  `main` = the standalone diffusion model, `text_encoder` = a Qwen3-4B text encoder, `vae` =
+  the VAE; rev 1.6): every role's value is resolved exactly like a singular `checkpoint`
+  (absolute path verbatim, else the `org/repo:file` HuggingFace-cache lookup above). The
+  singular `checkpoint`, when also present, mirrors `checkpoints.main`. Known roles:
+  `main`, `text_encoder`, `t5xxl`, `vae`; an unknown role fails that model with a clear
+  message. The roles map to the sd-server launch flags (§6.8).
 - `downloaded: false`, or a builtin checkpoint file not found in the cache, fails the
   model with a clear message (e.g. `run lemonade pull <name> first`).
-- Entries with a non-empty `components` list (multi-component recipes) are **not
-  supported** in direct mode v1 and fail for that model with a clear message.
+- Entries with a non-empty `components` list (collection recipes, e.g. omni) are **not
+  supported** in direct mode and fail for that model with a clear message. (Multi-component
+  sd-cpp models via `checkpoints` roles are supported, see above.)
 - If the models API is unreachable (lemond not running, bad `--base-url`), pre-flight
   fails with exit **5** — direct mode needs lemond only for this metadata, never for
   generation.
@@ -490,9 +504,16 @@ flavor preference taken from lemond's `config.json` key `sdcpp.backend` (`rocm` 
 environment replicates what lemond sets at launch: for ROCm flavors, `LD_LIBRARY_PATH`
 is the concatenation of every directory listed in the
 `…/bin/therock-wheels/*/runtime_paths.txt` files plus the binary's own directory;
-`vulkan`/`cpu` flavors need no extra environment. Launch flags: `--listen-port <port>
--m <checkpoint>`; the port is a free loopback port obtained by binding port 0 and
-closing the socket (an acceptably small race is accepted). The server binds loopback
+`vulkan`/`cpu` flavors need no extra environment. Launch flags: `--listen-port <port>` plus
+the record's checkpoint shape (rev 1.6): a plain single-file checkpoint record starts with
+`-m <file>`; a `checkpoints` role record starts with `--diffusion-model <main>` followed by
+one flag per component role — `text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae`
+(canonical role order) — mirroring how lemond itself spawns sd-server (verified live via
+`/proc/<pid>/cmdline`: Z-Image-Turbo = `--diffusion-model … --llm … --vae …`, SD-1.5 =
+`-m …`). No architecture flags are needed: sd-server detects the model family from the
+weights. A `checkpoints` mapping containing only `main` behaves like the single-file form.
+The port is a free loopback port obtained by binding port 0 and closing the socket (an
+acceptably small race is accepted). The server binds loopback
 only. Readiness: poll `GET /` until any HTTP response arrives (600 s cap; the child
 process's liveness is checked while waiting). Startup failure — binary missing, process
 exits immediately, readiness timeout — is **fatal** (exit **5**; the backend is, in
@@ -602,17 +623,25 @@ likewise removed on a failed request and on both interrupt paths (best-effort un
 no stale preview can outlive its request. Preview writes are silent — filesystem only, no
 NDJSON events — and happen regardless of `--quiet`.
 
-**Interrupts (§4.5 refinement).** The poller runs in rigen's process group (a terminal
-Ctrl+C ends it with its default handler — its output is best-effort), while the
-`sd-server` instance is started in its **own session** (`start_new_session`): a terminal
-Ctrl+C must not kill the server, or the R14 graceful path could not let the in-flight
-request complete. rigen remains the single source of truth for both paths. First Ctrl+C
-= graceful: the in-flight SDAPI request completes (PEP 475), its images are saved, the
-preview is removed, exit 130. Second Ctrl+C = immediate abort: rigen's cleanup stops the
-server (`SIGTERM`), so the in-flight generation dies with it (the installed build has no
-SDAPI interrupt endpoint), the response is discarded, the preview removed, exit 130. The
-messages, the `--json` behaviour and the stopping line are exactly as in §4.5. (A
-terminal hangup mid-run is wired to the same cleanup.)
+**Interrupts (§4.5 refinement).** Both helper processes are started in their **own session**
+(`start_new_session`): the `sd-server` instance and — since rev 1.6 — the **poller**, so a
+terminal Ctrl+C (SIGINT to the whole foreground process group) kills neither: the server must
+survive for the R14 graceful path to let the in‑flight request complete, and the poller must
+survive so that wait keeps its live output (before rev 1.6 the poller ran in rigen's process
+group and died on the first Ctrl+C with its default handler — its output was then treated as
+best-effort — leaving the remainder of the generation without progress lines, ETA suffix or
+preview updates, the preview frozen at its last frame). rigen remains the single source of
+truth for both paths. First Ctrl+C = graceful: the interrupt message is printed and the
+poller **keeps polling** — sampling lines with the ETA suffix (R17/D19) and preview writes
+(R18) at their usual cadence — until the in‑flight SDAPI request completes (PEP 475); then
+the settle sequence runs unchanged (poller stopped before the final files are written, images
+saved, preview removed, `stopping after interrupt` line, exit 130) and no further request is
+started. Second Ctrl+C = immediate abort: rigen's cleanup stops the server (`SIGTERM`, so the
+in‑flight generation dies with it — the installed build has no SDAPI interrupt endpoint) and
+the poller (the `finally` cleanup's `stop_poller`), the response is discarded, the preview
+removed, exit 130. The messages, the `--json` behaviour and the stopping line are exactly as
+in §4.5. (A terminal hangup mid-run is wired to the same cleanup; a parent killed outright
+leaves the poller to its orphan guard — the `os.getppid` check — which exits it by itself.)
 
 ---
 
@@ -650,7 +679,8 @@ HTTP client to the running service, so no offline capability is lost). Optional
   if **any** model failed but at least one succeeded; exit **0** only if all requested images
   succeeded. If **all** models fail, exit **4**.
 - In direct mode, a model that cannot be resolved (missing from lemond's model records,
-  not recipe `sd-cpp`, not downloaded, or a multi-component entry) counts as **that
+  not recipe `sd-cpp`, not downloaded, or a checkpoint component that cannot be resolved
+  (unknown role or unresolvable file) counts as **that
   model failing** — detected in pre-flight, before any server is started (§6.6/§6.7). A
   failure to set up the server infrastructure itself is fatal (exit **5**, §6.8).
 
@@ -734,9 +764,10 @@ printf 'A\nB\n' | rigen --direct-sd -m "RBXL‑v20‑Obsession" --count 2 --out 
   starting index is supplied by the user or a wrapper script (§4.4).
 - No streaming or partial output (each model completes before the next begins).
 - Direct mode (`--direct-sd`) is an explicitly temporary stop-gap tied to the current
-  lemond/sd-cpp builds: it is not a general second backend, does not manage model
-  downloads or multi-component recipes, and is expected to be retired (or demoted to an
+  lemond/sd-cpp builds: it is not a general second backend, does not manage model downloads
+  or collection recipes (`components`), and is expected to be retired (or demoted to an
   escape hatch) once lemond exposes progress natively. It introduces no configuration
+  files of its own.
   files of its own.
 
 ---
@@ -831,10 +862,12 @@ printf 'A\nB\n' | rigen --direct-sd -m "RBXL‑v20‑Obsession" --count 2 --out 
     preview frames); after the images are written the preview file is gone; it is also
     removed on a failed request and on both interrupt paths. `--preview` without
     `--direct-sd` → exit 2.
-26. **Direct-mode interrupts (§6.10):** SIGINT mid-request → graceful: in-flight files
-    written, server stopped and reaped, exit 130, no orphan processes; second SIGINT →
-    immediate abort: no files for the in-flight request, preview removed, exit 130,
-    server killed and reaped.
+26. **Direct-mode interrupts (§6.10):** SIGINT mid-request (delayed mock, `PREVIEW 1`) →
+    graceful: after the interrupt message the progress endpoint keeps being polled and the
+    preview file keeps being rewritten until the response arrives; then the in‑flight files
+    are written, the preview removed, the server stopped and reaped, exit 130, no orphan
+    processes. Second SIGINT → immediate abort: no files for the in‑flight request, polling
+    stops at once, preview removed, exit 130, server and poller killed and reaped.
 27. **Model-major ordering (§6.6):** two models × two prompts (stdin): all of model 1's
     requests precede model 2's in the request log, while filenames keep their positional
     values (`{prompt_idx}` resets per model, `{image_idx}` global, §5.2) and `--start`
@@ -849,3 +882,11 @@ printf 'A\nB\n' | rigen --direct-sd -m "RBXL‑v20‑Obsession" --count 2 --out 
     with a fake mid-run slowdown (DELAY 20000, STEPS 10, last steps 3× slower), the
     countdown **glides** — no displayed value jumps by more than 2 s between consecutive
     updates, and it ticks upward for a while after the slowdown becomes observable.
+
+29. **Multi-component direct mode (§6.7/§6.8):** the mock catalog serves a Z-Image-style
+    record (`checkpoints: {main, text_encoder, vae}`, absolute component paths, its own
+    `recipe_options`): the fake sd-server's START line carries `--diffusion-model <main>
+    --llm <te> --vae <vae>` (and no `-m`), the request body uses the record's options, and
+    the images are written. A `checkpoints` mapping with only `main` starts with `-m`. An
+    unknown role or an unresolvable component file fails that model in pre-flight (exit 4
+    semantics, clear message naming the role).

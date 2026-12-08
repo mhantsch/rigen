@@ -3,8 +3,10 @@
 
 Usage: fake_sd_server.py <port> <lifecycle_log> [control_file]
 
-Accepts (and logs) the lemond-style launch argv: --listen-port P -m CHECKPOINT.
-On startup appends "START --listen-port P -m CHECKPOINT" to the lifecycle log;
+Accepts (and logs) the launch argv rigen sends: --listen-port P plus either
+-m CHECKPOINT (single-file checkpoint) or --diffusion-model MAIN [--llm TE]
+[--t5xxl T5] [--vae VAE] (role-mapped multi-component record, spec §6.8/D21).
+On startup appends "START <argv>" to the lifecycle log;
 on SIGTERM/SIGINT appends "STOP CHECKPOINT" and exits (so tests can assert the
 one-instance-per-model lifecycle and the absence of orphans).
 
@@ -260,7 +262,7 @@ def main():
     if log_path:
         with open(log_path, "a", encoding="utf-8") as f:
             f.write(f"START {argv_str} | LD_LIBRARY_PATH={ld_path}\n")
-    m = re.search(r"-m\s+(\S+)", argv_str)
+    m = re.search(r"(?:-m|--diffusion-model)\s+(\S+)", argv_str)
     global CHECKPOINT
     CHECKPOINT = m.group(1) if m else "?"
 

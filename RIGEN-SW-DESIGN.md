@@ -1,8 +1,8 @@
 # rigen — Software Design (v1)
 
-**Status:** Implemented — `rigen` 1.5.0
-**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.5)
-**Rev:** 1.5 (removes the provisional preview double buffer of rev 1.4 — D14 rewritten, §12.4 updated — and adds the per-request ETA suffix, D19; tracks spec rev 1.5 §6.10/R17/R18; version-agreement policy per the spec's revision-history note)
+**Status:** rev 1.6 implemented (software `rigen` 1.6.0)
+**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.6)
+**Rev:** 1.6 (the poller is spawned in its own session like the server — new D20, §12.5 rewritten — so the R14 graceful wait keeps the sampling lines, the ETA suffix and the preview updates; and multi-component sd-cpp models are supported — new D21, §12.2/§12.3 amended — with role-mapped `checkpoints` records starting sd-server via the per-role flags lemond itself uses; tracks spec rev 1.6 §4.5/§6.7/§6.8/§6.10/R14/R16; version-agreement policy per the spec's revision-history note)
 **Companion:** single-file implementation `./rigen` (Python 3.10+, stdlib only), tests in `tests/`
 
 ---
@@ -34,8 +34,10 @@ Decisions confirmed with the spec owner (deltas vs. the draft spec, all applied)
 | D13 | In direct mode execution is **model-major** (start server → all prompts → stop server, per model), unlike lemond mode's prompt-major loop. | `sd-server` loads its checkpoint at startup (`-m`); restarting per prompt would pay a full model load per prompt. Filenames/indices are positional and unaffected (spec §5.2). |
 | D14 | `--preview` writes **one preview file** per in-flight request — `<first-image-name>.preview.jpg` — **overwritten in place at most once per 3.0 s** (first frame immediate; temp file + `os.replace`), **skipped when the frame is identical to the last written one**, **removed when the request settles** (after the final image is written, and on failure/abort). | riview (rev 1.9) requirements make a single in-place file workable: its live-mode hold (R35 there) keeps the last decoded frame on canvas while each rewrite settles (settle window = 80 % of `--stable-ms`) and across the end-of-run boundary, so the display never regresses to older stable files or blanks; the 3.0 s cadence guarantees settle-ability while the settle window stays ≤ 3.0 s (`--stable-ms` ≤ 3.75 s). The dedup (patch 1.4.1) avoids no-op rewrites that would reset riview's settle clock. **History:** rev 1.4 used a two-buffer scheme as a compatibility measure for riview builds without the hold — a single overwritten file was then (a) never displayed and (b) absent from the candidate set during every settle window, making the display jump back to older stable files (both observed); removed in rev 1.5 once riview 1.9 was the deployment baseline. |
 | D19 | The direct-mode sampling line carries a **per-request ETA suffix** (`M:SS left`; `H:MM:SS` at or over an hour) computed by the poller as a **linear extrapolation of the polled progress**: `ETA = elapsed × (1 − frac) / frac` with `frac = (job_no + progress) / job_count`, anchored at the request's submission. The formula is re-evaluated **only when the sampling step advances** (unit counter `job_no × steps + step` changes — a batch job switch counts; flip time = midpoint of the bracketing polls). The displayed countdown is **re-timed, never teleported**: at each step event the poller forecasts the next flip (interval = exponential average of observed inter-step intervals, seeded from the average rate) and the new base's line value there (`base − interval`), then interpolates linearly from the currently displayed value to that forecast over the interval — ticking faster than 1 s/s while running high, slower (briefly **upward**, user-approved) while running low — and reverts to 1 s/s after the forecast flip; the displayed value is continuous across events and clamped at zero. Shown once ≥ 2 s have elapsed and ≥ 5 % of the request is done, suppressed from 100 % on (the post-sampling decode tail); the TTY line is rewritten only when its rendered text changes. | User request ("... sampling x/y (zz%) 3:21 left", then "adjust the clock speed to arrive at the most likely left time at the next poll"). The SDAPI ramp is verified linear in step cost, so the extrapolation is exact for uniform steps and self-correcting otherwise; anchoring at submission honestly includes the pre-sampling conditioning time (anchoring at the first nonzero poll would bias the rate high). The server's progress is **step-quantized** — recomputing per poll makes the countdown *rise* between steps (`elapsed` grows while `frac` is frozen; observed live): a sawtooth; and jumping to the re-derived base at each event would make it discontinuous. Interpolating from the displayed value to the forecast at the next flip removes both defects; with uniform steps the forecast is exact and the display simply ticks at 1 s/s. The upward glide is deliberate (user decision): a mid-generation slowdown must show as a slowly rising remaining time, not a frozen or snapping value. The 2 s / 5 % gate keeps the early estimate from being dominated by startup noise (it would otherwise visibly plummet on a TTY over the first seconds); the decode tail after 100 % has no progress signal to extrapolate. The suffix covers all batch images of the in-flight request (`frac` spans `job_count` jobs), staying consistent with the R9 prefix estimate; the line's own percentage stays per job. The server's `eta_relative` is ignored — always 0 on the installed build (verified live). |
-| D15 | Direct mode resolves models read-only from **lemond's model records**: one `GET {base-url}/api/v1/models` metadata query covering lemonade-supplied models (builtin HF specs) and user-installed models (absolute paths) alike; builtin specs are located in the HuggingFace cache by mirroring lemond's own lookup (`models--<org>--<repo>`, `refs/main` snapshot, cache-root candidates `$HF_HUB_CACHE`/`$HF_HOME/hub`/platform default/lemond's service cache). No rigen-side model config exists. Parsing is defensive; an unresolvable model ⇒ that model fails pre-flight (exit-4 semantics); multi-component entries are unsupported in v1. | User decision (no separate configuration). The models API is the one source that already knows both builtin and user models with their defaults — replicating lemond's builtin catalog in rigen would drift. lemond must be running for this metadata query (it normally is, as a service); generation still bypasses it entirely. |
-| D16 | The sd-server binary and its environment are **discovered from lemond's install**, replicating lemond's own launch recipe: flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` → `rocm-stable`), fallback probe `rocm-stable`/`vulkan`/`cpu`; `LD_LIBRARY_PATH` = dirs of `…/therock-wheels/*/runtime_paths.txt` + the binary dir; flags `--listen-port <port> -m <checkpoint>`. `--sd-server PATH` overrides the binary (testing/escape hatch). | Verified live: with that env the installed binary comes up on the 890M (gfx1150) at ~1.6 s/step vs ~10 s/step CPU fallback; user models carry absolute `checkpoint` paths (builtins get the HF-spec resolution of D15), so no path translation is needed. |
+| D20 | The progress poller is spawned in its **own session** (`start_new_session=True`), like the `sd-server` instance: a terminal Ctrl+C (SIGINT to the whole foreground process group) kills neither helper. | With the poller in rigen's process group, the first Ctrl+C killed it instantly (Python's default SIGINT disposition), silencing the sampling lines and the ETA suffix and freezing the preview file for the remainder of the in‑flight request — §12.5 used to call that output best-effort, which stopped being acceptable once the riview preview workflow (riview rev 1.11's PiP) made the live preview the point of `--preview`. The poller needs no SIGINT semantics of its own: its lifetime is parent-managed — `stop_poller` (SIGTERM→kill) at settle and in the abort cleanup's `finally`, plus the orphan guard (`os.getppid` change) for a parent killed outright. `start_new_session` beats installing `SIG_IGN` in the child: setsid happens before exec (no interpreter-startup race window), and the terminal's group signal simply cannot reach the child. |
+| D21 | A `checkpoints` role record starts sd-server **the way lemond itself does**: `-m <file>` when the record is a plain single-file checkpoint (a `checkpoint` string, or a `checkpoints` mapping containing only `main`); otherwise `--diffusion-model <main>` plus one flag per component role — `text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae` (canonical role order); no architecture flags (sd-server detects the model family from the weights). Unknown roles or unresolvable component files fail that model in pre-flight (exit-4 semantics). | Both record shapes are real: 7 sd-cpp models carry a plain `checkpoint` (a full checkpoint with embedded text encoder + VAE), 6 carry `checkpoints` roles (Z-Image-Turbo, Flux-2-Klein-4B/9B-GGUF, Qwen-Image-GGUF/2512-GGUF, Wan2.1-T2V-1.3B) whose `main` file is a **standalone diffusion model** — starting it with `-m` fails at startup (332 × `Conditioner model tensor … not in model metadata`, exit 1; reproduced). Verified live: `POST /v1/load` for Z-Image-Turbo and SD-1.5 with `/proc/<pid>/cmdline` captured — Z-Image-Turbo = `--listen-port … --diffusion-model … --llm … --vae …`, SD-1.5 = `--listen-port … -m …`; the exact arg set boots standalone to "listening" with nothing else; lemond's binary strings contain exactly `--diffusion-model`/`--llm`/`--t5xxl`/`--vae`. `t5xxl` → `--t5xxl` is inferred from the role name (Wan2.1 is not downloaded — unverified live). The GGUF split variants receive the same mapping — untested on the installed build. The role names come from lemond's own model-record schema (stable). |
+| D15 | Direct mode resolves models read-only from **lemond's model records**: one `GET {base-url}/api/v1/models` metadata query covering lemonade-supplied models (builtin HF specs) and user-installed models (absolute paths) alike; builtin specs are located in the HuggingFace cache by mirroring lemond's own lookup (`models--<org>--<repo>`, `refs/main` snapshot, cache-root candidates `$HF_HUB_CACHE`/`$HF_HOME/hub`/platform default/lemond's service cache). No rigen-side model config exists. Parsing is defensive; an unresolvable model ⇒ that model fails pre-flight (exit-4 semantics); role-mapped `checkpoints` records (multi-component sd-cpp models) resolve per role (D21, rev 1.6). | User decision (no separate configuration). The models API is the one source that already knows both builtin and user models with their defaults — replicating lemond's builtin catalog in rigen would drift. lemond must be running for this metadata query (it normally is, as a service); generation still bypasses it entirely. |
+| D16 | The sd-server binary and its environment are **discovered from lemond's install**, replicating lemond's own launch recipe: flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` → `rocm-stable`), fallback probe `rocm-stable`/`vulkan`/`cpu`; `LD_LIBRARY_PATH` = dirs of `…/therock-wheels/*/runtime_paths.txt` + the binary dir; flags `--listen-port <port>` plus the checkpoint role mapping (D21: `-m` for a single-file checkpoint, `--diffusion-model`/`--llm`/`--t5xxl`/`--vae` per role for `checkpoints` records). `--sd-server PATH` overrides the binary (testing/escape hatch). | Verified live: with that env the installed binary comes up on the 890M (gfx1150) at ~1.6 s/step vs ~10 s/step CPU fallback; user models carry absolute `checkpoint` paths (builtins get the HF-spec resolution of D15), so no path translation is needed. |
 | D17 | Direct mode reuses the existing exit codes (no new ones): infrastructure failures to start the server ⇒ **5** (fatal), unresolvable models and SDAPI errors ⇒ **4** semantics, everything else as in lemond mode. | Keeps the exit-code contract (spec §8) stable for scripts. |
 | D18 | `--list` enumerates via the models API (`GET {base-url}/api/v1/models?show_all=false`) instead of the `lemonade list` CLI; `--lemonade-cmd` is removed. | The CLI's `list` command is itself an HTTP client to that endpoint (`LemonadeClient::get_models` → `/api/v1/models?show_all=`), and its text table is just `std::setw` rendering of the API JSON — the display-width padding that forced rigen's fragile whitespace parser disappears with the indirection. One enumeration source for `--list` and direct-mode pre-flight, so names match by construction; `show_all=false` keeps the old Local-section semantics (downloaded only). |
 
@@ -604,8 +606,8 @@ Direct-mode cases (spec §11 cases 21–27): happy path and request mapping (§1
 model resolution (§12.2, against a mock `/api/v1/models` metadata payload served by
 `mock_lemond.py` — builtin entries with `org/repo:file` checkpoints resolved in an
 `HF_HOME` fixture cache, user entries with absolute paths, plus non-`sd-cpp` / not-
-downloaded / multi-component / unreachable-API failure cases); server lifecycle
-(`--listen-port` + `-m` argv, `LD_LIBRARY_PATH` contents, one instance per model with
+downloaded / unknown-role / unresolvable-component / unreachable-API failure cases); server lifecycle
+(`--listen-port` + role-mapped argv, `LD_LIBRARY_PATH` contents, one instance per model with
 `START`/`STOP` lifecycle lines, SIGTERM reaped, no orphans; missing binary ⇒ exit 5);
 sampling progress cadence (TTY vs pipe, `--quiet`, `--json` unchanged); preview
 overwrite-in-place and removal on settle/failure/abort; `--preview` without
@@ -658,10 +660,12 @@ gfx1150, 2026-12-03):
 1. Model records (D15): `GET {base-url}/api/v1/models` — the only lemond contact in
    direct mode (read-only metadata). Resolve each requested model (exact id, then with
    a leading `user.` stripped); require `recipe == "sd-cpp"`, `downloaded`, and an empty
-   `components` list. `checkpoint` is either an absolute path (user models — used
-   verbatim) or an HF spec `org/repo:file` (builtins — resolved below). Unresolvable
-   models are reported as failed for that model (exit-4 semantics) before anything
-   starts; an unreachable models API is fatal (exit 5).
+   `components` list. A record's checkpoints are either a plain `checkpoint` (absolute
+   path for user models — used verbatim; or an HF spec `org/repo:file` for builtins —
+   resolved below) or a role-mapped `checkpoints` dict (`main`, `text_encoder`, `t5xxl`,
+   `vae` — every role's value resolved exactly like a plain checkpoint; unknown roles
+   fail the model; D21). Unresolvable models are reported as failed for that model
+   (exit-4 semantics) before anything starts; an unreachable models API is fatal (exit 5).
 2. Builtin HF-spec resolution (mirroring lemond's `hf_cache`): split the spec at the
    last `:` into repo id and filename; cache dir `models--<org>--<repo>`; active
    snapshot from `<dir>/refs/main` (`snapshots/<rev>/<file>`), falling back to the
@@ -682,10 +686,15 @@ gfx1150, 2026-12-03):
 
 ### 12.3 Server lifecycle (model-major, D13)
 
-Per model, in `--model` order: `Popen([sd_server, "--listen-port", str(port), "-m",
-checkpoint], env=…, start_new_session=True)` — the server is deliberately **shielded**
-from the terminal's process group so a Ctrl+C cannot kill it out from under the R14
-graceful path (§12.5); rigen stops it explicitly on every exit path. Readiness: poll
+Per model, in `--model` order: `Popen([sd_server, "--listen-port", str(port), *argv_tail],
+env=…, start_new_session=True)` where `argv_tail` is the checkpoint role mapping (D21):
+`["-m", file]` for a single-file checkpoint, else `["--diffusion-model", main]` plus one
+flag per component role (`text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae`,
+canonical role order). The server is deliberately **shielded** from the terminal's process
+group so a Ctrl+C cannot kill it out from under the R14 graceful path (§12.5); rigen stops
+it explicitly on every exit path. Readiness: poll `GET /` until any HTTP status, 600 s cap,
+checking child liveness; failure ⇒ exit 5 (SIGTERM best-effort). After the model's last
+prompt: `SIGTERM` → `wait(timeout)` → `SIGKILL` fallback → reap.
 `GET /` until any HTTP status, 600 s cap, checking child liveness; failure ⇒ exit 5
 (SIGTERM best-effort). After the model's last prompt: `SIGTERM` → `wait(timeout)` →
 `SIGKILL` fallback → reap.
@@ -697,7 +706,7 @@ a still-running instance on error paths.
 
 - Request body per spec §6.9 (`urllib` POST; `--timeout` applies, 0 ⇒ no limit).
 - Poller: `Popen([sys.executable, os.path.abspath(argv[0]), "--_sd-poll", str(port),
-  preview1_or_dash, preview2_or_dash, label])`. `label` is the current `[x/y (z%) …]` prefix string,
+  preview_or_dash, label], start_new_session=True)` (D20). `label` is the current `[x/y (z%) …]` prefix string,
   recomputed by the parent per request — the poller stays stateless. The hidden flag is
   recognized by the parser but suppressed from `--help`; in poller mode `main()`
   dispatches straight to `poll_sdapi_progress()` and never runs the normal flow.
@@ -737,17 +746,23 @@ a still-running instance on error paths.
 
 ### 12.5 Signals & interrupts
 
-The poller stays in rigen's process group (a terminal Ctrl+C ends it with its default
-handler — its output is best-effort), while `sd-server` runs in its own session so the
-terminal signal cannot kill it out from under the graceful path. rigen's R14 handler
-still governs the outcome: graceful ⇒ let the in-flight POST finish (PEP 475), settle
-(§12.4), stop line + `--json` summary, exit 130; immediate abort (second Ctrl+C,
-`SystemExit`) ⇒ the `finally` cleanup stops the server (`SIGTERM`), so the in-flight
-generation dies with it, the preview is removed, exit 130. Because the installed build
-lacks an interrupt endpoint, an aborted generation is lost — acceptable for a CLI
-stop-gap, and in keeping with lemond mode's "discard the in-flight response" rule (there
-the backend wastes the work; here it is actually stopped). A terminal hangup (SIGHUP)
-is wired to the same cleanup (exit code 130, no message).
+Both helper processes run in their **own session** (`start_new_session=True`, D20): the
+`sd-server` (so the terminal signal cannot kill it out from under the graceful path) and,
+since rev 1.6, the poller (so the graceful wait keeps its live output — before this rev the
+poller sat in rigen's process group and died on the first Ctrl+C with its default handler,
+silencing progress/ETA and freezing the preview for the remainder of the request). rigen's
+R14 handler still governs the outcome: graceful ⇒ the interrupt message is printed and the
+poller **keeps running** — sampling lines, ETA suffix and preview writes at the usual
+cadence — until the in‑flight POST finishes (PEP 475), then settle (§12.4: poller stopped
+before the final files are written, preview unlinked), stop line + `--json` summary, exit
+130, no further requests; immediate abort (second Ctrl+C, `SystemExit`) ⇒ the `finally`
+cleanup stops the server (`SIGTERM`, so the in‑flight generation dies with it) **and the
+poller** (`stop_poller`), the preview is removed, exit 130. Because the installed build
+lacks an interrupt endpoint, an aborted generation is lost — acceptable for a CLI stop-gap,
+and in keeping with lemond mode's "discard the in‑flight response" rule (there the backend
+wastes the work; here it is actually stopped). A terminal hangup (SIGHUP) is wired to the
+same cleanup (exit code 130, no message); a parent killed outright leaves the poller to its
+orphan guard (the `os.getppid` check), which exits it by itself.
 
 ### 12.6 Forward compatibility (not implemented in v1)
 
@@ -787,5 +802,5 @@ likewise out of scope — `--start` is always explicit (D9). Temp-file+rename at
 a cross-model `--concurrency` flag are natural v2 follow-ups.
 
 Direct mode additionally defers (§12.6): the jobs-API transport upgrade for newer
-sd-server builds, running-job cancellation, multi-component recipes, and model switching
+sd-server builds, running-job cancellation, collection recipes (non-empty `components`), and model switching
 via `/sdapi/v1/options`.
