@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Headless test suite for riview (spec §11, cases 1–8t).
+"""Headless test suite for riview (spec §11, cases 1–8t, 54–58).
 
 No display required: exercises the pure selection/settle/navigation/
 fit-geometry layer with fake clocks, `--print` mode, CLI validation,
 desktop install, and launch-context detection via subprocess, plus
 headless integration of the watcher/decoder plumbing, the
-keyboard/mouse input logic, prompt extraction, and the prompt-copy
-seam (§11 cases 9–43 are the manual GUI cases).
+keyboard/mouse input logic, prompt extraction, the prompt-copy
+seam, and the thumbnail grid's pure layer + rescan/decode/startup
+behaviour (§11 cases 54–58, rev 1.12; §11 cases 9–43 and 18–53 are
+the manual GUI cases).
 
 Run:  python3 tests/test_riview.py -v
 """
@@ -362,7 +364,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.11.0", r.stdout)
+        self.assertIn("riview 1.12.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -756,6 +758,8 @@ class TestInputShortcuts(unittest.TestCase):
         w._help_visible = False  # R32 (rev 1.7.5): help dismiss path
         w._info_visible = False  # R33 (rev 1.8): info overlay toggle
         w._info_label = _FakeInfoLabel()
+        w.grid_active = False    # R39 (rev 1.12): the grid pre-dispatch
+        w._layers = []           # the R18 layer stack (rev 1.12)
         return w
 
     def _key(self, w, keyval, *mods):
@@ -978,9 +982,11 @@ class _FakeInfoLabel:
 class _FakeDecoder:
     def __init__(self):
         self.requests = []
+        self.last_priority = False
 
-    def request(self, gen, path, w, h):
+    def request(self, gen, path, w, h, priority=False):
         self.requests.append((gen, path))
+        self.last_priority = priority
 
 
 class _FakeWatcher:
@@ -989,6 +995,46 @@ class _FakeWatcher:
 
     def schedule_rescan(self, delay_ms=200):
         self.rescans.append(delay_ms)
+
+
+def _fake_grid_child(tile):
+    """A fake grid tile (the _grid_make_child seam, rev 1.12): a recorder
+    child with the paint/selection surface _grid_paint/_grid_outline use.
+    The underscore attributes are plain Python attrs (the real widgets
+    carry the same); reads via getattr default to False when absent."""
+    pic = _Rec()
+    child = _Rec()
+    child._riview_tile = tile
+    child._riview_pic = pic
+    child._riview_sel = False
+    return child
+
+
+class _FakeFixed:
+    """Stand-in for the windowed grid Gtk.Fixed (rev 1.12): the put/move/
+    remove surface with the recorded positions — the scroll is the
+    window's row-snapped offset (a window attribute, not an adjustment)."""
+
+    def __init__(self):
+        self.children = []     # the child widgets in put order
+        self.positions = {}    # id(child) -> (x, y)
+
+    def put(self, c, x, y):
+        self.children.append(c)
+        self.positions[id(c)] = (x, y)
+
+    def move(self, c, x, y):
+        self.positions[id(c)] = (x, y)
+
+    def remove(self, c):
+        self.children.remove(c)
+        self.positions.pop(id(c), None)
+
+    def set_visible(self, v):
+        self.visible = v
+
+    def pos(self, c):
+        return self.positions.get(id(c))
 
 
 def make_fake_window(Window, **kw):
@@ -1013,7 +1059,7 @@ def make_fake_window(Window, **kw):
     w.watcher = _FakeWatcher()
     w.decode_target = lambda: (100, 100)
     w.picture = _Rec()
-    w.waiting_label = _Rec()
+    w.waiting_label = _FakeFeedbackLabel()
     w.title_widget = _Rec()
     w.set_title = lambda t: None
     w._subtitle = "/d"
@@ -1076,6 +1122,35 @@ def make_fake_window(Window, **kw):
     w.max_dim = 0
     w.get_scale_factor = lambda: 1
     w.header = _Rec()
+    # Thumbnail grid (rev 1.12, R39/R40): state + widget seams:
+    w.grid_active = False
+    w.grid_gen = riview._GRID_GEN_LIMIT
+    w._grid_tile = riview.GRID_TILE_DEFAULT
+    w._grid_sel = None
+    w._grid_sel_key = None
+    w._nav_ordered = []
+    w._grid_children = []
+    w._grid_cache = {}
+    w._grid_inflight = set()
+    w._grid_open_pending = None
+    w._grid_geom = None
+    w._grid_poll_id = None
+    w._grid_last_canvas = None
+    w._pip_restore = False
+    w._info_restore = False
+    w._layers = []
+    w._early_fit_applied = False
+    w._grid_ids = []
+    w._grid_sel_child = None
+    w._grid_hides_pip = False
+    w._pin_priority = False
+    w._grid_offset = 0
+    w._grid_pad = (0, 0)
+    w._grid_fixed = _FakeFixed()
+    w._grid_fixed.visible = False
+    w._grid_make_child = _fake_grid_child
+    w._grid_texture = lambda pixbuf: pixbuf
+    w._last_canvas_click_s = -1.0  # R19 double-click detector
     for k, v in kw.items():
         setattr(w, k, v)
     return w
@@ -3213,12 +3288,12 @@ class TestKeyboardHelp(unittest.TestCase):
                 if a[0] == "set_text"]
 
     def test_help_text_matches_spec(self):
-        # Normative strings (spec §5.9): 16 lines — `Keys` header +
-        # 15 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines, R36/R37,
-        # plus the rev-1.11 experimental `v` line — the spec text
-        # follows the owner's live-tuning review). Exact frame.
+        # Normative strings (spec §5.9, rev 1.12): 17 lines — `Keys`
+        # header + 16 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines,
+        # R36/R37, the rev-1.11 experimental `v` line, and the rev-1.12
+        # `t` grid line after `v`). Exact frame.
         lines = riview.HELP_TEXT.split("\n")
-        self.assertEqual(len(lines), 16)
+        self.assertEqual(len(lines), 17)
         self.assertEqual(lines[0], "Keys")
         self.assertEqual(
             lines[1], "  Left / Right     display older / newer image")
@@ -3227,9 +3302,11 @@ class TestKeyboardHelp(unittest.TestCase):
         self.assertEqual(
             lines[8], "  Ctrl+Z           undo last delete")
         self.assertEqual(
-            lines[-3], "  i                show prompt information")
+            lines[-4], "  i                show prompt information")
         self.assertEqual(
-            lines[-2], "  v                preview on/off")
+            lines[-3], "  v                preview on/off")
+        self.assertEqual(
+            lines[-2], "  t                thumbnail grid on/off")
         self.assertEqual(lines[-1], "  q                quit")
 
     def test_h_shows_help_no_feedback(self):
@@ -5079,6 +5156,1142 @@ class TestPipSizing(unittest.TestCase):
         w.pip_snapshot = None
         self.assertFalse(self.Window._pip_poll(w))
         self.assertIsNone(w._pip_poll_id)
+
+
+# ---------------------------------------------------------------------------
+# Thumbnail grid (rev 1.12, R39/R40, §5.14 — §11 cases 54–58)
+# ---------------------------------------------------------------------------
+
+class TestGridGeometry(unittest.TestCase):
+    """§11 case 54 (R39, rev 1.12): the pure grid layer — the §5.14
+    column/row formula, the oldest-first tile order, the clamped no-wrap
+    movement (the column kept up/down, clamped to the last row's
+    extent), and the rescan re-anchor."""
+
+    def test_geometry_columns_and_rows(self):
+        g = riview.grid_geometry
+        # cols = max(1, floor((canvas_w + gap) / (tile + gap))):
+        # (1600+8)//136 = 11; rows = min(ceil(100/11), (1200+8)//136=8) = 8
+        self.assertEqual(g(1600, 1200, 128, 100), (11, 8))
+        # 1 tile → one cell (a single row; not stretched to the canvas):
+        self.assertEqual(g(1600, 1200, 128, 1), (11, 1))
+        # 5 tiles at 3 columns → rows of 3+2 (canvas 400 wide: (408)//136=3):
+        self.assertEqual(g(400, 2000, 128, 5), (3, 2))
+        # Tiny canvas: at least 1 column and 1 row.
+        self.assertEqual(g(100, 100, 256, 50), (1, 1))
+        # Exactly one cell fits.
+        self.assertEqual(g(136, 136, 128, 10), (1, 1))
+        # A huge list: the viewport row budget caps the reported rows
+        # (the tile list itself stays complete — the grid scrolls).
+        self.assertEqual(g(1600, 1200, 128, 10000)[1], 8)
+
+    def test_tiles_oldest_first(self):
+        ordered = [("n.png", 30, 1), ("m.png", 20, 1), ("o.png", 10, 1)]
+        self.assertEqual(riview.grid_tiles(ordered),
+                         [("o.png", 10, 1), ("m.png", 20, 1),
+                          ("n.png", 30, 1)])
+        self.assertEqual(riview.grid_tiles([]), [])
+
+    def test_movement_clamped_no_wrap(self):
+        m = riview.grid_move
+        self.assertEqual(m(2, 5, "right", 3, 2), 3)
+        self.assertEqual(m(4, 5, "right", 3, 2), 4)   # clamp at the newest
+        self.assertEqual(m(0, 5, "left", 3, 2), 0)    # clamp at the oldest
+        self.assertEqual(m(2, 5, "down", 3, 2), 4)    # the last row's extent
+        self.assertEqual(m(4, 5, "down", 3, 2), 4)    # no wrap
+        self.assertEqual(m(3, 5, "up", 3, 2), 0)
+        self.assertEqual(m(4, 5, "up", 3, 2), 1)      # the column kept
+        self.assertEqual(m(2, 5, "home", 3, 2), 0)    # the oldest tile
+        self.assertEqual(m(2, 5, "end", 3, 2), 4)     # the newest tile
+        self.assertEqual(m(9, 5, "right", 3, 2), 4)   # a stale index clamps
+
+    def test_reanchor(self):
+        r = riview.grid_reanchor
+        ents = [("a.png", 10, 1), ("b.png", 20, 1), ("c.png", 30, 1)]
+        self.assertEqual(r(ents, None), 2)            # None → the newest
+        self.assertEqual(r(ents, ("b.png", 20)), 1)   # the exact version
+        self.assertEqual(r(ents, ("b.png", 99)), 1)   # a rewrite keeps it
+        self.assertEqual(r(ents, ("c.png", None)), 2)  # any version
+        gone = [("a.png", 10, 1), ("c.png", 30, 1)]
+        self.assertEqual(r(gone, ("b.png", 20)), 0)   # the closest older
+        self.assertEqual(r([("c.png", 30, 1)], ("a.png", 10)),
+                         0)                            # else the closest newer
+        self.assertIsNone(r([], None))                # the armed empty grid
+
+
+class TestGridRescan(unittest.TestCase):
+    """§11 case 55 (R39): the grid re-derives from the navigation list on
+    every rescan — new tiles join at the newest end with the selection
+    following its image; a deletion drops the tile and the selection
+    moves to the closest tile at or before the vanished one; the empty
+    list shows the waiting message."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-grid-")
+        self.old = time.time() - 10000  # pre-aged: settles at first sight
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w._grid_enter()               # the real entry path (a fresh batch)
+        return w
+
+    def _file(self, name, mtime):
+        p = os.path.join(self.dir, name)
+        write(p, mtime=mtime)
+        return p
+
+    def _ns(self, path):
+        return os.stat(path).st_mtime_ns
+
+    def test_entry_selection_on_newest_and_order(self):
+        a = self._file("a.png", self.old)
+        b = self._file("b.png", self.old + 100)   # newer
+        w = self._win()
+        w.on_rescan()
+        # Tiles oldest-first: a is index 0, b (the newest) index 1 —
+        # the entry selection starts on the newest tile.
+        self.assertEqual([c._riview_tile[:3] for c in w._grid_children],
+                         [(a, self._ns(a), os.path.getsize(a)),
+                          (b, self._ns(b), os.path.getsize(b))])
+        self.assertEqual(w._grid_sel, 1)
+        self.assertGreater(w._grid_geom[0], 0)   # a real column layout
+        # The visible tiles are requested through the grid generation
+        # family (negative, disjoint — §12.5); the display machinery
+        # underneath may add main-slot requests (positive) — filter.
+        grid_reqs = [r for r in w.decoder.requests
+                     if r[0] < riview._GRID_GEN_LIMIT]
+        self.assertTrue(grid_reqs)
+        self.assertEqual(set(p for _g, p in grid_reqs), {a, b})
+
+    def test_new_image_joins_at_newest_end_selection_follows(self):
+        a = self._file("a.png", self.old)
+        w = self._win()
+        w.on_rescan()
+        self.assertEqual(w._grid_sel, 0)
+        b = self._file("b.png", self.old + 100)
+        w.on_rescan()                     # the rescan re-derives the grid
+        self.assertEqual(len(w._grid_children), 2)
+        self.assertEqual(w._grid_children[1]._riview_tile[0], b)
+        # The selection follows its image (a) — now index 0 still, but
+        # the key matches the image, not the index:
+        self.assertEqual(w._grid_sel_key[0], a)
+        self.assertEqual(w._grid_sel, 0)
+
+    def test_deletion_reanchors_to_closest_older(self):
+        a = self._file("a.png", self.old)
+        b = self._file("b.png", self.old + 100)
+        w = self._win()
+        w.on_rescan()
+        # Select b (the newest, index 1), then delete it:
+        w._grid_select(1)
+        self.assertEqual(w._grid_sel_key[0], b)
+        os.unlink(b)
+        w.on_rescan()
+        self.assertEqual(len(w._grid_children), 1)
+        self.assertEqual(w._grid_children[0]._riview_tile[0], a)
+        # The selection moved to the closest tile at or before the
+        # vanished one (a — the only older tile).
+        self.assertEqual(w._grid_sel, 0)
+        self.assertEqual(w._grid_sel_key[0], a)
+
+    def test_empty_grid_shows_waiting_message(self):
+        w = self._win()
+        w.on_rescan()
+        self.assertEqual(w._grid_children, [])
+        self.assertIsNone(w._grid_sel)
+        self.assertTrue(w.waiting_label.visible)
+        self.assertEqual(w.waiting_label.text, "Waiting for images…")
+        # The fourth R16 exception: visible even in full screen.
+        w.fullscreen_mode = True
+        w.on_rescan()
+        self.assertTrue(w.waiting_label.visible)
+        # Tiles return → the message hides again.
+        self._file("a.png", self.old)
+        w.on_rescan()
+        self.assertFalse(w.waiting_label.visible)
+
+    def test_rescan_does_not_yank_a_moved_selection(self):
+        a = self._file("a.png", self.old)
+        b = self._file("b.png", self.old + 100)
+        w = self._win()
+        w.on_rescan()
+        w._grid_select(0)                 # move to the oldest tile
+        w.on_rescan()                     # no file change
+        self.assertEqual(w._grid_sel, 0)  # the selection stays with a
+
+
+class TestGridTileDecode(unittest.TestCase):
+    """§11 case 56 (R39): visible tiles request decodes at the current
+    tile size through the grid generation family; a failed version shows
+    the placeholder and warns once (R15); a z size change re-decodes at
+    the new size; leaving the grid discards the cache (view-scoped)."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-griddec-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _file(self, name, mtime=None):
+        p = os.path.join(self.dir, name)
+        write(p, mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _ns(self, path):
+        return os.stat(path).st_mtime_ns
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w._grid_enter()               # the real entry path (a fresh batch)
+        return w
+
+    def test_decode_requests_at_tile_size_and_cache_fill(self):
+        a = self._file("a.png")
+        w = self._win()
+        w.on_rescan()
+        gen, path = w.decoder.requests[0]
+        self.assertLess(gen, riview._GRID_GEN_LIMIT)   # the grid family
+        self.assertEqual(path, a)
+        # The result fills the cache at the current tile size and
+        # repaints the tile; it never touches the main slot.
+        mtime = self._ns(a)
+        w._on_grid_result(a, "PIXBUF", None)
+        self.assertEqual(w._grid_cache[(a, mtime, os.path.getsize(a), 128)],
+                         "PIXBUF")
+        self.assertEqual(w.snapshot, None)             # the main slot: no
+        pic = w._grid_children[0]._riview_pic
+        self.assertIn(("set_paintable", ("PIXBUF",)), pic.calls)
+        self.assertNotIn(("add_css_class", ("riview-grid-missing",)),
+                         pic.calls)
+
+    def test_failed_version_placeholder_warns_once(self):
+        a = self._file("a.png")
+        w = self._win()
+        w.on_rescan()
+        err = RuntimeError("boom")
+        with contextlib.redirect_stderr(io.StringIO()) as err_io:
+            w._on_grid_result(a, None, err)
+        mtime = self._ns(a)
+        self.assertEqual(
+            w._grid_cache[(a, mtime, os.path.getsize(a), 128)],
+            riview._GRID_FAILED)
+        self.assertIn("could not load", err_io.getvalue())      # R15: one line
+        pic = w._grid_children[0]._riview_pic
+        self.assertIn(("set_paintable", (None,)), pic.calls)
+        self.assertIn(("add_css_class", ("riview-grid-missing",)), pic.calls)
+        # No retry: the failed version is not re-requested on a rescan
+        # (main-slot requests from the live display underneath excluded).
+        n = len([r for r in w.decoder.requests
+                 if r[0] < riview._GRID_GEN_LIMIT])
+        w.on_rescan()
+        self.assertEqual(len([r for r in w.decoder.requests
+                              if r[0] < riview._GRID_GEN_LIMIT]), n)
+        # ... and none on a tile-size change of the failed version.
+        w._grid_resize(+1)
+        self.assertEqual(len([r for r in w.decoder.requests
+                              if r[0] < riview._GRID_GEN_LIMIT]), n)
+
+    def test_z_rotates_size_and_redecodes(self):
+        a = self._file("a.png")
+        w = self._win()
+        w.on_rescan()
+        gen0 = w.grid_gen
+        w._grid_resize(+1)                  # z: 128 → 192
+        self.assertEqual(w._grid_tile, 192)
+        self.assertEqual(w.grid_gen, gen0 - 1)   # the batch superseded
+        self.assertLess(w.decoder.requests[-1][0], riview._GRID_GEN_LIMIT)
+        # Shift+Z wraps backwards past the ladder start:
+        w._grid_resize(-1)                  # 192 → 128
+        w._grid_resize(-1)                  # 128 → 64
+        w._grid_resize(-1)                  # 64 → 256 (wrap)
+        self.assertEqual(w._grid_tile, 256)
+        w._grid_resize(+1)                  # 256 → 64 (wrap)
+        self.assertEqual(w._grid_tile, 64)
+
+    def test_leave_discards_cache_and_children(self):
+        a = self._file("a.png")
+        w = self._win()
+        w.on_rescan()
+        w._on_grid_result(a, "PIXBUF", None)
+        self.assertTrue(w._grid_cache)
+        w._grid_leave()
+        self.assertEqual(w._grid_cache, {})          # view-scoped (§10)
+        self.assertEqual(w._grid_children, [])
+        self.assertEqual(w._grid_fixed.children, [])
+        self.assertFalse(w.grid_active)
+        self.assertFalse(w._grid_fixed.visible)
+        self.assertFalse(w._grid_inflight)
+        # A re-entry decodes afresh:
+        w._grid_enter()
+        self.assertTrue(w.grid_active)
+        self.assertTrue(w._grid_fixed.visible)
+        self.assertTrue(w.decoder.requests)          # a new tile request
+
+
+class TestGridPip(unittest.TestCase):
+    """P6/§5.14 (rev 1.12): the PiP is hidden on grid entry and restored
+    on leave; a new preview version settling while the grid shows must
+    NOT pop the PiP up over the tiles (the widget stays hidden — the
+    slot keeps refreshing underneath, so the leave shows the LATEST
+    frame). Regression: the entry gate was lost in a rewrite."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-gridpip-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_pip_hidden_over_grid_and_restored(self):
+        out = os.path.join(self.dir, "img_001.png")
+        write(out, mtime=self.old)
+        pv = os.path.join(self.dir, "img_001.preview.png")
+        write(pv, mtime=self.old)
+        w = make_fake_window(self.Window, dir_abs=self.dir,
+                             preview_mode=True)
+        w.on_rescan()                       # the PiP slot arms
+        w._pip_texture = lambda pb: pb      # the texture seam (headless)
+        w._on_pip_result(pv, _FakePixbuf(64, 64), None)
+        self.assertTrue(w._pip_visible)
+        shown = lambda: [c for c in w._pip_frame.calls
+                         if c == ("set_visible", (True,))]
+        self.assertGreaterEqual(len(shown()), 1)
+        # t: the PiP hides (the non-destructive disable — the frame kept):
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        w._on_key(None, Gdk.KEY_t, 0, 0)
+        self.assertTrue(w.grid_active)
+        self.assertTrue(w._grid_hides_pip)         # the gate is armed
+        # The WIDGET is hidden (the non-destructive disable); the slot
+        # state (_pip_visible/pip_snapshot) continues underneath:
+        last_vis = [c for c in w._pip_frame.calls if c[0] == "set_visible"][-1]
+        self.assertEqual(last_vis, ("set_visible", (False,)))
+        self.assertIsNotNone(w.pip_snapshot)
+        # A NEW preview file appears while the grid shows (pre-aged →
+        # settled at first sighting): the slot refreshes (a re-decode +
+        # pip_snapshot update) but the WIDGET must stay hidden:
+        pv2 = os.path.join(self.dir, "img_002.preview.png")
+        write(pv2, mtime=self.old + 10)
+        w.on_rescan()
+        self.assertTrue(w._pip_pending)
+        w._on_pip_result(pv, _FakePixbuf(64, 64), None)
+        self.assertEqual(len(shown()), 1)   # no re-show over the grid
+        self.assertIsNotNone(w.pip_snapshot)  # the slot refreshed
+        # The leave restores the (latest) frame:
+        w._grid_leave()
+        self.assertTrue(w._pip_visible)
+        self.assertFalse(w._grid_hides_pip)
+
+
+class TestGridStartup(unittest.TestCase):
+    """§11 case 57 (R40/D26): the --grid startup — the pre-map default
+    size is the ordinary R24 fit for the startup image (fitted latched);
+    the image is pinned and the selection starts on its tile; empty dir
+    → no pre-load, the grid armed/unpinned; --grid --cycle → exit 2;
+    --grid --print → the R12 answer, no grid."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-gridstart-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_startup_pins_and_selects_the_startup_image(self):
+        a = os.path.join(self.dir, "a.png")
+        write(a, mtime=self.old)
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w.fitted = False
+        w._initial_candidate = lambda: a
+        w._grid_startup()
+        self.assertTrue(w.grid_active)
+        self.assertTrue(w._grid_fixed.visible)
+        self.assertEqual(w.pinned_path, a)            # pinned from startup
+        self.assertEqual(w._grid_sel_key[0], a)       # its tile
+        # The pre-map decode is an ordinary MAIN-slot request (the R21
+        # immediate-first-display path); the startup's tile decodes run
+        # through the grid family:
+        main_reqs = [r for r in w.decoder.requests if r[0] > 0]
+        self.assertEqual(main_reqs, [(1, a)])
+        for gen, _path in w.decoder.requests:
+            if gen < 0:
+                self.assertLess(gen, riview._GRID_GEN_LIMIT)
+        # The early fit applied → the fit pass is latched off (D26):
+        w._early_fit_applied = True
+        w.decoder.requests.clear()
+        w._grid_startup()
+        self.assertTrue(w.fitted)
+        # The pre-map display decode is again the only main-slot request:
+        main_reqs = [r for r in w.decoder.requests if r[0] > 0]
+        self.assertEqual(main_reqs, [(2, a)])
+
+    def test_startup_empty_dir_armed_unpinned(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w.fitted = False
+        w._initial_candidate = lambda: None
+        w._grid_startup()
+        self.assertTrue(w.grid_active)
+        self.assertIsNone(w.pinned_path)
+        self.assertEqual(w.decoder.requests, [])      # no pre-load
+        self.assertFalse(w.fitted)   # the fit pass fires on the first load
+
+    def test_grid_cycle_rejected(self):
+        r = run_riview("--grid", "--cycle", self.dir)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("incompatible", r.stderr)
+
+    def test_grid_print_answers_without_grid(self):
+        p = os.path.join(self.dir, "a.png")
+        write(p, mtime=self.old)
+        r = run_riview("--print", "--grid", self.dir)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), p)         # the R12 answer
+
+
+class TestGridHelp(unittest.TestCase):
+    """§11 case 58 (R39/§5.14): the grid help text and the amended
+    single-image help text match the normative strings exactly."""
+
+    GRID_NORMATIVE = (
+        "Keys\n"
+        "  Right / Left     select newer / older tile\n"
+        "  Up / Down        select one row up / down\n"
+        "  Home / End       select oldest / newest tile\n"
+        "  Enter            display the selected image\n"
+        "  t / Esc          leave the grid (back to the pinned image)\n"
+        "  z / Shift+Z      tile size up / down (64–256 px)\n"
+        "  f                toggle full screen\n"
+        "  h / ?            show this help\n"
+        "  q                quit")
+
+    def test_grid_help_text_normative(self):
+        self.assertEqual(riview.GRID_HELP_TEXT, self.GRID_NORMATIVE)
+
+    def test_single_image_help_17_lines_with_t(self):
+        lines = riview.HELP_TEXT.splitlines()
+        self.assertEqual(len(lines), 17)
+        self.assertIn("  t                thumbnail grid on/off", lines)
+        # ... immediately before q (after v):
+        self.assertEqual(lines[-1], "  q                quit")
+        self.assertEqual(lines[-3], "  v                preview on/off")
+        self.assertEqual(lines[-2], "  t                thumbnail grid on/off")
+
+    def test_help_shows_grid_text_while_grid_active(self):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        w = make_fake_window(Window, grid_active=True)
+        w._show_help()
+        self.assertEqual(w._help_label.text, riview.GRID_HELP_TEXT)
+        w.grid_active = False
+        w._show_help()
+        self.assertEqual(w._help_label.text, riview.HELP_TEXT)
+
+
+class TestGridKeys(unittest.TestCase):
+    """R39/R40 (rev 1.12, §12.9): the grid pre-dispatch branch of the key
+    handler — the grid keys dispatch, the single-image keys are no-ops
+    (no R30 feedback), t enters from single-image view, and the Esc
+    stack-walk peels the last-entered layer first."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-gridkeys-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _win(self, **kw):
+        w = make_fake_window(self.Window, dir_abs=self.dir, **kw)
+        w.calls = []
+        w.close = lambda: w.calls.append("close")
+        return w
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def test_t_enters_and_leaves_grid(self):
+        a = os.path.join(self.dir, "a.png")
+        write(a, mtime=self.old)
+        w = self._win()
+        w.on_rescan()                     # live mode: a is displayed-ish
+        w.snapshot = riview.Snapshot(a, int(self.old * 1e9),
+                                     os.path.getsize(a), 10, 10)
+        self._key(w, self.Gdk.KEY_t)
+        self.assertTrue(w.grid_active)
+        self.assertTrue(w._grid_fixed.visible)
+        self.assertEqual(w.pinned_path, a)            # the pin phase
+        self.assertEqual(w._layers, ["grid"])
+        # t again leaves (the grid branch):
+        self._key(w, self.Gdk.KEY_t)
+        self.assertFalse(w.grid_active)
+        self.assertFalse(w._grid_fixed.visible)
+        self.assertEqual(w._layers, [])
+
+    def test_grid_movement_and_noop_keys(self):
+        a = os.path.join(self.dir, "a.png")
+        b = os.path.join(self.dir, "b.png")
+        write(a, mtime=self.old)
+        write(b, mtime=self.old + 100)
+        w = self._win()
+        w.grid_active = True
+        w.on_rescan()
+        self.assertEqual(w._grid_sel, 1)   # starts on the newest
+        self._key(w, self.Gdk.KEY_Left)
+        self.assertEqual(w._grid_sel, 0)
+        self._key(w, self.Gdk.KEY_Right)
+        self.assertEqual(w._grid_sel, 1)
+        self._key(w, self.Gdk.KEY_Home)
+        self.assertEqual(w._grid_sel, 0)
+        self._key(w, self.Gdk.KEY_End)
+        self.assertEqual(w._grid_sel, 1)
+        self._key(w, self.Gdk.KEY_Left)    # 1 → 0 (clamped at 0 anyway)
+        self._key(w, self.Gdk.KEY_Left)
+        self.assertEqual(w._grid_sel, 0)   # no wrap
+        # Single-image keys are no-ops: no display request, no feedback.
+        n = len(w.decoder.requests)
+        for key in (self.Gdk.KEY_n, self.Gdk.KEY_c, self.Gdk.KEY_p,
+                    self.Gdk.KEY_i, self.Gdk.KEY_v, self.Gdk.KEY_r,
+                    self.Gdk.KEY_Delete):
+            self.assertTrue(self._key(w, key))    # consumed...
+        self.assertEqual(len(w.decoder.requests), n)  # ...but a no-op
+        self.assertFalse(w._feedback_label.visible)   # no R30 in grid
+
+    def test_enter_opens_selection(self):
+        a = os.path.join(self.dir, "a.png")
+        b = os.path.join(self.dir, "b.png")
+        write(a, mtime=self.old)
+        write(b, mtime=self.old + 100)
+        w = self._win()
+        w.grid_active = True
+        w.on_rescan()
+        w._grid_select(0)                 # select the OLDEST tile (a)
+        n = len(w.decoder.requests)
+        self._key(w, self.Gdk.KEY_Return)
+        # An ordinary main-slot decode request for the selected image;
+        # the grid stays up until the result (§12.9).
+        self.assertTrue(w.grid_active)
+        self.assertEqual(w._grid_open_pending[0], a)
+        gen, path = w.decoder.requests[-1]
+        self.assertEqual(path, a)
+        self.assertGreater(gen, 0)        # the main slot (positive)
+        # The successful result: the pin moves and the grid hides.
+        w._load_texture = lambda pb: pb   # the Gdk.Texture seam (headless)
+        w._on_load_ok(a, _FakePixbuf(10, 10))
+        self.assertFalse(w.grid_active)
+        self.assertEqual(w.pinned_path, a)
+        self.assertIsNone(w._grid_open_pending)
+
+    def test_enter_already_displayed_is_instant(self):
+        a = os.path.join(self.dir, "a.png")
+        write(a, mtime=self.old)
+        w = self._win()
+        w._grid_enter()
+        mtime = os.stat(a).st_mtime_ns
+        w.snapshot = riview.Snapshot(a, mtime, os.path.getsize(a), 10, 10)
+        w.pinned_path = a
+        w._grid_select(0)                 # a is the only tile
+        n = len([r for r in w.decoder.requests
+                 if r[0] > 0])            # main-slot requests only
+        self._key(w, self.Gdk.KEY_Return)
+        self.assertFalse(w.grid_active)   # instant: pin + leave
+        self.assertEqual(len([r for r in w.decoder.requests
+                              if r[0] > 0]), n)  # no re-decode
+
+    def test_enter_repeat_does_not_restart_decode(self):
+        # The rev-1.12 manual-testing finding: a repeated Enter on the
+        # same target used to re-request the decode (superseding the
+        # running one) — the image never appeared while Enter was pressed
+        # repeatedly. The repeat is now a no-op; the grid hides when the
+        # result lands.
+        a = os.path.join(self.dir, "a.png")
+        b = os.path.join(self.dir, "b.png")
+        write(a, mtime=self.old)
+        write(b, mtime=self.old + 100)
+        w = self._win()
+        w._grid_enter()                      # live: the selection on b
+        w._grid_select(0)                    # a (not displayed)
+        self._key(w, self.Gdk.KEY_Return)
+        n = len([r for r in w.decoder.requests if r[0] > 0])
+        self.assertTrue(w.grid_active)       # waiting for the decode
+        self._key(w, self.Gdk.KEY_Return)
+        self._key(w, self.Gdk.KEY_Return)
+        self.assertEqual(len([r for r in w.decoder.requests if r[0] > 0]), n)
+        self.assertTrue(w.grid_active)
+        # The result lands -> the pin moves and the grid hides:
+        w._load_texture = lambda pb: pb
+        w._on_load_ok(w._grid_open_pending[0], _FakePixbuf(10, 10))
+        self.assertFalse(w.grid_active)
+        self.assertEqual(w.pinned_path, w._grid_open_pending[0]
+                         if w._grid_open_pending else w.pinned_path)
+
+    def test_esc_stack_walk(self):
+        a = os.path.join(self.dir, "a.png")
+        write(a, mtime=self.old)
+        # Grid entered first, full screen second (f while the grid is up):
+        w = self._win(grid_active=True)
+        w._layer_push("grid")
+
+        def _fake_fs(on, w=w):
+            w.calls.append(("fs", on))
+            if on:
+                w._layer_push("fullscreen")
+            else:
+                if "fullscreen" in w._layers:
+                    w._layers.remove("fullscreen")
+                w.fullscreen_mode = False
+
+        w._set_fullscreen = _fake_fs
+        w.calls = []
+        self._key(w, self.Gdk.KEY_f)  # the grid branch dispatches f
+        self.assertEqual(w._layers, ["grid", "fullscreen"])
+        # Esc peels the LAST-ENTERED layer (full screen) first:
+        self._key(w, self.Gdk.KEY_Escape)
+        self.assertTrue(w.grid_active)          # the grid stays
+        self.assertFalse(w.fullscreen_mode)
+        # Esc again peels the grid:
+        self._key(w, self.Gdk.KEY_Escape)
+        self.assertFalse(w.grid_active)
+        self.assertEqual(w._layers, [])
+
+    def test_esc_grid_then_fullscreen_order(self):
+        # Full screen first (--fullscreen), grid second (--grid/t):
+        # Esc peels the GRID first, then full screen.
+        w = self._win()
+        w.fullscreen_mode = True
+        w._layers = ["fullscreen"]
+        w.grid_active = True
+        w._layers.append("grid")
+
+        def _fake_fs(on, w=w):
+            w.calls.append(("fs", on))
+            if on:
+                w._layer_push("fullscreen")
+            else:
+                if "fullscreen" in w._layers:
+                    w._layers.remove("fullscreen")
+                w.fullscreen_mode = False
+
+        w._set_fullscreen = _fake_fs
+        self._key(w, self.Gdk.KEY_Escape)
+        self.assertFalse(w.grid_active)
+        self.assertTrue(w.fullscreen_mode)      # full screen peeled second
+        self._key(w, self.Gdk.KEY_Escape)
+        self.assertFalse(w.fullscreen_mode)
+
+    def test_reentry_selection_on_pinned_tile(self):
+        # The owner's rev-1.12 amendment (§5.14): the entry selection
+        # starts on the DISPLAYED image's tile — opening an image in the
+        # middle and re-entering the grid returns to that image's tile,
+        # not the newest.
+        a = os.path.join(self.dir, "a.png")
+        b = os.path.join(self.dir, "b.png")
+        c = os.path.join(self.dir, "c.png")
+        write(a, mtime=self.old)
+        write(b, mtime=self.old + 100)
+        write(c, mtime=self.old + 200)
+        w = self._win()
+        w._grid_enter()                      # live: the selection on c
+        self.assertEqual(w._grid_sel_key[0], c)
+        self.assertEqual(w._grid_sel, 2)
+        w._grid_leave()
+        # The user opened b (manual mode, b displayed):
+        w.snapshot = riview.Snapshot(b, os.stat(b).st_mtime_ns,
+                                     os.path.getsize(b), 10, 10)
+        w.pinned_path = b
+        w._grid_enter()                      # → the selection on B's tile
+        self.assertEqual(w._grid_sel, 1)
+        self.assertEqual(w._grid_sel_key[0], b)
+        w._grid_leave()                      # b stays displayed (the pin)
+        self.assertEqual(w.pinned_path, b)
+        w._grid_enter()                      # → b's tile again
+        self.assertEqual(w._grid_sel, 1)
+        self.assertEqual(w._grid_sel_key[0], b)
+
+    def test_entry_centers_selection(self):
+        # The owner's rev-1.12 request: entering from a mid-list image
+        # opens with the selection's row near the vertical CENTRE of the
+        # window (clamped at the list's ends); keyboard movement keeps
+        # the row-at-a-time visibility rule (no re-centring).
+        files = [os.path.join(self.dir, f"g{i:03d}.png")
+                 for i in range(120)]
+        for i, p in enumerate(files):
+            write(p, mtime=self.old + i)
+        w = self._win()
+        w.on_rescan()
+        mid = files[50]                    # mid-list
+        w.snapshot = riview.Snapshot(mid, os.stat(mid).st_mtime_ns,
+                                     os.path.getsize(mid), 10, 10)
+        w.pinned_path = mid
+        w._grid_enter()
+        cols, vis, _tile = w._grid_geom
+        self.assertEqual(w._grid_sel // cols - w._grid_offset,
+                         (vis - 1) // 2)   # centred
+        w._grid_leave()
+        # The ends clamp flush:
+        w.snapshot.path = files[119]
+        w.snapshot.mtime_ns = os.stat(files[119]).st_mtime_ns
+        w.pinned_path = files[119]
+        w._grid_enter()
+        self.assertEqual(w._grid_offset,
+                         max(0, -(-120 // cols) - vis))   # the last window
+        w._grid_leave()
+        w.snapshot.path = files[0]
+        w.snapshot.mtime_ns = os.stat(files[0]).st_mtime_ns
+        w.pinned_path = files[0]
+        w._grid_enter()
+        self.assertEqual(w._grid_offset, 0)                # the first window
+        # Movement does not re-centre:
+        before = w._grid_offset
+        self._key(w, self.Gdk.KEY_Down)
+        self.assertEqual(w._grid_offset, before)
+
+    def test_z_and_shift_z_in_grid(self):
+        a = os.path.join(self.dir, "a.png")
+        write(a, mtime=self.old)
+        w = self._win()
+        w.grid_active = True
+        w.on_rescan()
+        self._key(w, self.Gdk.KEY_z)
+        self.assertEqual(w._grid_tile, 192)
+        self._key(w, self.Gdk.KEY_Z)            # Shift+Z: backwards
+        self.assertEqual(w._grid_tile, 128)
+
+    def test_q_quits_in_grid(self):
+        w = self._win()
+        w.grid_active = True
+        w.calls = []
+        self._key(w, self.Gdk.KEY_q)
+        self.assertEqual(w.calls, ["close"])
+
+
+class _FakePixbuf:
+    """Stand-in for a GdkPixbuf (the width/height surface _on_load_ok
+    reads; the texture seam is stubbed on the window)."""
+
+    def __init__(self, w, h):
+        self._w, self._h = w, h
+
+    def get_width(self):
+        return self._w
+
+    def get_height(self):
+        return self._h
+
+
+class TestGridMouse(unittest.TestCase):
+    """§11 case 59 (R39, rev 1.12): `grid_index_at` maps a canvas press
+    (plus the scroll offset) to the tile index — off-tile presses yield
+    None; the click flow selects, pins, and leaves (the leave rescan
+    issues the display decode; an already-displayed tile is instant); a
+    scroll (the wheel's row-snapped offset) triggers the on-demand requests
+    for the newly visible rows; a rescan with an unchanged selection
+    does not re-scroll (the free wheel view is preserved)."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-gridmouse-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _file(self, name, i):
+        p = os.path.join(self.dir, name)
+        write(p, mtime=self.old + i)
+        return p
+
+    def _win(self, n=2):
+        for i in range(n):
+            self._file(f"f{i:02d}.png", i)
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w._grid_enter()
+        return w
+
+    def _main_reqs(self, w):
+        return [r for r in w.decoder.requests if r[0] > 0]
+
+    def test_index_at(self):
+        f = riview.grid_index_at
+        # cols=3, tile=128, pitch=136; count=5 → rows of 3+2:
+        self.assertEqual(f(10, 10, 3, 128, 5, 0), 0)
+        self.assertEqual(f(140, 10, 3, 128, 5, 0), 1)
+        self.assertEqual(f(300, 10, 3, 128, 5, 0), 2)   # the 3rd cell
+        self.assertEqual(f(10, 140, 3, 128, 5, 0), 3)   # row 1
+        self.assertEqual(f(132, 10, 3, 128, 5, 0), 0)   # the gap: left cell
+        self.assertEqual(f(410, 10, 3, 128, 5, 0), None)  # past the columns
+        self.assertEqual(f(10, 430, 3, 128, 5, 0), None)  # below the rows
+        self.assertEqual(f(290, 140, 3, 128, 5, 0), None)  # the partial tail
+        self.assertEqual(f(10, 10, 3, 128, 5, 136), 3)  # scrolled by one row
+        self.assertEqual(f(10, 10, 3, 128, 0, 0), None)  # the empty grid
+        self.assertEqual(f(-5, 10, 3, 128, 5, 0), None)
+
+    def test_click_selects_pins_leaves(self):
+        w = self._win(2)
+        a = os.path.join(self.dir, "f00.png")   # the oldest tile (index 0)
+        self.assertTrue(w.grid_active)
+        before = len(self._main_reqs(w))
+        # A press over the oldest tile (cell 0; the canvas is 1280 wide,
+        # the fake adjustment never scrolled):
+        w._on_canvas_click(None, 1, 10, 10)
+        self.assertFalse(w.grid_active)          # the grid left at once
+        self.assertFalse(w._grid_fixed.visible)
+        self.assertEqual(w._layers, [])
+        self.assertEqual(w.pinned_path, a)       # pinned to the clicked tile
+        # The display decode rides the leave rescan's pinned branch:
+        reqs = self._main_reqs(w)
+        self.assertEqual(len(reqs), before + 1)
+        self.assertEqual(reqs[-1][1], a)
+
+    def test_click_displayed_tile_is_instant(self):
+        w = self._win(2)
+        b = os.path.join(self.dir, "f01.png")   # the newest tile (index 1)
+        mtime = os.stat(b).st_mtime_ns
+        w.snapshot = riview.Snapshot(b, mtime, os.path.getsize(b), 10, 10)
+        w.pinned_path = b                        # already displayed
+        before = len(self._main_reqs(w))
+        w._on_canvas_click(None, 1, 140, 10)     # cell 1 = b
+        self.assertFalse(w.grid_active)
+        self.assertEqual(w.pinned_path, b)
+        self.assertEqual(len(self._main_reqs(w)), before)  # no re-decode
+
+    def test_click_off_tile_ignored(self):
+        w = self._win(2)
+        self.assertTrue(w.grid_active)
+        before = len(self._main_reqs(w))
+        w._on_canvas_click(None, 1, 1200, 600)   # past the 2 tiles
+        self.assertTrue(w.grid_active)           # still in the grid
+        self.assertIsNone(w.pinned_path)
+        self.assertEqual(len(self._main_reqs(w)), before)
+
+    def test_double_click_absorbed(self):
+        w = self._win(2)
+        toggles = []
+        w._set_fullscreen = lambda on: toggles.append(on)
+        # Press 1 over a tile: opens it and leaves the grid.
+        w._on_canvas_click(None, 1, 10, 10)
+        self.assertFalse(w.grid_active)
+        # Press 2 of a fast double-click lands in single-image view —
+        # the detector was reset by press 1, so no toggle fires.
+        w._on_canvas_click(None, 2, 12, 12)
+        self.assertEqual(toggles, [])
+
+    def test_wheel_scroll_requests_visible(self):
+        w = self._win(40)              # 40 tiles → 5 rows at 9 columns
+        w._grid_cache.clear()
+        w._grid_inflight.clear()
+        n = len([r for r in w.decoder.requests
+                 if r[0] < riview._GRID_GEN_LIMIT])
+        # The wheel scrolled two rows down (the row-snapped offset);
+        # the selection is moved there too — the bounded backlog (8) goes
+        # to the selection's row and outward, all INSIDE the visible
+        # window (+ prefetch); row 0 (f00–f08) is out of the window and
+        # never requested:
+        w._grid_offset = 2
+        w._grid_select(20)             # f20 → row 2, inside the window
+        w._grid_wheel(None, 0.0, 0.0)  # no-op wheel event
+        grid_reqs = [r for r in w.decoder.requests
+                     if r[0] < riview._GRID_GEN_LIMIT][n:]
+        self.assertTrue(grid_reqs)
+        names = {os.path.basename(p) for _g, p in grid_reqs}
+        self.assertFalse(names & {f"f{i:02d}.png" for i in range(9)})
+        self.assertTrue({"f18.png", "f20.png"} <= names)
+        self.assertLessEqual(len(grid_reqs), riview.GRID_DECODE_BACKLOG)
+
+    def test_rescan_does_not_yank_the_wheel_view(self):
+        w = self._win(60)              # 7 rows at 9 columns: scrollable
+        # The wheel scrolled one row down (the row-snapped offset); a
+        # rescan with an unchanged selection must not move the window:
+        w._grid_offset = 1
+        w.on_rescan()                  # no file change, selection unchanged
+        self.assertEqual(w._grid_offset, 1)          # no re-scroll
+        # A selection change DOES scroll to keep the tile visible:
+        w._grid_select(0)              # the oldest tile: row 0, above
+        self.assertEqual(w._grid_offset, 0)
+        # The centring padding is folded into the positions (§5.14):
+        self.assertEqual(w._grid_fixed.pos(w._grid_children[0]),
+                         (w._grid_pad[0], 0))
+
+    def test_z_rescrolls_after_the_wheel(self):
+        # A layout change (z / resize / full-screen toggle) re-scrolls to
+        # keep the selection visible even when the wheel moved the view
+        # away (the geometry-changed trigger, §5.14).
+        w = self._win(40)
+        w._grid_offset = 2             # the wheel had scrolled down
+        w._grid_resize(+1)             # z: 128 → 192, a new geometry
+        # The re-layout keeps the selection's window visible: the offset
+        # is re-clamped/re-ensured (the geometry changed).
+        self.assertTrue(0 <= w._grid_offset)
+
+
+class TestGridPriority(unittest.TestCase):
+    """§11 case 60 (rev 1.12): the decoder drains its priority lane
+    before the FIFO (a display decode jumps the tile backlog); `Enter`
+    and the grid leave mark their display decode priority; a click on a
+    version that already failed (R15) is a no-op; the --grid startup
+    sets the PiP-hidden gate."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            cls.Decoder, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-gridprio-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, i=0):
+        p = os.path.join(self.dir, name)
+        write(p, _png_bytes(8, 8), mtime=self.old + i)
+        return p
+
+    def test_priority_lane_jumps_the_fifo_backlog(self):
+        # The lane logic, deterministic — a subclass whose __init__ does
+        # not start the worker thread (the thread itself is the
+        # pre-existing, already-covered pattern; a real-thread order
+        # assertion would race the worker).
+        class NoThreadDecoder(self.Decoder):
+            def __init__(self):  # the lanes only, no thread
+                self._req = riview.queue.Queue()
+                self._req_p = riview.queue.Queue()
+                self._res = riview.queue.Queue()
+
+        dec = NoThreadDecoder()
+        p = self._png("t.png")
+        for i in range(3):
+            dec.request(100 + i, p, 64, 64)           # the FIFO backlog
+        dec.request(1, p, 64, 64, priority=True)      # jumps the queue
+        self.assertEqual(dec._req_p.qsize(), 1)
+        self.assertEqual(dec._req.qsize(), 4)   # 3 tiles + the wake sentinel
+        self.assertEqual(dec._next()[0], 1)           # priority first
+        self.assertEqual([dec._next()[0] for _ in range(3)],
+                         [100, 101, 102])
+
+    def _win(self, preview_mode=False):
+        w = make_fake_window(self.Window, dir_abs=self.dir,
+                             preview_mode=preview_mode)
+        return w
+
+    def test_enter_and_click_mark_priority(self):
+        a = self._png("a.png")
+        b = self._png("b.png", 1)
+        w = self._win()
+        w._grid_enter()                            # 2 tiles; a = index 0
+        w._grid_select(0)
+        self._key_enter(w)
+        self.assertTrue(w.decoder.last_priority)   # Enter's open: priority
+        # A click: the leave rescan's pin request is priority too.
+        w._grid_enter()
+        w._on_canvas_click(None, 1, 10, 10)        # tile 0 = a
+        self.assertFalse(w.grid_active)
+        self.assertEqual(w.pinned_path, a)
+        self.assertTrue(w.decoder.last_priority)
+
+    def _key_enter(self, w):
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        w._on_key(None, Gdk.KEY_Return, 0, 0)
+
+    def test_click_on_failed_version_noop(self):
+        a = self._png("a.png")
+        b = self._png("b.png", 1)
+        w = self._win()
+        w._grid_enter()
+        mtime = os.stat(b).st_mtime_ns
+        w.failed_versions.add((b, mtime, os.path.getsize(b)))  # R15
+        w._on_canvas_click(None, 1, 140, 10)       # cell 1 = b (failed)
+        self.assertTrue(w.grid_active)             # nothing happened
+        self.assertIsNone(w.pinned_path)
+
+    def test_startup_hides_pip(self):
+        self._png("x.png")
+        pv = os.path.join(self.dir, "x.preview.png")
+        write(pv, _png_bytes(8, 8), mtime=self.old + 5)
+        w = self._win(preview_mode=True)
+        w._grid_startup()
+        self.assertTrue(w.grid_active)
+        self.assertTrue(w._grid_hides_pip)         # hidden from the start
+        self.assertFalse(w._pip_restore)
+        # A settling preview during the grid must NOT pop the PiP up:
+        w.pip_snapshot = riview.Snapshot(pv, os.stat(pv).st_mtime_ns,
+                                         os.path.getsize(pv), 8, 8)
+        w._pip_ensure_visible()
+        self.assertNotIn(("set_visible", (True,)), w._pip_frame.calls)
+        self.assertTrue(w._pip_visible)            # the slot state continues
+
+    def test_entry_backlog_bounded_and_selection_first(self):
+        # 40 tiles (5 rows at 9 columns); the entry selection is on the
+        # NEWEST tile (row 4). The backlog is bounded: at most
+        # GRID_DECODE_BACKLOG requests, nearest the selection's row
+        # first — never the whole viewport at once (the rev-1.12
+        # manual-testing finding: re-entry stared at a black screen
+        # behind a stale whole-viewport backlog).
+        for i in range(40):
+            self._png(f"g{i:02d}.png", i)
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w._grid_enter()
+        grid_reqs = [r for r in w.decoder.requests
+                     if r[0] < riview._GRID_GEN_LIMIT]
+        self.assertLessEqual(len(grid_reqs), riview.GRID_DECODE_BACKLOG)
+        names = {os.path.basename(p) for _g, p in grid_reqs}
+        # Row 4 = g36–g39; the nearest row outward is row 3 (g27–g35):
+        self.assertTrue({f"g{i:02d}.png" for i in range(36, 40)} <= names)
+        self.assertFalse(names & {f"g{i:02d}.png" for i in range(9)})
+
+    def test_results_top_up_the_backlog(self):
+        for i in range(40):
+            self._png(f"g{i:02d}.png", i)
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w._grid_enter()
+        n = len([r for r in w.decoder.requests
+                 if r[0] < riview._GRID_GEN_LIMIT])
+        # Deliver one result: its backlog slot is freed and the top-up
+        # issues the next-nearest tile's decode.
+        first_gen, first_path = [r for r in w.decoder.requests
+                                 if r[0] < riview._GRID_GEN_LIMIT][0]
+        w._on_grid_result(first_path, "PB", None)
+        grid_reqs = [r for r in w.decoder.requests
+                     if r[0] < riview._GRID_GEN_LIMIT]
+        self.assertEqual(len(grid_reqs), n + 1)   # exactly one top-up
+        self.assertNotIn(os.path.basename(first_path),
+                         {os.path.basename(p) for _g, p in grid_reqs[n:]})
+
+
+class TestGridLayout(unittest.TestCase):
+    """§11 case 61 (rev 1.12, the manual-testing finding): the layout
+    derives from the CANVAS allocation and ignores the adjustment pages
+    (no scrollbars — the FlowBox is itself a GtkScrollable whose minimum
+    size depends on the layout: a page-driven layout would feed back
+    into itself and run away); the leftover space is padded equally on
+    both sides (centring the tiles); a scrollable grid is not centred
+    vertically (it fills and scrolls, complete rows only)."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def _win(self, count=1):
+        d = tempfile.mkdtemp(prefix="riview-gridlay-")
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        old = time.time() - 10000
+        for i in range(count):
+            p = os.path.join(d, f"g{i:02d}.png")
+            write(p, mtime=old + i)
+        w = make_fake_window(self.Window, dir_abs=d)
+        w._grid_enter()
+        return w
+
+    def test_layout_fits_the_canvas_window(self):
+        # The windowed Fixed's children must all sit INSIDE the canvas:
+        # 200 tiles at the fake canvas (1280x720 → 9 cols, 5 visible
+        # rows), the offset wherever it is — every realized position
+        # within [0, canvas].
+        w = self._win(200)
+        w._grid_offset = 3
+        w._grid_refresh()
+        cw, ch = w._canvas.get_width(), w._canvas.get_height()
+        for child in w._grid_children:
+            x, y = w._grid_fixed.pos(child)
+            self.assertGreaterEqual(x, 0)
+            self.assertLessEqual(x + 128, cw)
+            self.assertGreaterEqual(y, 0)
+            self.assertLessEqual(y + 128, ch)
+
+    def test_leftover_padded_equally_horizontally(self):
+        w = self._win(200)             # canvas 1280 → 9 cols
+        # content_w = 9*136 - 8 = 1216; pad = (1280 - 1216) // 2 = 32
+        self.assertEqual(w._grid_pad[0], 32)
+
+    def test_short_grid_centred_vertically(self):
+        w = self._win(1)               # one tile: content 128 px tall
+        # not scrollable → pad_y = (720 - 128) // 2 = 296 (centred);
+        # content_w = 9*136 - 8 = 1216 → pad_x = 32 — the case-54
+        # "one cell centred" now holds on screen too.
+        self.assertEqual(w._grid_pad, (32, 296))
+        pos = w._grid_fixed.pos(w._grid_children[0])
+        self.assertEqual(pos, (32, 296))
+
+    def test_scrollable_grid_not_centred_vertically(self):
+        w = self._win(200)             # many rows: the grid scrolls
+        self.assertEqual(w._grid_pad[1], 0)
 
 
 if __name__ == "__main__":

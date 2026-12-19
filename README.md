@@ -177,6 +177,16 @@ cd out && ./riview
 ./riview out
 ./riview out --no-preview
 
+# Thumbnail grid (rev 1.12): `t` toggles a grid of the directory's
+# settled images (one tile per image, oldest at the top left). The cursor
+# keys move the selection, Enter (or a click on a tile) displays that
+# image and closes the grid, `t`/`Esc` leave — back to the pinned image.
+# z/Shift+Z change the tile size (64–256 px). --grid starts directly in
+# the grid: the window opens at the size the newest image produces and
+# that image counts as pinned from startup. (Mutually exclusive with
+# --cycle.)
+./riview out --grid
+
 # Headless: print the path of the image riview would display (or "none"),
 # no GUI, no settle wait — for scripts. By default preview files are
 # excluded from the answer; --no-preview includes them.
@@ -219,6 +229,33 @@ interactive: no key selects, moves, or deletes it; `v` toggles it on and
 off (a pure visibility switch — off caches the frame, on restores it
 instantly, no settle wait). `--no-preview` restores the pre-1.11
 behaviour: preview files are ordinary candidates, shown in the main window.
+
+Since rev 1.12, `t` toggles a **thumbnail grid view** over the directory's
+settled images: one tile per image, **oldest at the top left, newest last**
+(so `Right` keeps its newer-is-right meaning), as many complete tiles as
+fit the window — leftover space is split evenly on both sides, centring the
+tiles. The selected tile carries a pale-yellow outline. Entering pins the
+currently displayed image and starts the selection on **that image's tile**,
+with the view centred on it (re-entering the grid from a mid-list image
+returns to the same position). The cursor keys move the selection (clamped,
+no wrap; `Up`/`Down` one row keeping the column), `Home`/`End` jump to the
+oldest/newest tile, and **`Enter` — or a single click on a tile — displays
+that image and closes the grid**; `t`/`Esc` leave it showing the image that
+was pinned when the grid was entered. `z`/`Shift+Z` rotate the tile size
+(64 → 128 → 192 → 256 px and back, default 128 px; session-persistent).
+The mouse wheel scrolls the grid whole rows at a time; keyboard navigation
+always scrolls the selection back into view. While the grid is up the
+single-image keys are no-ops (except `q`/`f`/`h`/`?`) and the preview PiP
+overlay is hidden — it reappears (with the latest preview frame) when the
+grid closes; the keyboard help shows the grid keys while the grid is up.
+
+`--grid` opens the viewer directly in the grid: the image a normal start
+would display is decoded before the window maps and sizes the window (the
+ordinary fit — the window opens already the right size, no second sizing
+step), the grid lays out for that window, and that image counts as **pinned
+from startup** — every way out of the grid (`t`/`Esc`/`Enter`) shows a real
+image. An empty directory opens the grid armed, with the waiting message.
+`--grid` and `--cycle` are mutually exclusive.
 
 Keyboard (window focused): `q` or `Ctrl+C` quit; `f` — or a left double-click
 anywhere on the canvas (image or black letterbox) — toggles full screen both
@@ -280,7 +317,9 @@ the help overlay) copies the currently displayed image's prompt — the
 same text `i` shows — to the clipboard, with the 1 s `prompt copied`
 overlay on an effective copy; with nothing to copy (no prompt, no
 displayed image) it does nothing; `Ctrl+C` in the terminal still quits
-(1.8.1). If the
+(1.8.1). `t` toggles the **thumbnail grid view** (rev 1.12 — see the grid
+section above): in the grid the navigation keys move the selection, and
+`Enter` (or a single click on a tile) opens the selected image. If the
 pinned file is deleted or renamed away the canvas goes black with a message;
 `Left`/`Right` keep scanning from where the image was (the pin remembers its
 mtime), and the display restores itself if the file reappears. `r` re-fits the
@@ -307,4 +346,4 @@ python3 tests/test_riview.py -v     # riview (selection/settle logic + headless 
 The suites run against `tests/mock_lemond.py` (a fake `lemond`), `tests/fake_lemonade`
 (a fake `lemonade` CLI), and (for riview) a real GLib main loop in headless mode;
 no GPU is required. The riview GUI surface itself is covered by the manual cases in
-`RIVIEW-SW-SPEC-AND-DESIGN.md` §11 (9–43).
+`RIVIEW-SW-SPEC-AND-DESIGN.md` §11 (9–53).

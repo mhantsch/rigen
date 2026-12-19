@@ -39,13 +39,25 @@ picture-in-picture thumbnail in the canvas's top-right corner
 preview file exists; `v` toggles the overlay), while the main display
 changes only when the finished image settles. --no-preview restores
 the pre-1.11 behaviour: preview files are ordinary candidates,
-shown in the main window. The prompt extraction (R33) reads the new
+shown in the main window. Since rev 1.12 the `t` key toggles a
+thumbnail grid view over the directory's settled images (R39): one
+tile per image, oldest at the top left, newest last; the cursor keys
+move the selection (clamped, no wrap), Home/End jump to the ends,
+Enter displays the selected image, and t/Esc leave — back to the
+image that was pinned when the grid was entered; z/Shift+Z rotate
+the tile size (64→192→256 px and back, default 128). A single click
+on a tile selects and opens it (the pin moves, the grid leaves at
+once) and the wheel scrolls the view freely — tiles that scroll into
+view decode on demand. --grid starts
+directly in grid view: the startup image is decoded before the
+window maps and sizes the window (the ordinary fit), and it counts
+as pinned from startup (R40). The prompt extraction (R33) reads the new
 stable-diffusion.cpp PNG metadata: the iTXt payload layout per the
 PNG spec, and the `dgl` generation-script chunk as an additional
 prompt source.
 
 Specification & design: RIVIEW-SW-SPEC-AND-DESIGN.md (spec §§1–11,
-design §§12–13), rev 1.11.
+design §§12–13), rev 1.12.
 
 Single file, no pip dependencies: Python 3.10+ with system PyGObject
 (GTK 4 + libadwaita) for GUI mode. `--print` and the desktop flags need no
@@ -66,7 +78,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.11.0"
+VERSION = "1.12.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -127,6 +139,34 @@ PIP_MARGIN_PX = 24     # the PiP's top-right corner margin, logical px
 PIP_WINDOW_FRAC = 0.20  # the PiP box = 20 % of the canvas, both axes
 PIP_UPSCALE_MAX = 2.0   # the display scale cap: 2× the preview's native size
 PIP_POLL_MS = 50        # the live resize observation period (the R33 1.8.3 pattern)
+# Thumbnail grid (rev 1.12, R39/R40, §5.14): the D25 tile ladder and
+# its default (z / Shift+Z rotate; session-persistent, reset on
+# relaunch), the cell gap (§5.14: cell = tile + gap), the on-demand
+# decode look-ahead in rows, and the grid resize observation period
+# (the R30 no-resize-signal constraint — the R33 1.8.3 pattern).
+GRID_TILE_SIZES = (64, 128, 192, 256)
+GRID_TILE_DEFAULT = 128
+GRID_GAP_PX = 8
+GRID_PREFETCH_ROWS = 1
+# The bounded tile-decode backlog (§5.14/§12.5, the rev-1.12 manual-testing
+# finding): at most this many tile decodes queued or running, ordered nearest
+# the selection's row first, topped up as results arrive — a huge viewport
+# must not enqueue a hundred decodes at once (it starves the display decode
+# and makes a re-entry stare at a black screen behind a stale backlog).
+GRID_DECODE_BACKLOG = 8
+GRID_POLL_MS = 50
+# The grid decode-generation family (§12.5): NEGATIVE and disjoint from
+# both the main slot's positive counter and the PiP's negative range
+# ([-1 .. -N]) — the grid counts down from -10^9, so the three families
+# can never collide and _pump routes by value range alone.
+_GRID_GEN_LIMIT = -(10 ** 9)
+# The view-scoped tile-cache marker for a version that failed to decode
+# (R15: the placeholder tile; no retry until the version changes).
+_GRID_FAILED = "failed"
+# The priority-lane wakeup sentinel (§12.4): dropped onto the FIFO by a
+# priority request so a worker blocked in the FIFO get() re-checks the
+# priority lane instead of sleeping forever behind an empty FIFO.
+_WORKER_WAKE = object()
 FEEDBACK_MS = 1000     # R30: keypress-overlay lifetime, ms
 FEEDBACK_BOTTOM_FRAC = 0.10  # R30: overlay bottom edge, fraction of canvas height
 INFO_BOTTOM_FRAC = 0.22    # R33: info overlay bottom edge, fraction of canvas height
@@ -159,6 +199,21 @@ HELP_TEXT = (
     "  h / ?            show this help\n"
     "  i                show prompt information\n"
     "  v                preview on/off\n"
+    "  t                thumbnail grid on/off\n"
+    "  q                quit")
+
+# R32 grid variant (§5.14, rev 1.12): the keyboard help overlay text
+# while the grid view is displayed — normative (spec §5.14).
+GRID_HELP_TEXT = (
+    "Keys\n"
+    "  Right / Left     select newer / older tile\n"
+    "  Up / Down        select one row up / down\n"
+    "  Home / End       select oldest / newest tile\n"
+    "  Enter            display the selected image\n"
+    "  t / Esc          leave the grid (back to the pinned image)\n"
+    "  z / Shift+Z      tile size up / down (64–256 px)\n"
+    "  f                toggle full screen\n"
+    "  h / ?            show this help\n"
     "  q                quit")
 
 # -------------------------------------------------------------------
@@ -875,6 +930,134 @@ def pip_target(previews_ordered):
     return previews_ordered[0][0] if previews_ordered else None
 
 
+# ---------------------------------------------------------------------------
+# Thumbnail grid — pure layer (rev 1.12, R39/R40, §5.14, D24/D25)
+# ---------------------------------------------------------------------------
+
+def grid_geometry(canvas_w, canvas_h, tile, count, gap=GRID_GAP_PX):
+    """Grid layout shape (§5.14). Pure. Returns (cols, rows).
+
+    cols = max(1, floor((canvas_w + gap) / (tile + gap))) — the §5.14
+    column formula (the cell is the tile size plus the gap). rows =
+    min(the rows the full tile list needs, ceil(count / cols), the
+    rows that fit the canvas height) — the viewport shows as many rows
+    as fit; the ScrolledWindow scrolls for the rest (§5.14's
+    scroll-to-keep-the-selection-visible + on-demand tile decode —
+    the tile list itself is complete, see grid_tiles). The movement
+    clamps on the tile count, not on rows (the last row's extent IS
+    count - 1, grid_move).
+    """
+    cell = tile + gap
+    cols = max(1, (canvas_w + gap) // cell)
+    fit_rows = max(1, (canvas_h + gap) // cell)
+    need_rows = max(1, -(-count // cols))  # ceil
+    return cols, min(need_rows, fit_rows)
+
+
+def grid_tiles(ordered, cols=1, rows=1):
+    """The tile list (§5.14/D24). Pure. The navigation list REVERSED —
+    oldest at the top left, newest last — laid out row-major at `cols`
+    columns (the Gtk.FlowBox wraps; `rows` is the viewport row budget).
+
+    The list is COMPLETE — no truncation: the ScrolledWindow scrolls
+    beyond the viewport and tiles decode on demand as they become
+    visible (§5.14; the §12.3 draft's 'truncated to cols·rows' was
+    amended in the rev-1.12 errata — truncation would wall off the
+    older images and contradict the scroll/decode-on-demand clauses
+    and the owner's 'arrow keys scroll').
+    """
+    return list(reversed(ordered))
+
+
+def grid_move(index, count, key, cols, rows):
+    """Clamped selection movement (§5.14). Pure.
+
+    index: the current tile index in the oldest-first tile list;
+    count: the tile count; key: 'right' | 'left' | 'up' | 'down' |
+    'home' | 'end'; cols: the column count (the row pitch — one row
+    up/down = ±cols tiles, the column kept); rows: the viewport row
+    budget (accepted per the §12.3 signature; the clamping is on the
+    tile count — 'clamped to the last row's extent' IS the count-1
+    clamp). No wrap: both ends clamp. Returns the new index.
+    """
+    if count <= 0:
+        return 0
+    index = max(0, min(index, count - 1))
+    if key == "home":
+        return 0
+    if key == "end":
+        return count - 1
+    if key == "right":
+        return min(index + 1, count - 1)
+    if key == "left":
+        return max(index - 1, 0)
+    if key == "down":
+        return min(index + max(cols, 1), count - 1)
+    if key == "up":
+        return max(index - max(cols, 1), 0)
+    return index
+
+
+def grid_reanchor(entries, sel_key):
+    """Rescan re-anchor (§5.14/D24). Pure. Returns the new selection
+    index, or None (the armed empty grid).
+
+    entries: the oldest-first tile list [(path, mtime_ns, size)].
+    sel_key: the selection's followed image — None (the newest tile),
+    (path, None) (that image's tile at any version), or (path,
+    mtime_ns). The selection follows its image: the exact version's
+    tile; an in-place rewrite keeps it (the image is still there);
+    a vanished image → the closest OLDER tile ('at or before the
+    vanished one' in the oldest-first display order, the §5.5 anchor
+    philosophy), else the closest newer one.
+    """
+    if not entries:
+        return None
+    if sel_key is None:
+        return len(entries) - 1
+    spath, smtime = sel_key
+    for i, entry in enumerate(entries):
+        if entry[0] == spath and (smtime is None or entry[1] == smtime):
+            return i
+    for i, entry in enumerate(entries):
+        if entry[0] == spath:  # version drift: the image is still there
+            return i
+    key = (smtime if smtime is not None else 0, spath)
+    older = [((e[1], e[0]), i) for i, e in enumerate(entries)
+             if (e[1], e[0]) < key]
+    if older:
+        return max(older)[1]
+    newer = [((e[1], e[0]), i) for i, e in enumerate(entries)
+             if (e[1], e[0]) > key]
+    if newer:
+        return min(newer)[1]
+    return 0
+
+
+def grid_index_at(x, y, cols, tile, count, scroll_y, gap=GRID_GAP_PX):
+    """The tile index under a canvas press (rev 1.12, §5.14). Pure.
+
+    x, y: the press in canvas (overlay) coordinates; scroll_y: the
+    grid's vertical scroll offset (the vadjustment value). The tiles
+    are laid out row-major from the top-left at the cell pitch
+    (tile + gap), so the hit test is the pure geometry inverse. Returns
+    the index, or None when the press is off any tile: the empty grid,
+    the area past the columns or below the rows, or the empty tail of a
+    partial last row (a click in the 8 px gap belongs to the cell at
+    its left/above)."""
+    if count <= 0 or cols <= 0 or tile <= 0:
+        return None
+    pitch = tile + gap
+    col = int(x // pitch)
+    row = int((y + scroll_y) // pitch)
+    if col < 0 or row < 0 or col >= cols:
+        return None
+    idx = row * cols + col
+    if idx >= count:
+        return None
+    return idx
+
+
 def feedback_message(key, effective, cycle_s):
     """R30 (§5.8): the overlay text for a feedback keypress,
     or None (no overlay).
@@ -1345,6 +1528,15 @@ def build_parser():
                         "candidates, shown in the main window. With "
                         "--print, preview files are excluded from the "
                         "answer unless --no-preview is given")
+    p.add_argument("--grid", action="store_true",
+                   help="start in grid view (R40): the image a start "
+                        "without --grid would display (the file target, "
+                        "else the newest settled candidate) is decoded "
+                        "before the window maps, the ordinary fit sizes "
+                        "the pre-map default window, and that image "
+                        "counts as pinned from startup; the grid shows "
+                        "for that window. Mutually exclusive with "
+                        "--cycle")
     p.add_argument("--print", action="store_true",
                    help="print the absolute path of the image riview would "
                         "display (or 'none') and exit; no GUI, no settle wait")
@@ -1409,6 +1601,8 @@ def validate(args):
         args.cycle_time = DEFAULT_CYCLE_S
     if args.print and args.fullscreen:
         raise UsageError("--print is incompatible with --fullscreen")
+    if args.grid and args.cycle:
+        raise UsageError("--grid is incompatible with --cycle")
     args.exts = parse_extensions(args.extensions)
     return args
 
@@ -1497,10 +1691,18 @@ def _gui_classes():
     from gi.repository import Adw, Gtk, Gdk, Gio, GLib, Pango
 
     class Decoder:
-        """Single decode worker thread + queues (design §12.4/§12.5)."""
+        """Single decode worker thread + queues (design §12.4/§12.5).
+
+        Two request lanes: the FIFO queue (ordinary traffic — the live
+        selection, the PiP, the grid's tile decodes) and a PRIORITY lane
+        drained first (rev 1.12, the manual-testing finding: a display
+        decode requested by the grid — Enter's open, the leave's pin
+        request — must not wait behind a backlog of tile decodes; it
+        waits only for the one decode already running)."""
 
         def __init__(self):
             self._req = queue.Queue()
+            self._req_p = queue.Queue()   # the priority lane (§12.4)
             self._res = queue.Queue()
             self._thread = threading.Thread(target=self._run,
                                             name="riview-decode", daemon=True)
@@ -1512,7 +1714,7 @@ def _gui_classes():
             from gi.repository import GdkPixbuf
             pb = GdkPixbuf.Pixbuf
             while True:
-                item = self._req.get()
+                item = self._next()
                 if item is None:
                     return
                 gen, path, w, h = item
@@ -1537,8 +1739,32 @@ def _gui_classes():
                 except Exception as e:
                     self._res.put((gen, path, None, e))
 
-        def request(self, gen, path, w, h):
-            self._req.put((gen, path, w, h))
+        def _next(self):
+            """The next request: the priority lane first (§12.4). A
+            priority item arriving while the worker is BLOCKED in the
+            FIFO get() must wake it — request() drops the _WORKER_WAKE
+            sentinel onto the FIFO (dropped here, never decoded):
+            without it the worker could sleep forever behind an empty
+            FIFO while a display decode waited in the priority lane (the
+            rev-1.12 manual-testing finding: the Enter decode showed
+            only after minutes of unrelated FIFO traffic)."""
+            while True:
+                try:
+                    return self._req_p.get_nowait()
+                except queue.Empty:
+                    pass
+                item = self._req.get()
+                if item is _WORKER_WAKE:
+                    continue  # a priority nudge: re-check the lane
+                return item
+
+        def request(self, gen, path, w, h, priority=False):
+            if priority:
+                self._req_p.put((gen, path, w, h))
+                # Wake a worker possibly blocked in the FIFO get() (§12.4):
+                self._req.put(_WORKER_WAKE)
+            else:
+                self._req.put((gen, path, w, h))
 
         def results(self):
             out = []
@@ -1550,6 +1776,7 @@ def _gui_classes():
 
         def stop(self):
             self._req.put(None)
+            self._req_p.put(None)
 
     class Watcher:
         """Directory watcher (spec §6): inotify via Gio.File.monitor with
@@ -1794,6 +2021,49 @@ def _gui_classes():
             self._pip_poll_id = None
             self._pip_pending = False
             self._pip_visible = False
+            # Thumbnail grid (rev 1.12, R39/R40, §5.14/D24/D25/D26): the
+            # display face over the canvas. grid_active gates the key
+            # handler's pre-dispatch branch (§12.9); _grid_tile is the
+            # current tile size (the D25 ladder — session-persistent,
+            # reset on relaunch); _grid_sel/_grid_sel_key the selection
+            # (an index into the oldest-first tile list plus the followed
+            # image's (path, mtime_ns)); _nav_ordered the last scan's
+            # navigation list (the grid re-derives from it on every
+            # rescan, §12.5); _grid_cache the view-scoped tile cache
+            # (path, mtime, size, tile) → texture | _GRID_FAILED,
+            # discarded on leave (§10); _grid_inflight the paths with a
+            # decode in flight for the current grid generation;
+            # _grid_open_pending the Enter target awaiting its decode
+            # (the grid hides on success, §12.9); _grid_geom the last
+            # applied (cols, rows, tile); _grid_poll_id the 50 ms canvas
+            # observation (GTK4 has no resize signal — the R30
+            # constraint, the R33 1.8.3 pattern); _pip_restore /
+            # _info_restore the overlays hidden on entry and restored
+            # unchanged on leave (P6/§5.14); _layers the R18 Esc
+            # stack-walk (the last-entered layer peels first).
+            self.grid_active = False
+            self._grid_tile = GRID_TILE_DEFAULT
+            self._grid_sel = None
+            self._grid_sel_key = None
+            self._nav_ordered = []
+            self._grid_children = []
+            self._grid_cache = {}
+            self._grid_inflight = set()
+            self._grid_open_pending = None
+            self._grid_geom = None
+            self._grid_poll_id = None
+            self._grid_last_canvas = None
+            self._pip_restore = False
+            self._info_restore = False
+            self._layers = []
+            self.grid_gen = _GRID_GEN_LIMIT
+            self._early_fit_applied = False
+            self._pin_priority = False  # one-shot priority for the pin request
+            self._grid_ids = []        # the reconcile identities (pure state)
+            self._grid_sel_child = None  # the widget carrying the outline
+            self._grid_hides_pip = False  # P6: the PiP widget stays hidden
+            self._grid_offset = 0         # the row-snapped scroll offset (§5.14)
+            self._grid_pad = (0, 0)       # the equal centring padding (§5.14)
             # Keypress feedback (rev 1.7, R30): the pending
             # 1 s hide timeout (None when no overlay is up).
             self._feedback_id = None
@@ -1820,7 +2090,33 @@ def _gui_classes():
                 ".riview-info { color: #ffffb5; font-size: 1.5em; "
                 "background-color: rgba(70, 70, 70, 0.65); "
                 "padding: 12px 20px; border-radius: 8px; }\n"
-                ".riview-pip { border: 2px solid rgba(0, 0, 0, 0.55); }")
+                ".riview-pip { border: 2px solid rgba(0, 0, 0, 0.55); }\n"
+                # Thumbnail grid (rev 1.12, §5.14/§12.7): the selection
+                # indication — a 2 px pale-yellow outline on the selected
+                # cell, explicit CSS (NOT the theme's selection/focus
+                # ring, which varies across desktops and would not render
+                # anyway: the FlowBox never holds GTK focus, §12.9) — and
+                # the placeholder tile (a failed version, R15: the
+                # standard gray shade).
+                ".riview-grid-sel { outline-width: 2px; outline-style: "
+                "solid; outline-color: #ffffb5; }\n"
+                ".riview-grid-missing { background-color: "
+                "rgba(70, 70, 70, 0.65); }\n"
+                # The grid is an opaque black surface (R17): it fully
+                # covers the canvas — the picture underneath is not
+                # visible through it (the rev-1.12 manual-testing fix;
+                # the tiles fill in over black).
+                # The grid is an opaque black surface (R17): it fully
+                # covers the canvas — the picture underneath is not
+                # visible through it (the rev-1.12 manual-testing fix;
+                # the tiles fill in over black).
+                ".riview-grid { background-color: #000000; }")
+            # (The FlowBox was replaced by a windowed Gtk.Fixed — the
+            # probe-measured rev-1.12 finding: the FlowBox's content
+            # height propagates as the ScrolledWindow's minimum,
+            # overflowing the canvas with unreachable bottom rows, and
+            # every FlowBoxChild carries ~3px/side of theme padding that
+            # inflates the cell beyond the tile size.)
             Gtk.StyleContext.add_provider_for_display(
                 Gdk.Display.get_default(),
                 css,
@@ -1864,6 +2160,44 @@ def _gui_classes():
             overlay = Gtk.Overlay()
             overlay.set_child(self.picture)
             self._canvas = overlay  # the canvas container (below the header bar)
+
+            # -- thumbnail grid overlay (R39/R40, rev 1.12, §5.14/§12.7) --
+            # Added FIRST among the overlays: it covers the picture and
+            # the letterbox while up, and sits BELOW the waiting label
+            # (so the empty-grid message — the fourth R16 exception —
+            # shows over the empty grid) and below the PiP/R30/R32/R33
+            # overlays (the PiP and the info overlay are hidden while
+            # the grid shows anyway, P6/§5.14). A ScrolledWindow
+            # (set_policy per §12.7; kinetic scrolling off) wrapping a
+            # FlowBox laid out by the pure grid helpers (§12.3); the
+            # selection indication is the .riview-grid-sel outline
+            # (explicit CSS — never the theme's ring, §5.14).
+            # The grid content is a WINDOWED Gtk.Fixed (§5.14, the
+            # rev-1.12 probe-measured findings): only the visible rows'
+            # tiles exist as widgets, so the container's minimum is
+            # bounded by the window and always fits the canvas — a
+            # FlowBox/ScrolledWindow holding ALL tiles propagates the
+            # full content height as its minimum (GTK 4.14: every
+            # container does; the ScrolledWindow then overflows the
+            # canvas and its adjustments degenerate — the bottom rows
+            # unreachable) and every FlowBoxChild carries theme padding
+            # (~3 px/side with libadwaita) that inflates the cell beyond
+            # the tile. The scroll is a ROW-SNAPPED integer offset moved
+            # by the wheel and by selection-keeping — only complete rows
+            # are ever on screen.
+            self._grid_fixed = Gtk.Fixed()
+            self._grid_fixed.add_css_class("riview-grid")
+            self._grid_fixed.set_visible(False)
+            overlay.add_overlay(self._grid_fixed)
+            # Wheel support (rev 1.12 owner amendment, §5.14): the wheel
+            # moves the row-snapped offset (the on-demand decode follows
+            # the visible rows — §12.5; required: in a quiet directory no
+            # rescan would otherwise ever decode the scrolled-to tiles).
+            grid_wheel = Gtk.EventControllerScroll.new(
+                Gtk.EventControllerScrollFlags.VERTICAL)
+            grid_wheel.connect("scroll", self._grid_wheel)
+            self._grid_fixed.add_controller(grid_wheel)
+
             overlay.add_overlay(wrap)
 
             # -- preview PiP overlay (R38, rev 1.11, §5.13) -----------------
@@ -2026,6 +2360,21 @@ def _gui_classes():
             if args.cycle and self.mode in ("dir", "file"):
                 self.start_oldest = self.mode == "dir"
                 self._cycle_start()
+            # --grid at startup (R40/D26, rev 1.12): open directly in
+            # grid view. The startup display image (the file target, R21;
+            # else the newest settled candidate, R1) is decoded BEFORE
+            # the window maps (the request below; the ordinary §7.1 box
+            # at the first pump tick), the early fit (_init_size, R24)
+            # has already sized the pre-map default window for it, and
+            # the image is pinned from startup — the selection starts on
+            # its tile. Empty directory (or a failed startup decode,
+            # R15): the grid armed and unpinned, the D11 default size,
+            # and the ordinary fit pass on the first displayed load.
+            # --fullscreen combines (full screen first, the grid on top
+            # — the §7.1 order; --grid --cycle is rejected in §4.2).
+            # Inert in the idle state (no directory to grid).
+            if args.grid and self.mode in ("dir", "file"):
+                self._grid_startup()
 
         def _monitor(self):
             """The monitor the window is on (R24, §12.7), or None.
@@ -2119,6 +2468,10 @@ def _gui_classes():
                                           sf)
                         if size is not None:
                             _dbg(f"early fit: dims={dims} -> {size}")
+                            # --grid (R40/D26): the early fit IS the
+                            # pre-map fit — the post-map fit pass never
+                            # fires (fitted latched below, _grid_startup).
+                            self._early_fit_applied = True
                             return size
                 return box_w, box_h
             except Exception:
@@ -2380,15 +2733,25 @@ def _gui_classes():
             _dbg(f"pip: displayed {os.path.basename(path)} "
                  f"native {nw}x{nh} -> widget {dw}x{dh}")
             self.pip_picture.set_size_request(dw, dh)
-            self.pip_picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            self.pip_picture.set_paintable(self._pip_texture(pixbuf))
             self.pip_snapshot = Snapshot(path, obs.mtime_ns if obs else 0,
                                          obs.size if obs else 0, pw, ph)
             self._pip_applied = (dw, dh)
             self._pip_visible = True
+            # R39/P6 (rev 1.12): while the grid shows, the PiP WIDGET
+            # stays hidden (the slot keeps decoding underneath — the
+            # leave restores it with the current frame).
+            if self._grid_hides_pip:
+                return
             self._pip_frame.set_visible(True)
             if self._pip_poll_id is None:
                 self._pip_poll_id = GLib.timeout_add(PIP_POLL_MS,
                                                      self._pip_poll)
+
+        def _pip_texture(self, pixbuf):
+            """The PiP texture (the Gdk.Texture seam — the same proven
+            paintable path; the headless suite stubs it)."""
+            return Gdk.Texture.new_for_pixbuf(pixbuf)
 
         def _pip_reposition(self):
             """R38 (§5.13): one-shot deferred PiP re-derivation after a
@@ -2491,10 +2854,659 @@ def _gui_classes():
                 self.pip_picture.set_size_request(dw, dh)
                 self._pip_applied = (dw, dh)
             self._pip_visible = True
+            # R39/P6 (rev 1.12): the widget stays hidden while the grid
+            # shows (the slot state continues underneath; _grid_leave's
+            # _pip_ensure_visible restores the frame).
+            if self._grid_hides_pip:
+                return
             self._pip_frame.set_visible(True)
             if self._pip_poll_id is None:
                 self._pip_poll_id = GLib.timeout_add(PIP_POLL_MS,
                                                      self._pip_poll)
+
+        # -- thumbnail grid view (R39/R40, rev 1.12, §5.14/§12.7/§12.9) --
+
+        def _grid_startup(self):
+            """--grid (R40/D26, rev 1.12): open directly in grid view.
+
+            The startup display image (the file target, R21; else the
+            newest settled candidate, R1 — the same image an ordinary
+            start would display, _initial_candidate) is decoded BEFORE
+            the window maps (an ordinary main-slot request; §7.1), the
+            early fit (_init_size) has sized the pre-map default window
+            for it, and the image is pinned from startup — every leave
+            (t/Esc/Enter) displays a real image. The selection starts on
+            the pinned image's tile. Empty directory: no pre-load, the
+            grid armed and unpinned (the empty-grid message, the fourth
+            R16 exception; the ordinary fit pass fires on the first
+            displayed load). A failed startup decode: the pin is kept
+            (R15), the waiting state shows underneath. When the early
+            fit applied, the fit pass is latched off (fitted = True —
+            the window opens already fitted, D26)."""
+            self.grid_active = True
+            self._layer_push("grid")
+            self._grid_fixed.set_visible(True)
+            self._grid_gen_advance()   # a fresh decode batch (§12.5)
+            # The entry semantics apply from the start (§5.14): the PiP is
+            # hidden from the start — a preview version settling during
+            # the grid must not pop it up over the tiles (P6; the rev-1.12
+            # manual-testing fix). Nothing to restore on the first leave:
+            # the ordinary slot rules show it then, if previews exist.
+            self._pip_restore = False
+            self._grid_hides_pip = True
+            cand = self._initial_candidate()
+            if cand is not None:
+                self.pinned_path = cand
+                self._grid_sel_key = (cand, None)  # its tile, any version
+                # The pre-map decode rides the R21 file-target path: the
+                # immediate first display, issued by the synchronous rescan
+                # below (still before the window maps) — no duplicate.
+                self._pin_first_display = True
+            if self._early_fit_applied:
+                self.fitted = True  # the fit pass never fires (D26)
+            self.on_rescan()
+            self._grid_refresh(center_sel=True)  # the selection centred (§5.14)
+            self._grid_start_poll()
+
+        def _layer_push(self, name):
+            """The R18 layer stack (rev 1.12): full screen and the grid
+            are independent layers; Esc peels the LAST-ENTERED layer
+            first (§12.9). Re-entering moves the layer to the top."""
+            if name in self._layers:
+                self._layers.remove(name)
+            self._layers.append(name)
+
+        def _layer_pop(self):
+            """Remove and return the top layer name, or None."""
+            if not self._layers:
+                return None
+            return self._layers.pop()
+
+        def _grid_enter(self):
+            """t (R39/§5.14/D24): enter the grid — a display face, no
+            new display state. The displayed image is pinned (the R23/
+            R26 pin phase; from cycle mode the cycle stops first, the
+            R27 pattern; the waiting state pins nothing — the pin is
+            kept as-is and a missing pin falls back to the ordinary
+            display rule on the leave rescan). The PiP (R38) and the
+            prompt info overlay (R33) are hidden on entry and restored
+            UNCHANGED on leave (P6 — the non-destructive _pip_disable
+            keeps the frame; _pip_ensure_visible restores it instantly).
+            The selection starts on the DISPLAYED image's tile (§5.14,
+            the owner's amendment): the tile of the image the entry pins
+            — in live mode that is the newest (matching R1's startup
+            display), in manual mode the pinned image, so re-entering
+            returns to the position the user left; the waiting state
+            starts on the newest. No R30 feedback — the grid appearing is
+            the visible change (§5.14)."""
+            if self.mode == "none" or self.decoder is None:
+                return
+            if self.cycle_mode:
+                self._cycle_stop()  # R27 pattern: exit the cycle first
+            if self.snapshot is not None:
+                self.pinned_path = self.snapshot.path  # the pin phase
+            self._pip_restore = self._pip_visible
+            if self._pip_visible:
+                self._pip_disable()    # the frame is kept (restored on leave)
+            # P6 (§5.14): the PiP widget stays hidden while the grid
+            # shows — the slot keeps decoding underneath; a settling new
+            # preview version must not pop the PiP up over the tiles.
+            self._grid_hides_pip = True
+            self._info_restore = self._info_visible
+            if self._info_visible:
+                self._hide_info()
+            self._grid_cache.clear()   # a fresh view-scoped cache (§10)
+            self._grid_open_pending = None
+            self._grid_gen_advance()   # a fresh decode batch (§12.5)
+            self.grid_active = True
+            self._layer_push("grid")
+            self._grid_fixed.set_visible(True)
+            self._grid_sel = None
+            # The selection starts on the displayed image's tile (§5.14,
+            # the owner's amendment): the tile of the image the entry
+            # pins — the pin's tile in manual mode (re-entering returns
+            # to the position the user left), the newest tile in live
+            # mode, the newest when nothing is displayed. The re-anchor
+            # handles version drift (a rewrite of the displayed file
+            # keeps the selection on its image).
+            snap = self.snapshot
+            self._grid_sel_key = ((snap.path, snap.mtime_ns)
+                                  if snap is not None else None)
+            self.on_rescan()           # fresh derivation + refresh (sync)
+            self._grid_refresh(center_sel=True)  # the selection centred (§5.14)
+            self._grid_start_poll()
+
+        def _grid_teardown(self):
+            """The mechanical half of leaving the grid (also the
+            shutdown path): hide it, stop the canvas observation,
+            supersede the in-flight tile-decode batch, and discard the
+            view-scoped state (the cache, the children, the selection —
+            §10: a re-entry decodes afresh)."""
+            self.grid_active = False
+            if "grid" in self._layers:
+                self._layers.remove("grid")
+            self._grid_fixed.set_visible(False)
+            self._grid_stop_poll()
+            self._grid_gen_advance()
+            self._grid_cache.clear()
+            for child in self._grid_children:
+                self._grid_fixed.remove(child)
+            self._grid_children = []
+            self._grid_sel = None
+            self._grid_sel_key = None
+            self._grid_geom = None
+            self._grid_open_pending = None
+            self._grid_ids = []
+            self._grid_sel_child = None
+            self._grid_hides_pip = False
+            self._grid_offset = 0
+
+        def _grid_leave(self):
+            """t / Esc / a successful Enter (R39/§5.14): leave the grid
+            — display the pinned image (the snapshot was never replaced
+            by grid traffic: the cached frame reappears instantly),
+            restore the hidden PiP / info overlays unchanged (P6),
+            re-assert the display state underneath (a missing pin or the
+            waiting state falls back to the ordinary display rule,
+            R1/R8), and rescan. A pending Enter open is superseded (its
+            in-flight main decode discarded — the next rescan re-requests
+            what the display needs)."""
+            if not self.grid_active:
+                return
+            if self._grid_open_pending is not None:
+                self.current_gen += 1  # supersede the pending open
+            # The leave displays the pinned image; when it still needs a
+            # decode, that request is priority (§12.4 — the user is
+            # waiting for it, not for the tile backlog).
+            self._pin_priority = True
+            self._grid_teardown()
+            if self._pip_restore:
+                self._pip_ensure_visible()
+            self._pip_restore = False
+            if self._info_restore:
+                self._show_info()
+            self._info_restore = False
+            if self.snapshot is None and self.mode != "none":
+                if self.image_gone:
+                    self.show_image_gone()   # re-assert the message
+                else:
+                    self.show_waiting(None)  # re-assert the waiting state
+            self.on_rescan()
+
+        def _grid_open(self):
+            """Enter (R39/§5.14/§12.9): an ordinary decode request for
+            the selected image (the main slot, dual buffer); on success
+            the image displays, the pin moves to it (manual mode), and
+            the grid hides (_on_load_ok). The grid stays up — fully
+            interactive — until the result; a movement or size key
+            supersedes the pending open; a version that already failed
+            to decode (R15) is a no-op (its tile is the placeholder).
+            The selected image already displayed: an instant open — pin
+            and leave, no request (the frame is on canvas)."""
+            tiles = self._grid_tile_list()
+            if self._grid_sel is None or not tiles:
+                return
+            path, mtime, size = tiles[self._grid_sel]
+            if (path, mtime, size) in self.failed_versions:
+                return
+            snap = self.snapshot
+            if (snap is not None and snap.path == path
+                    and (snap.mtime_ns, snap.size) == (mtime, size)):
+                self.pinned_path = path  # already displayed: instant open
+                self._grid_leave()
+                return
+            # An open for this exact target is ALREADY in flight: a
+            # repeated Enter is a no-op — re-requesting would supersede
+            # the running decode and restart it, extending the wait with
+            # every impatient keypress (the rev-1.12 manual-testing
+            # finding: the image never appeared while Enter was pressed
+            # repeatedly). The grid hides when the result lands.
+            if self._grid_open_pending == (path, mtime, size):
+                return
+            self._grid_open_pending = (path, mtime, size)
+            self.current_gen += 1
+            # The user is waiting for THIS image: the display decode
+            # jumps the tile-decode backlog (the priority lane, §12.4 —
+            # the rev-1.12 manual-testing finding).
+            self.decoder.request(self.current_gen, path,
+                                 *self.decode_target(), priority=True)
+
+        def _grid_click(self, x, y):
+            """A canvas press in grid view (R39, §4.5/§5.14): the tile
+            under the press (`grid_index_at`, §12.3) is selected and
+            opened — the exact semantics of `Enter` on an already-
+            selected image: the pin moves to it and the grid leaves at
+            once; the decode rides the leave rescan's pinned branch (an
+            already-displayed tile is instant, a fresh one swaps in when
+            decoded, a failed version takes the ordinary R15 path). A
+            press off any tile (the empty grid, the area past the tiles)
+            is ignored. The caller (_on_canvas_click) resets the R19
+            double-click detector so a fast second press — which lands
+            in single-image view, the grid already left — cannot toggle
+            full screen."""
+            geom = self._grid_geom
+            if geom is None:
+                return
+            cols, _rows, tile = geom
+            scroll_y = self._grid_offset * (tile + GRID_GAP_PX)
+            tiles = self._grid_tile_list()
+            idx = grid_index_at(x, y, cols, tile, len(tiles), scroll_y)
+            if idx is None:
+                return
+            path, _mtime, _size = tiles[idx]
+            if (path, _mtime, _size) in self.failed_versions:
+                return  # a failed version: nothing to show (R15, like Enter)
+            self._grid_select(idx, tiles)
+            self.pinned_path = path
+            # The display decode rides the leave rescan's pinned branch —
+            # mark it priority (§12.4) so it jumps the tile backlog.
+            self._pin_priority = True
+            self._grid_leave()
+
+        def _grid_move_sel(self, key):
+            """A grid movement key (R39/§5.14): the clamped no-wrap move
+            (grid_move, §12.3), then the outline, the scroll-to-visible
+            and the on-demand decode requests for the newly visible
+            tiles. No R30 feedback — the selection moving IS the
+            feedback (§5.14)."""
+            tiles = self._grid_tile_list()
+            if not tiles:
+                return
+            cols, _rows, _tile = self._grid_geom or (1, 1, GRID_TILE_DEFAULT)
+            idx = grid_move(self._grid_sel if self._grid_sel is not None
+                            else len(tiles) - 1,
+                            len(tiles), key, cols, _rows)
+            self._grid_select(idx, tiles)
+
+        def _grid_select(self, idx, tiles=None):
+            """Move the selection to `idx` (clamped): the outline moves,
+            the view scrolls to keep the tile visible (the only scrolling
+            the grid does, §5.14), the visible tiles decode on demand
+            (§12.5), and a pending Enter open is superseded (the user
+            moved on)."""
+            tiles = tiles if tiles is not None else self._grid_tile_list()
+            if not tiles:
+                self._grid_sel = None
+                self._grid_sel_key = None
+                return
+            idx = max(0, min(idx, len(tiles) - 1))
+            self._grid_sel = idx
+            path, mtime, _size = tiles[idx]
+            self._grid_sel_key = (path, mtime)
+            self._grid_open_pending = None
+            self._grid_refresh(ensure_sel=True)  # the window + outline + decodes
+
+        def _grid_resize(self, step):
+            """z / Shift+Z (D25/§5.14): one step along GRID_TILE_SIZES
+            (ascending with z, descending with Shift+Z, wrapping); the
+            grid re-lays out and the visible tiles re-decode at the new
+            size (the in-flight batch is superseded; the cache is keyed
+            by (path, version, tile size) — the old sizes' entries linger
+            unused until the leave). The size is session-persistent
+            (kept across leave/re-enter, unchanged by single-image
+            browsing)."""
+            sizes = GRID_TILE_SIZES
+            try:
+                i = sizes.index(self._grid_tile)
+            except ValueError:
+                i = sizes.index(GRID_TILE_DEFAULT)
+            self._grid_tile = sizes[(i + step) % len(sizes)]
+            self._grid_gen_advance()  # the old batch's results are useless
+            self._grid_refresh(ensure_sel=True)  # re-layout + the selection's
+                                      # window (the identities include the
+                                      # size — the reconcile rebuilds)
+
+        def _grid_tile_list(self):
+            """The current tile list (oldest first, §5.14) from the last
+            scan's navigation list."""
+            return grid_tiles(self._nav_ordered)
+
+        def _grid_layout(self, count):
+            """(Re)layout the grid (§5.14): the pure grid_geometry (§12.3)
+            decides the columns and the visible-row budget from the
+            CANVAS allocation (the stable viewport — the layout is NEVER
+            derived from widget state, and the windowed Gtk.Fixed's
+            minimum is bounded by the window so it always fits the
+            canvas). The leftover space is padded EQUALLY: the padding
+            is folded into the tile positions (horizontal always;
+            vertical when the whole grid fits without scrolling)."""
+            w = self._canvas.get_width()
+            h = self._canvas.get_height()
+            if not w or not h:
+                w = self._init_w
+                h = max(1, self._init_h - 47)
+            w, h = int(w), int(h)
+            cols, rows = grid_geometry(w, h, self._grid_tile, count)
+            self._grid_geom = (cols, rows, self._grid_tile)
+            pitch = self._grid_tile + GRID_GAP_PX
+            content_w = cols * pitch - GRID_GAP_PX
+            pad_x = max(0, (w - content_w) // 2)
+            need_rows = max(1, -(-count // cols))
+            content_h = need_rows * pitch - GRID_GAP_PX
+            scrollable = need_rows > rows
+            pad_y = max(0, (h - content_h) // 2) if not scrollable else 0
+            self._grid_pad = (pad_x, pad_y)
+            return cols, rows
+
+        def _grid_refresh(self, ensure_sel=False, center_sel=False):
+            """Re-derive the grid from the navigation list and apply it
+            (§5.14/D24 — every rescan: new tiles join at the newest end,
+            deletions drop out, the selection follows its image via
+            grid_reanchor), then realize the VISIBLE rows' tile widgets
+            (the windowed Gtk.Fixed — only they exist, so the container's
+            minimum is bounded by the window), move the outline, assert
+            the empty-grid message (the fourth R16 exception), and request
+            the visible+prefetch tiles' decodes (§12.5).
+
+            ensure_sel: whether the offset may move to keep the selection
+            visible — TRUE for entry, movement, z/resize (the keyboard
+            rule, §5.14); FALSE for plain rescans and the wheel (the
+            user's view position is preserved; only the out-of-range
+            clamp applies)."""
+            if not self.grid_active:
+                return
+            tiles = self._grid_tile_list()
+            old_geom = self._grid_geom  # BEFORE the re-layout
+            self._grid_layout(len(tiles))
+            desired = [(p, m, s, self._grid_tile) for (p, m, s) in tiles]
+            # Re-anchor the selection (follows its image; None → newest).
+            idx = grid_reanchor(desired, self._grid_sel_key)
+            self._grid_sel = idx
+            if idx is not None:
+                p, m, _s, _t = desired[idx]
+                self._grid_sel_key = (p, m)
+            else:
+                self._grid_sel_key = None
+            # The row-snapped window: clamp the offset into range; move
+            # it to keep the selection visible when the caller asks OR
+            # when the geometry changed (a resize / the fallback→real
+            # canvas transition / z: an offset decided for the old
+            # geometry may leave the selection outside the new window —
+            # the probe-measured rev-1.12 finding). A plain rescan with
+            # a stable geometry never re-scrolls (the wheel view holds).
+            cols, vis, _tile = self._grid_geom
+            need = max(1, -(-len(desired) // cols))
+            max_off = max(0, need - vis)
+            self._grid_offset = max(0, min(self._grid_offset, max_off))
+            if ((ensure_sel or center_sel
+                 or self._grid_geom != old_geom) and idx is not None):
+                sel_row = idx // cols
+                if center_sel:
+                    # ENTRY (§5.14, the owner's request): the selection's
+                    # row sits as close to the vertical CENTRE of the
+                    # window as the list's bounds allow (clamped at both
+                    # ends — the newest/oldest windows stay flush).
+                    self._grid_offset = max(0, min(
+                        sel_row - (vis - 1) // 2, max_off))
+                elif sel_row < self._grid_offset:
+                    self._grid_offset = min(sel_row, max_off)
+                elif sel_row >= self._grid_offset + vis:
+                    self._grid_offset = min(max(0, sel_row - vis + 1),
+                                            max_off)
+            # Reconcile the VISIBLE window's children with the tile
+            # identities (path, version, tile size) — reuse the matching
+            # widgets (moved to their new positions), replace the rest:
+            # a z change mismatches every identity → a full rebuild.
+            pad_x, pad_y = self._grid_pad
+            first = self._grid_offset * cols
+            last = min(len(desired), (self._grid_offset + vis) * cols)
+            pool = {}
+            for ch in self._grid_children:
+                pool[getattr(ch, "_riview_tile", None)] = ch
+            new_children = []
+            for idx2 in range(first, last):
+                tile4 = desired[idx2]
+                row, col = divmod(idx2, cols)
+                x = col * (self._grid_tile + GRID_GAP_PX) + pad_x
+                y = (row - self._grid_offset) * (self._grid_tile
+                                                 + GRID_GAP_PX) + pad_y
+                child = pool.pop(tile4, None)
+                if child is None:
+                    child = self._grid_make_child(tile4)
+                    self._grid_fixed.put(child, x, y)
+                else:
+                    self._grid_fixed.move(child, x, y)
+                new_children.append(child)
+            for ch in pool.values():
+                self._grid_fixed.remove(ch)
+            self._grid_children = new_children
+            self._grid_outline()
+            # The empty-grid message (R16, fourth exception): visible
+            # even in --fullscreen while the grid is up and empty; hidden
+            # whenever tiles exist (the grid covers the canvas).
+            if not desired:
+                self.waiting_label.set_text("Waiting for images…")
+                self.waiting_label.set_visible(True)
+            else:
+                self.waiting_label.set_visible(False)
+            self._grid_request_visible()
+
+        def _grid_make_child(self, tile):
+            """One tile widget (§12.7): a Gtk.Box wrapping a Gtk.Picture
+            sized to the current tile (the cell is the tile-size
+            bounding box; the image aspect-fits inside it, centred — the
+            same proven plain-texture path as the main picture and the
+            PiP). The paintable comes from the tile cache / the decode
+            result (_grid_paint); a failed version renders the
+            placeholder (the gray box, R15)."""
+            child = Gtk.Box()
+            pic = Gtk.Picture()
+            pic.set_content_fit(Gtk.ContentFit.CONTAIN)
+            pic.set_size_request(self._grid_tile, self._grid_tile)
+            child.append(pic)
+            child._riview_tile = tile      # the reconcile identity
+            child._riview_pic = pic
+            self._grid_paint(child, tile)
+            return child
+
+        def _grid_paint(self, child, tile):
+            """Apply a tile's current visual (§12.7): the cached texture,
+            the placeholder for a failed version (R15), or blank while a
+            decode is in flight."""
+            path, mtime, size, tile_sz = tile
+            pic = child._riview_pic
+            tex = self._grid_cache.get((path, mtime, size, tile_sz))
+            if tex is _GRID_FAILED:
+                pic.set_paintable(None)
+                pic.add_css_class("riview-grid-missing")
+            else:
+                if tex is not None:
+                    pic.set_paintable(tex)
+                else:
+                    pic.set_paintable(None)
+                pic.remove_css_class("riview-grid-missing")
+
+        def _grid_outline(self):
+            """The selection indication (D24/§5.14): the 2 px #ffffb5
+            outline lives on the selected tile widget via a CSS class —
+            explicit CSS on the riview-grid provider, never the theme's
+            selection/focus ring (it varies across desktops, and the
+            FlowBox never holds GTK focus — the keys are handled at the
+            window level, §12.9). Unselected tiles have no outline; no
+            hover, no animation. Applied in full screen and to a
+            selected placeholder tile alike; no marker for the pinned
+            image's tile (owner-confirmed)."""
+            new_child = None
+            if self._grid_sel is not None and self._grid_geom is not None:
+                # The selection is a GRID index; the realized children are
+                # the visible window's slots (the offset mapping — a
+                # global index would point outside the window and the
+                # box would vanish after every scroll, the rev-1.12
+                # manual-testing finding).
+                slot = self._grid_sel - self._grid_offset * self._grid_geom[0]
+                if 0 <= slot < len(self._grid_children):
+                    new_child = self._grid_children[slot]
+            if new_child is not self._grid_sel_child:
+                if self._grid_sel_child is not None:
+                    self._grid_sel_child.remove_css_class("riview-grid-sel")
+                if new_child is not None:
+                    new_child.add_css_class("riview-grid-sel")
+                self._grid_sel_child = new_child
+
+        def _grid_wheel(self, controller, dx, dy):
+            """The wheel (rev 1.12 owner amendment, §5.14): the row-
+            snapped offset moves by whole rows — only complete rows are
+            ever on screen. The new window's tiles are realized and the
+            decode requests follow (§12.5). Returns True (consumed)."""
+            if not self.grid_active or self._grid_geom is None:
+                return True
+            tiles = self._grid_tile_list()
+            if not tiles:
+                return True
+            cols, vis, _tile = self._grid_geom
+            need = max(1, -(-len(tiles) // cols))
+            max_off = max(0, need - vis)
+            step = int(round(dy)) if dy else 0
+            if step == 0 and dx:
+                step = int(round(dx))
+            self._grid_offset = max(0, min(self._grid_offset + step, max_off))
+            self._grid_refresh()
+            return True
+
+        def _grid_request_visible(self):
+            """On-demand tile decode with a BOUNDED backlog (§5.14/§12.5,
+            the rev-1.12 manual-testing finding): the visible rows (the
+            ScrolledWindow's adjustment; before it is allocated, the
+            geometry's whole row budget) plus GRID_PREFETCH_ROWS beyond
+            each edge — but at most GRID_DECODE_BACKLOG decodes queued or
+            running, ORDERED NEAREST THE SELECTION'S ROW FIRST. Cached
+            tiles repaint from the cache; failed versions show the
+            placeholder (no retry — R15, the failure is cached per
+            (version, tile size) too); the rest compete for the backlog
+            budget through the grid generation family (one batch per
+            generation — a z change or a leave supersedes it). Called on
+            layout, selection movement, scrolling, and as results arrive
+            (the top-up keeps the pipeline full)."""
+            tiles = self._grid_tile_list()
+            if not tiles or self._grid_geom is None:
+                return
+            cols, rows, tile = self._grid_geom
+            first_row = max(0, self._grid_offset - GRID_PREFETCH_ROWS)
+            last_row = self._grid_offset + rows + GRID_PREFETCH_ROWS
+            lo = first_row * cols
+            hi = min(len(tiles), (last_row + 1) * cols)
+            sel_row = (self._grid_sel // cols if self._grid_sel is not None
+                       else last_row)
+            needed = []
+            for idx in range(lo, hi):
+                path, mtime, size = tiles[idx]
+                key = (path, mtime, size, tile)
+                if key in self._grid_cache:
+                    continue
+                if (path, mtime, size) in self.failed_versions:
+                    self._grid_cache[key] = _GRID_FAILED
+                    self._grid_paint_child_at(idx,
+                                              (path, mtime, size, tile))
+                    continue
+                if path in self._grid_inflight:
+                    continue
+                needed.append((abs(idx // cols - sel_row), idx,
+                               path, mtime, size))
+            budget = GRID_DECODE_BACKLOG - len(self._grid_inflight)
+            needed.sort(key=lambda it: it[0])  # nearest the selection first
+            for _dist, _idx, path, _mtime, _size in needed[:max(0, budget)]:
+                self._grid_inflight.add(path)
+                self.decoder.request(self.grid_gen, path, tile, tile)
+
+        def _grid_paint_child_at(self, idx, tile):
+            """Repaint the tile at the grid index — only realized when it
+            is inside the visible window (the offset's slot mapping)."""
+            slot = idx - self._grid_offset * self._grid_geom[0]
+            if 0 <= slot < len(self._grid_children):
+                self._grid_paint(self._grid_children[slot], tile)
+
+        def _grid_gen_advance(self):
+            """Supersede the in-flight tile-decode batch (a tile-size
+            change, a leave): the next family generation — the old
+            batch's results are dropped wholesale (§12.5)."""
+            self.grid_gen -= 1
+            self._grid_inflight.clear()
+
+        def _on_grid_result(self, path, pixbuf, error):
+            """A grid-slot decode result (§12.5): fills the view-scoped
+            tile cache at the current tile size and repaints the tile —
+            never the main snapshot, the fit pass, the header, or the
+            PiP. A failure records the version once (R15 — one stderr
+            line, the same failed-version set the main and PiP slots
+            use) and the tile renders as the placeholder; no retry until
+            the version changes, and none on a tile-size change of a
+            failed version (the failure is cached per tile size too).
+            The texture is a plain Gdk.Texture — the proven paintable
+            path (the _grid_texture seam keeps this headless-testable)."""
+            self._grid_inflight.discard(path)
+            obs = self.observer.get(path)
+            mtime = obs.mtime_ns if obs else -1
+            size = obs.size if obs else -1
+            if error is not None:
+                version = (path, mtime, size)
+                if version not in self.failed_versions:
+                    self.failed_versions.add(version)
+                    print(f"riview: warning: could not load {path}: "
+                          f"{error}", file=sys.stderr)
+                self._grid_cache[(path, mtime, size,
+                                  self._grid_tile)] = _GRID_FAILED
+            else:
+                self._grid_cache[(path, mtime, size,
+                                  self._grid_tile)] = self._grid_texture(
+                                      pixbuf)
+            # repaint the tile if it is still on the grid at this spot
+            tiles = self._grid_tile_list()
+            for idx, (p, m, s) in enumerate(tiles):
+                if p == path and (m, s) == (mtime, size):
+                    self._grid_paint_child_at(idx, (p, m, s,
+                                                    self._grid_tile))
+                    break
+            # The top-up (§5.14/§12.5): the freed backlog slot goes to the
+            # next tile nearest the selection — the pipeline stays full.
+            self._grid_request_visible()
+
+        def _grid_texture(self, pixbuf):
+            """The tile texture (the Gdk.Texture seam — the same proven
+            paintable path as the main picture and the PiP, §12.7)."""
+            return Gdk.Texture.new_for_pixbuf(pixbuf)
+
+        def _load_texture(self, pixbuf):
+            """The main-display texture (the same proven paintable path;
+            the seam exists so the headless suite can drive _on_load_ok
+            without a GdkPixbuf)."""
+            return Gdk.Texture.new_for_pixbuf(pixbuf)
+
+        def _grid_start_poll(self):
+            if self._grid_poll_id is None:
+                self._grid_poll_id = GLib.timeout_add(GRID_POLL_MS,
+                                                      self._grid_poll)
+
+        def _grid_stop_poll(self):
+            if self._grid_poll_id is not None:
+                GLib.source_remove(self._grid_poll_id)
+                self._grid_poll_id = None
+
+        def _grid_poll(self):
+            """The 50 ms canvas-size observation while the grid shows
+            (GTK4 has no resize signal — the R30 constraint; the R33
+            1.8.3 pattern): a window resize or a full-screen toggle
+            re-lays the grid out (§5.14) and re-requests the visible
+            tiles at the new geometry. Also fires once after the first
+            allocation (the pre-map layout used the estimated canvas).
+            Zero-argument + a True return keeps the source (§13.2)."""
+            if not self.grid_active:
+                self._grid_poll_id = None
+                return False
+            state = (self._canvas.get_width(), self._canvas.get_height())
+            if state != self._grid_last_canvas:
+                self._grid_last_canvas = state
+                self._grid_refresh()
+            return True
+
+        def _grid_relayout(self):
+            """One-shot deferred re-layout after a full-screen toggle
+            (the new canvas dimensions land only after the change — no
+            resize signal, §12.7; the 50 ms observation is the safety
+            net). No-argument + a False return — the GLib timeout
+            contract (§13.2)."""
+            if self.grid_active:
+                self._grid_refresh(ensure_sel=True)
+            return False
 
         def on_rescan(self):
             cands = scan_candidates(self.dir_abs, self.exts, self.only_path)
@@ -2512,6 +3524,19 @@ def _gui_classes():
             else:
                 main, previews = cands, []
             self._rescan_pip(previews, now_mono, now_wall)
+            # Thumbnail grid (R39, rev 1.12): the navigation list is the
+            # grid's source — re-derived from the scan on EVERY rescan
+            # (§5.14/D24: new tiles join at the newest end, deletions
+            # drop out, the selection follows its image). Computed before
+            # the display branches (the file-target first display below
+            # returns early); the refresh re-anchors the selection and
+            # requests the visible tiles' decodes (§12.5).
+            settled_main = [c for c in main
+                            if is_settled(self.observer[c[0]], now_mono,
+                                          now_wall, self.settle_s)]
+            self._nav_ordered = order_cands(settled_main)
+            if self.grid_active:
+                self._grid_refresh()
             if self._pin_first_display:
                 # File target first display (R21, rev 1.7.4): an
                 # immediate load — no settle wait (later in-place updates
@@ -2622,7 +3647,9 @@ def _gui_classes():
             # In-place update settled (R4) — or the pin reappeared after
             # being gone (no snapshot / different path): (re)display it.
             self.current_gen += 1
-            self.decoder.request(self.current_gen, pinned, *self.decode_target())
+            self.decoder.request(self.current_gen, pinned, *self.decode_target(),
+                                 priority=self._pin_priority)
+            self._pin_priority = False  # one-shot (the §12.4 priority lane)
 
         # -- cycle mode (rev 1.6, R27–R29, §5.7) --------------------------------
         def _rescan_cycle(self, cands, now_mono, now_wall):
@@ -2730,7 +3757,11 @@ def _gui_classes():
             sizing state."""
             self._feedback_hide()
             self._hide_info()
-            self._help_label.set_text(HELP_TEXT)
+            # R32 grid variant (§5.14, rev 1.12): while the grid shows,
+            # the help lists the GRID keys (the h/? pre-step runs before
+            # the grid branch, so this is reached in grid view too).
+            self._help_label.set_text(GRID_HELP_TEXT if self.grid_active
+                                      else HELP_TEXT)
             self._help_label.set_visible(True)
             self._help_visible = True
 
@@ -3109,7 +4140,13 @@ def _gui_classes():
                     f"Could not load {os.path.basename(error_path)} — see stderr")
             else:
                 self.waiting_label.set_text("Waiting for images…")
-            self.waiting_label.set_visible(not self.fullscreen_mode)  # R16
+            # R16 (rev 1.12): hidden in --fullscreen — EXCEPT the
+            # empty-grid message while the grid is up (the fourth R16
+            # exception). While grid_active the LABEL belongs to the
+            # grid refresh (it asserts visibility per the grid state on
+            # every rescan) — a mid-pump show_waiting leaves it alone.
+            if not self.grid_active:
+                self.waiting_label.set_visible(not self.fullscreen_mode)
             self.title_widget.set_title("riview")
             self.title_widget.set_subtitle(self._subtitle
                                            + self._cycle_suffix())
@@ -3126,7 +4163,11 @@ def _gui_classes():
             if self._info_visible:
                 self._info_update()  # R33: no displayed image → `no information`
             self.waiting_label.set_text(IMAGE_GONE_TEXT)
-            self.waiting_label.set_visible(not self.fullscreen_mode)  # R16
+            # R16: hidden in --fullscreen; while the grid shows the
+            # label belongs to the grid refresh (§5.14) — the grid's
+            # own empty-grid message governs it.
+            if not self.grid_active:
+                self.waiting_label.set_visible(not self.fullscreen_mode)
             self.title_widget.set_title("riview")
             self.title_widget.set_subtitle(self._subtitle
                                            + self._cycle_suffix())
@@ -3134,6 +4175,16 @@ def _gui_classes():
 
         def _pump(self):
             for gen, path, pixbuf, error in self.decoder.results():
+                if gen < _GRID_GEN_LIMIT:
+                    # R39 (rev 1.12): the grid tile slot — a third,
+                    # negative generation family, disjoint from both the
+                    # main slot's positive counter and the PiP's negative
+                    # range by the 10^9 offset (§12.5); a stale batch (an
+                    # older, more-negative generation — superseded by a
+                    # z change or a leave) is dropped wholesale.
+                    if gen == self.grid_gen:
+                        self._on_grid_result(path, pixbuf, error)
+                    continue
                 if gen < 0:
                     # R38 (rev 1.11): the PiP display slot — its
                     # generations are NEGATIVE and disjoint from the main
@@ -3187,7 +4238,7 @@ def _gui_classes():
             # set_paintable + texture: the non-deprecated display API
             # (set_pixbuf is deprecated in GTK >= 4.10; a Pixbuf itself is
             # not a Gdk.Paintable, so wrap it in a texture — §13.2).
-            self.picture.set_paintable(Gdk.Texture.new_for_pixbuf(pixbuf))
+            self.picture.set_paintable(self._load_texture(pixbuf))
             self.waiting_label.set_visible(False)
             self._cycle_first_req = None
             self._dims = (pixbuf.get_width(), pixbuf.get_height())
@@ -3199,6 +4250,20 @@ def _gui_classes():
             self.set_title(os.path.basename(path))
             if self._info_visible:
                 self._info_update()  # R33: update-on-swap (§5.10)
+            if self.grid_active:
+                # R39/§12.9: a successful Enter open — the pin moves to
+                # the opened image (manual mode) and the grid hides. A
+                # superseded open (the user moved on / left before the
+                # result) just displays behind the grid (dual buffer).
+                obs_v = (path, obs.mtime_ns if obs else -1,
+                         obs.size if obs else 0)
+                if self._grid_open_pending is not None \
+                        and self._grid_open_pending == obs_v:
+                    self._grid_open_pending = None
+                    self.pinned_path = path
+                    self._grid_leave()
+                else:
+                    self._grid_refresh()
 
         def _on_load_error(self, path, error):
             obs = self.observer.get(path)
@@ -3212,6 +4277,14 @@ def _gui_classes():
                 # advance reselects (failed versions are skipped, R15)
                 self.show_waiting(path)
             # else: dual buffer — the current image stays (R7)
+            if self.grid_active:
+                # R39: the Enter open failed — the pending target is
+                # cleared (the pin is unchanged), the version is recorded
+                # (above, R15) and its tile renders as the placeholder.
+                if (self._grid_open_pending is not None
+                        and self._grid_open_pending[0] == path):
+                    self._grid_open_pending = None
+                self._grid_refresh()
 
         # -- keyboard shortcuts (R18, R23, design §12.9) -----------------
         def _on_key(self, controller, keyval, keycode, state):
@@ -3284,6 +4357,64 @@ def _gui_classes():
                 return True
             if self._help_visible:
                 self._hide_help()  # R32 — covers the Ctrl+C copy too
+            # Thumbnail grid (R39/R40, rev 1.12, §12.9): a pre-dispatch
+            # branch (the help_visible pre-step pattern) — while the grid
+            # shows, the grid key set is dispatched and the single-image
+            # keys are NO-OPS (no R30 feedback in grid view; Ctrl+C has
+            # nothing to copy — the pinned image is not displayed, R34).
+            # h/? was handled above (it shows the GRID help text);
+            # q/f work as usual; everything else is consumed silently.
+            if self.grid_active:
+                if keyval in (Gdk.KEY_t, Gdk.KEY_T):
+                    self._grid_leave()
+                    return True
+                if keyval == Gdk.KEY_Escape:
+                    # The R18 stack-walk: the LAST-ENTERED layer peels
+                    # first — f-while-grid entered full screen above the
+                    # grid, so Esc un-fullscreens first (the grid stays);
+                    # otherwise the grid itself peels (the grid key
+                    # list's `t / Esc  leave the grid`).
+                    layer = self._layer_pop()
+                    if layer == "fullscreen":
+                        self._set_fullscreen(False)
+                    else:
+                        self._grid_leave()
+                    return True
+                if keyval == Gdk.KEY_Right:
+                    self._grid_move_sel("right")
+                    return True
+                if keyval == Gdk.KEY_Left:
+                    self._grid_move_sel("left")
+                    return True
+                if keyval == Gdk.KEY_Up:
+                    self._grid_move_sel("up")
+                    return True
+                if keyval == Gdk.KEY_Down:
+                    self._grid_move_sel("down")
+                    return True
+                if keyval == Gdk.KEY_Home:
+                    self._grid_move_sel("home")
+                    return True
+                if keyval == Gdk.KEY_End:
+                    self._grid_move_sel("end")
+                    return True
+                if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter,
+                              Gdk.KEY_ISO_Enter):
+                    self._grid_open()
+                    return True
+                if keyval == Gdk.KEY_z:
+                    self._grid_resize(+1)
+                    return True
+                if keyval == Gdk.KEY_Z:
+                    self._grid_resize(-1)
+                    return True
+                if keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+                    self.close()
+                    return True
+                if keyval in (Gdk.KEY_f, Gdk.KEY_F):
+                    self._set_fullscreen(not self.fullscreen_mode)
+                    return True
+                return True  # every other key: a no-op in grid view (R39)
             if is_copy:
                 self._copy_prompt()  # R34: a no-op when nothing to copy
                 return True
@@ -3296,9 +4427,15 @@ def _gui_classes():
             if keyval in (Gdk.KEY_f, Gdk.KEY_F):
                 self._set_fullscreen(not self.fullscreen_mode)
                 return True
-            if keyval == Gdk.KEY_Escape and self.fullscreen_mode:
-                self._set_fullscreen(False)
-                return True
+            if keyval == Gdk.KEY_Escape:
+                # R18 (rev 1.12): the layer stack — the last-entered
+                # layer peels first; with no grid ever entered this is
+                # the plain un-fullscreen (the stack holds full screen).
+                layer = self._layer_pop()
+                if layer == "fullscreen" or self.fullscreen_mode:
+                    self._set_fullscreen(False)
+                    return True
+                return False
             if keyval == Gdk.KEY_Left:
                 self._cycle_stop()  # cycle mode: exit first (R27)
                 self._nav(-1)
@@ -3362,6 +4499,14 @@ def _gui_classes():
                 # on/off (§5.13) — a display key, cycle mode keeps
                 # running; no-op outside preview mode.
                 self._toggle_preview()
+                return True
+            if keyval in (Gdk.KEY_t, Gdk.KEY_T):
+                # R39 (rev 1.12): enter the thumbnail grid — pin the
+                # displayed image and show the grid (§5.14); a display
+                # key, no R30 feedback (the grid appearing is the visible
+                # change). While the grid shows, t is handled by the
+                # grid pre-dispatch branch above (leave).
+                self._grid_enter()
                 return True
             if keyval in (Gdk.KEY_c, Gdk.KEY_C):
                 started = self._cycle_start()  # no-op while already cycling
@@ -3724,8 +4869,11 @@ def _gui_classes():
             self.header.set_visible(not on)
             self._feedback_hide()
             if on:
+                self._layer_push("fullscreen")  # the R18 layer stack
                 self.fullscreen()
             else:
+                if "fullscreen" in self._layers:
+                    self._layers.remove("fullscreen")
                 self.unfullscreen()
             # R33 (§5.10): the prompt information overlay SURVIVES the
             # toggle — repositioned from the new canvas dimensions once
@@ -3740,13 +4888,28 @@ def _gui_classes():
             # swap — dual buffer).
             if self.pip_snapshot is not None:
                 GLib.timeout_add(250, self._pip_reposition)
+            # R39 (rev 1.12, §5.14): the grid re-lays out on the new
+            # canvas once the toggle has landed (deferred one-shot; the
+            # 50 ms observation is the safety net — no resize signal).
+            if self.grid_active:
+                GLib.timeout_add(250, self._grid_relayout)
 
         def _on_canvas_click(self, gesture, n_presses, x, y):
             """R19: a left double-click on the canvas toggles full screen,
             same as `f`. The binding has no Gtk.GestureMultiPress /
             EventControllerPointer (§13.2), so the double-click is detected
             manually: two left presses within DOUBLE_CLICK_S.
-            """
+
+            R39 (rev 1.12): a press while the grid shows dispatches the
+            GRID click instead (§5.14) — the tile under the press is
+            selected and opened, the grid leaves at once — and the
+            double-click detector is reset: the fast second press of a
+            double-click lands in single-image view (the grid already
+            left) and must not toggle full screen."""
+            if self.grid_active:
+                self._grid_click(x, y)
+                self._last_canvas_click_s = -1.0  # absorb the double-click
+                return
             now = time.monotonic()
             if now - self._last_canvas_click_s <= DOUBLE_CLICK_S:
                 self._last_canvas_click_s = -1.0
@@ -3798,6 +4961,8 @@ def _gui_classes():
                 self.window._hide_help()
                 self.window._hide_info()
                 self.window._pip_hide()  # R38: the PiP is hidden on shutdown
+                if getattr(self.window, "grid_active", False):
+                    self.window._grid_teardown()  # R39: the grid is discarded
                 if self.window.watcher is not None:
                     self.window.watcher.stop()
                 if self.window.decoder is not None:
