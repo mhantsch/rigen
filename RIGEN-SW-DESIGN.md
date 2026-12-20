@@ -51,12 +51,15 @@ sdcpp-setup-lemonade/
 ├── vary                   # prompt-spec expander: {a|b|c} → one prompt per combination
 ├── README.md              # usage summary, examples, exit codes
 ├── RIGEN-SW-SPECIFICATION.md
+├── VARY-SW-SPEC-AND-DESIGN.md   # vary: the alternation-expander spec (rev 1.1
+│                                #   adds stacked groups + escapes — implemented as `vary` 1.1.0)
 ├── RIGEN-SW-DESIGN.md     # this document
 └── tests/
     ├── mock_lemond.py     # fake lemond HTTP server (tests + manual smoke tests; also
     │                      #   serves the /api/v1/models metadata catalog)
     ├── fake_sd_server.py  # fake sd-server (SDAPI + progress) for direct-mode tests (§12)
-    └── test_rigen.py      # unittest suite mirroring spec §11
+    ├── test_rigen.py      # unittest suite mirroring spec §11
+    └── test_vary.py       # vary suite mirroring VARY-SW-SPEC-AND-DESIGN.md §9
 ```
 
 ---

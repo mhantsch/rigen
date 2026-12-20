@@ -830,15 +830,34 @@ class DirectModeTestCase(RigTestCase):
         raise AssertionError(f"fake sd-server log never reached {n} request(s)")
 
     def assert_no_orphans(self):
-        r = subprocess.run(["pgrep", "-f", "fake_sd_server.py"],
-                           capture_output=True, text=True)
+        """No fake sd-server of THIS test may outlive the test (§12.3).
+
+        Scoped to this test's temp dir: every fake server this suite spawns
+        takes its model paths from the tmp catalog, so its argv carries the
+        tmp path — while unrelated rigen sessions on this machine (the
+        user's own live generations and their pollers) never do. A bare
+        `pgrep -f fake_sd_server.py` cannot make that distinction and fails
+        spuriously whenever anything rigen-ish runs concurrently."""
+        r = subprocess.run(
+            ["pgrep", "-f",
+             f"fake_sd_server\\.py.*{re.escape(str(self.tmp))}"],
+            capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0,
                             f"orphan fake sd-server process(es): {r.stdout}")
 
     def assert_no_poller(self):
-        """No rigen --_sd-poll process may outlive the parent (spec §6.10)."""
-        r = subprocess.run(["pgrep", "-f", "_sd-poll"],
-                           capture_output=True, text=True)
+        """No progress poller of THIS test's rigen may outlive it (§6.10).
+
+        Scoped to this test's temp dir: rigen passes the poller the
+        RESOLVED preview path (out_dir is .resolve()d before the spawn), so
+        every poller of this run carries the tmp path in its argv, while
+        the user's own concurrent pollers carry their own output paths.
+        (A poller without --preview has pv='-' and no path to scope on —
+        the check is only invoked from preview tests; extend there if that
+        ever changes.)"""
+        r = subprocess.run(
+            ["pgrep", "-f", f"_sd-poll .*{re.escape(str(self.tmp))}"],
+            capture_output=True, text=True)
         self.assertNotEqual(r.returncode, 0,
                             f"orphan poller process(es): {r.stdout}")
 
@@ -1428,6 +1447,7 @@ class DirectModeTestCase(RigTestCase):
         self.assertIn('"steps": 20', p.stdout)
         self.assertFalse(self.sdlog.exists(), "dry-run must not start a server")
         self.assertFalse(self.logfile.exists(), "dry-run must not touch the generation API")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

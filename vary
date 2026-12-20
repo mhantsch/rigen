@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""vary — expand {a|b|c} alternation groups in a prompt spec.
+r"""vary — expand {a|b|c} alternation groups in a prompt spec.
 
 Reads a prompt "spec" (as arguments, or one spec per line on stdin), finds
 brace pairs, splits each brace section on '|', and prints one prompt per
@@ -11,14 +11,26 @@ option is picked randomly per group instead (repeated -n times).
          a short man
          a slender man
 
-  vary -r -n 3 "pick {one|two|three} of a {car|house}"
-      -> 3 prompts with random choices
+Groups may be NESTED (rev 1.1): an option may itself contain groups, which
+expand inside their own branch only —
+
+  vary "a {red|blue} coloured {box with {round|sharp} corners|ball}"
+      -> a red coloured box with round corners
+         a red coloured box with sharp corners
+         a red coloured ball               (a branch without groups)
+         a blue coloured ...
+
+A backslash always escapes the next character: the pair contributes that one
+character literally and is not structural (\{ \} \| for literal braces and
+bars, \\ for a literal backslash). Unmatched braces degrade to literal text
+(never an error) and emit one warning line on stderr per occurrence:
+
+  vary: unmatched '{' at position 6
 
 Intended to pipe varied prompts into other tools, e.g.:
   vary "{red|blue} {car|truck}" | rigen -m SD-1.5 -n 1 --out ./out
 
-Unmatched braces are kept literally; parts are trimmed; blank stdin lines
-are skipped. Stdlib only.
+Parts are trimmed; blank stdin lines are skipped. Stdlib only.
 """
 
 from __future__ import annotations
@@ -28,60 +40,169 @@ import itertools
 import random
 import sys
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROG = "vary"
 
 
-def _template(spec: str):
-    """Split a spec into (template, groups); groups = option lists, in order."""
-    template = []  # ("lit", text) / ("ph", [options])
-    groups = []
-    pos = 0
-    while True:
-        s = spec.find("{", pos)
-        if s == -1:
-            break
-        e = spec.find("}", s + 1)
-        if e == -1:
-            break  # unmatched '{' -> literal
-        options = [opt.strip() for opt in spec[s + 1:e].split("|")]
-        template.append(("lit", spec[pos:s]))
-        template.append(("ph", options))
-        groups.append(options)
-        pos = e + 1
-    template.append(("lit", spec[pos:]))
-    return template, groups
+def _warn(position, kind):
+    """R6: one stderr line per malformed-brace occurrence (1-based)."""
+    sys.stderr.write(f"{PROG}: unmatched {kind} at position {position}\n")
 
 
-def _render(template, choices) -> str:
-    it = iter(choices)
-    return "".join(next(it) if kind == "ph" else text for kind, text in template)
+def _parse(spec: str):
+    """Parse a spec into parts: ("lit", text) / ("grp", [option-parts, ...]).
+
+    Depth-aware (nested groups, R8) and escape-aware (R9: a backslash
+    always escapes the next character; the rest after an unmatched '{' is
+    taken verbatim). Malformed braces degrade to literal text and warn on
+    stderr (R6); a stray '}' is a literal character that warns."""
+    parts = []
+    lit = []
+    i = 0
+    n = len(spec)
+    while i < n:
+        c = spec[i]
+        if c == "\\":                      # R9: always escape the next char
+            if i + 1 < n:
+                lit.append(spec[i + 1])
+                i += 2
+            else:                          # nothing to escape: literal
+                lit.append(c)
+                i += 1
+            continue
+        if c == "{":
+            # find the matching unescaped '}' (depth-aware, R8)
+            j = i + 1
+            depth = 1
+            while j < n and depth:
+                cj = spec[j]
+                if cj == "\\":             # escape pair: skip, not structural
+                    j += 2
+                    continue
+                if cj == "{":
+                    depth += 1
+                elif cj == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth:                      # unmatched '{': literal rest (R6)
+                _warn(i + 1, "'{'")
+                lit.append(spec[i:])
+                break
+            parts.append(("lit", "".join(lit)))
+            lit = []
+            # options: split on unescaped '|' at the group's own depth;
+            # strip the RAW text (escapes intact), resolve at re-parse (R9)
+            parts.append(("grp", [_parse(o.strip())
+                                  for o in _split_options(spec[i + 1:j])]))
+            i = j + 1
+        elif c == "}":                     # stray '}': literal + warning (R6)
+            _warn(i + 1, "'}'")
+            lit.append(c)
+            i += 1
+        else:
+            lit.append(c)
+            i += 1
+    parts.append(("lit", "".join(lit)))
+    return parts
+
+
+def _split_options(content: str):
+    """Split a group's content on unescaped '|' at the group's own depth.
+
+    Escape pairs are kept verbatim (they resolve when the option text is
+    re-parsed); nested braces adjust the depth so their '|'s never split."""
+    options = []
+    cur = []
+    depth = 0
+    i = 0
+    n = len(content)
+    while i < n:
+        c = content[i]
+        if c == "\\":
+            cur.append(c)
+            if i + 1 < n:
+                cur.append(content[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+        elif c == "|" and depth == 0:
+            options.append("".join(cur))
+            cur = []
+            i += 1
+            continue
+        cur.append(c)
+        i += 1
+    options.append("".join(cur))
+    return options
+
+
+def _expand(parts) -> list:
+    """Depth-first, left-to-right expansion (R3/R8); yields >= 1 result.
+
+    Equivalent to itertools.product for flat specs (the first group varies
+    slowest) — the R5 invariant. Composition is prefix-major: for each
+    accumulated result in order, the group's branches run in option order,
+    each fully expanded (its own nested groups) before the next result —
+    §6's 21-line example fixes this order."""
+    results = [""]
+    for kind, val in parts:
+        if kind == "lit":
+            results = [r + val for r in results]
+        else:
+            out = []
+            for r in results:
+                for branch in val:
+                    out.extend(r + b for b in _expand(branch))
+            results = out
+    return results
+
+
+def _render_random(parts) -> str:
+    """One random branch per group on the chosen path (R4/D5): a branch
+    without nested groups draws nothing beyond itself."""
+    out = []
+    for kind, val in parts:
+        if kind == "lit":
+            out.append(val)
+        else:
+            out.append(_render_random(random.choice(val)))
+    return "".join(out)
 
 
 def vary_spec(spec: str) -> list:
-    """Expand one spec into its cartesian product (>= 1 element)."""
-    template, groups = _template(spec)
-    if not groups:
-        return [spec]
-    return [_render(template, combo) for combo in itertools.product(*groups)]
+    """Expand one spec into its cartesian product (>= 1 element).
+
+    Parses once (warnings fire here, once per occurrence — never per
+    output prompt) and walks the tree depth-first, left-to-right."""
+    return _expand(_parse(spec))
 
 
 def vary_random(spec: str, n: int) -> list:
-    """Expand one spec into n random combinations (>= 1 element)."""
-    template, groups = _template(spec)
-    if not groups:
-        return [spec]
-    return [_render(template, [random.choice(g) for g in groups]) for _ in range(n)]
+    """Expand one spec into n random combinations (>= 1 element).
+
+    Each of the n draws walks the tree independently, picking one branch
+    per group on the chosen path."""
+    parts = _parse(spec)
+    return [_render_random(parts) for _ in range(n)]
 
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(
         prog=PROG,
         description="Expand {a|b|c} groups in a prompt spec into multiple prompts "
-                    "(one per line). Multiple groups produce the cartesian product; "
+                    "(one per line). Groups may be nested; a backslash escapes the "
+                    "next character. Multiple groups produce the cartesian product; "
                     "-r picks random options instead.",
         epilog="Without arguments, specs are read from stdin, one per line "
-               "(e.g. vary < specs.txt | rigen -m SD-1.5).",
+               "(e.g. vary < specs.txt | rigen -m SD-1.5). Unmatched braces "
+               "are kept literally (with a warning on stderr).",
     )
     ap.add_argument("--version", action="version", version=f"{PROG} {VERSION}")
     ap.add_argument("-r", "--random", action="store_true",
