@@ -90,13 +90,22 @@ contains no `{ext}` and `--ext` is not empty, `.{ext}` is appended automatically
 
 `vary` expands `{a|b|c}` groups in a prompt spec into multiple prompts (one per
 line); multiple groups produce the cartesian product, `-r` picks random options
-(`-n N` repeats it N times).
+(`-n N` repeats it N times). Groups may be **nested** — an option may itself
+contain groups, which expand inside their own branch only:
 
 ```bash
 ./vary "a {tall|short|slender} man"          # 3 prompts
 ./vary -r -n 5 "pick {one|two|three}"        # 5 random prompts
+./vary "a {red|blue} coloured {box with {round|sharp} corners|ball}"
+                                             # 6 prompts — ball has no inner groups
 printf 'a {red|blue} sky\n' | ./vary | ./rigen -m SD-1.5 --count 2 --out ./out
 ```
+
+A backslash always escapes the next character (`\{`, `\}`, `\|` for literal
+braces and bars; a literal backslash needs `\\`). Unmatched braces degrade to
+literal text — never an error — and emit one warning line per occurrence on
+stderr (`vary: unmatched '{' at position N`). Full specification:
+`VARY-SW-SPEC-AND-DESIGN.md`.
 
 ### Exit codes
 
@@ -374,7 +383,8 @@ navigate the containing directory's images from there (1.7.4).
 ## Tests
 
 ```bash
-python3 tests/test_rigen.py -v      # rigen + vary
+python3 tests/test_rigen.py -v      # rigen (138 tests)
+python3 tests/test_vary.py -v       # vary (22 tests)
 python3 tests/test_riview.py -v     # riview (selection/settle logic + headless watcher/decode integration)
 ```
 
