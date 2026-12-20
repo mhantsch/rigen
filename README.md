@@ -177,15 +177,21 @@ cd out && ./riview
 ./riview out
 ./riview out --no-preview
 
-# Thumbnail grid (rev 1.12): `t` toggles a grid of the directory's
+# Thumbnail grid (rev 1.12/1.13): `t` toggles a grid of the directory's
 # settled images (one tile per image, oldest at the top left). The cursor
-# keys move the selection, Enter (or a click on a tile) displays that
-# image and closes the grid, `t`/`Esc` leave — back to the pinned image.
-# z/Shift+Z change the tile size (64–256 px). --grid starts directly in
-# the grid: the window opens at the size the newest image produces and
-# that image counts as pinned from startup. (Mutually exclusive with
-# --cycle.)
+# keys move the selection, Enter/t (or a click on a tile) display that
+# image and close the grid; Esc leaves too — back to the image that was
+# pinned when the grid was entered.
+# z/Shift+Z (or Ctrl+wheel) change the tile size (64–512 px; the scroll
+# position and the decoded tiles persist for the session, so popping in
+# and out of the grid and wheeling back a zoom re-decodes nothing).
+# --grid starts directly in the grid: the window opens at the size the
+# newest image produces and that image counts as pinned from startup.
+# (Mutually exclusive with --cycle.)
 ./riview out --grid
+
+# Suppress the one-shot "press h for help" overlay at startup (rev 1.13).
+./riview out --no-startup-hint
 
 # Headless: print the path of the image riview would display (or "none"),
 # no GUI, no settle wait — for scripts. By default preview files are
@@ -239,15 +245,44 @@ currently displayed image and starts the selection on **that image's tile**,
 with the view centred on it (re-entering the grid from a mid-list image
 returns to the same position). The cursor keys move the selection (clamped,
 no wrap; `Up`/`Down` one row keeping the column), `Home`/`End` jump to the
-oldest/newest tile, and **`Enter` — or a single click on a tile — displays
-that image and closes the grid**; `t`/`Esc` leave it showing the image that
-was pinned when the grid was entered. `z`/`Shift+Z` rotate the tile size
-(64 → 128 → 192 → 256 px and back, default 128 px; session-persistent).
-The mouse wheel scrolls the grid whole rows at a time; keyboard navigation
-always scrolls the selection back into view. While the grid is up the
-single-image keys are no-ops (except `q`/`f`/`h`/`?`) and the preview PiP
-overlay is hidden — it reappears (with the latest preview frame) when the
-grid closes; the keyboard help shows the grid keys while the grid is up.
+oldest/newest tile, and **`Enter` — or `t`, or a single click on a tile —
+display that image and close the grid** (rev 1.13: `t` accepts the
+selection); `Esc` leaves too, showing the image that was pinned when the
+grid was entered (the revert). `z`/`Shift+Z` rotate the tile size
+(64 → 128 → 192 → 256 → 384 → 512 px and back, default 128 px;
+session-persistent — the 384/512 rungs are the rev-1.13 addendum for
+HiDPI displays, where a 512-px texture maps 1:1 to the physical pixels of
+a 256-logical cell at scale factor 2), and **Ctrl+wheel** steps the same
+ladder without wrapping (rev 1.13) — and the view **centres the tile
+you're zooming into**: the pointer's tile when you start a zoom burst
+(the focus holds across the burst's notches and ends when you interact
+with the grid another way — no timeout), the selected tile for the
+keyboard `z`.
+The mouse wheel scrolls the grid **smoothly** (rev 1.13): a notch glides a
+quarter of the window height with a short ease-out instead of jumping,
+rapid notches accumulate, and keyboard movements glide too — partial tiles
+may show at the top and bottom edges, indicating more content in that
+direction (side edges always show complete tiles); not-yet-decoded tiles
+show a dark-grey placeholder ("an image will appear here"); keyboard
+navigation always scrolls the selection back into view. Decoded tiles
+**persist for the session** (rev 1.13): popping in and out of the grid —
+and wheeling back a zoom — re-decodes nothing; the cache is LRU-capped at
+64 MiB (roughly a thousand 128-px thumbnails). While the grid is
+up the single-image keys are no-ops (except `q`/`f`/`h`/`?`/`v` — `v`
+toggles the preview over the tiles, remembered for the session) and the
+keyboard help shows the grid keys while the grid is up. The window title
+follows the **selection**: the selected image's name and size/time, plus
+the watched directory (full path when it fits, then `~/…`, then `…/name`).
+
+Since rev 1.13, a **right-click** opens a menu of the available actions,
+each with its keyboard shortcut — fullscreen, follow newest, pause, slide
+show, delete, undo, prompt information, copy prompt, preview, grid, quit
+(the grid offers show-this-image / fullscreen / preview / leave / quit).
+Menu items that would do nothing right now are simply not shown. Every
+start also flashes a **five-second** `press h for help` hint
+(`--no-startup-hint` suppresses it). In very large grids, `PgUp`/`PgDn`
+page the selection almost a full view at a time (a bonus extra — not in
+the help overlay).
 
 `--grid` opens the viewer directly in the grid: the image a normal start
 would display is decoded before the window maps and sizes the window (the

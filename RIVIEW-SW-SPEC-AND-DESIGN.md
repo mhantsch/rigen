@@ -1,14 +1,23 @@
 # riview — Reloading Image Viewer — Software Specification & Design
 
-**Status:** rev 1.12 — **thumbnail grid view** (NEW, not yet implemented;
-`t` toggles a thumbnail grid over the directory's images, oldest → newest;
-cursor keys + `Home`/`End` move the selection, `Enter` opens the selected
-image, `z`/`Shift+Z` rotate the tile size 64→128→192→256 px and back,
+**Status:** rev 1.13 — **implemented** as `riview` 1.13.0 (497 headless
+tests + the real-widget layout probe): on top of the **thumbnail grid view**
+(`t` toggles a thumbnail grid over the directory's images, oldest → newest;
+cursor keys + `Home`/`End` move the selection, `Enter`/`t` display the
+selected image, `Esc` leaves back to the pinned image, `z`/`Shift+Z` and
+Ctrl+wheel rotate the tile size 64→128→192→256 px,
 `--grid` starts in grid view; the window opens at the size the first image
-would have produced, and that image counts as pinned) plus the **prompt
-extraction repair** for the new stable-diffusion.cpp PNG metadata
-(§5.10/§12.11) — the extraction repair **implemented** as `riview` 1.11.0,
-the grid view **specified** for `riview` 1.12.0.
+would have produced, and that image counts as pinned — the grid view and
+its refinements **implemented** as `riview` 1.12.0/1.12.1), four new
+features — **smooth grid scrolling** (R41: the wheel and the keyboard
+scrolls animate, ~200 ms ease-out with retargeting; tile decode follows the
+animation's target immediately; a grey placeholder marks each undecoded
+tile), **right-click menus** (R42, new §5.15: every function as a menu
+entry with its key hint — discoverability without the keyboard; the grid
+menu acts on the right-clicked tile), **Ctrl+wheel tile zoom** (R43), and
+the **startup hint** (R44: a 5 s `press h for help` overlay at startup,
+`--no-startup-hint` suppresses it) — plus the **grid leave-model change**: in grid
+view `t` acts as `Enter` (shows the selection), only `Esc` reverts.
 
 **Workspace:** `/home/max/src/rigen/`
 **Target system:** Pop!_OS 24.04 LTS with COSMIC desktop (this machine — verified facts in §13)
@@ -47,7 +56,9 @@ Revision history table is the complete record.
 | 1.9 | **Live-mode hold (new R35 + new §5.11; §5.2, §5.3, §4.1, glossary amended):** in live mode, when the displayed version ceases to be a settled candidate — the file deleted/renamed away, or an in-place rewrite still settling — the display **holds the last decoded frame** instead of jumping to the newest settled other candidate or blanking into the waiting state. The hold ends, **replacement-first on every rescan**: the same path settles again (restoration, R4/R6) → display it; a **strictly newer** candidate settles → display it; otherwise, after a full **hold window** of quiet with no newer settled candidate → the previous live behavior (newest settled other, else waiting). `--stable-ms` (name unchanged — deliberately: it sizes how long the image is held "stable" and how stable a rival file must be) now sizes the **hold window**, and the **settle window is 80 % of it** (default: hold 2000 ms → settle 1600 ms) — a successor published at the moment of removal therefore settles ~20 % before expiry, and the replacement-first ordering makes even the equality case safe. Keypresses act immediately per §4.4 and end the hold (mode changes discard it); manual (image-gone, R23) and cycle (R27) modes unchanged. Motivation: rigen `--direct-sd --preview` deletes its preview buffers the instant the final image is written (rigen spec §6.10). §11 cases 44–48. Decision D20. **Implemented as `riview` 1.9.0.** |
 | 1.10 | **Delete to trash + undo (new R36/R37 + new §5.12; §1, §3.1, §4.4, §5.8, §5.9, §10 amended; D21/D22):** the spec owner asked for in-viewer deletion. `Delete`/`Del` (R18 conventions) **moves the currently displayed image** into the target directory's **trash folder** — the subfolder `.trash`, created on first use — with **no confirmation prompt**; a name collision in `.trash` never overwrites: a numbered part is appended before the extension (`photo.png` → `photo.1.png`, `photo.2.png`, …). A successful delete fills the **single undo slot** (in-memory only, one image deep) and shows the R30 overlay `deleted - Ctrl+Z to undo` (1 s); the display then follows the **current mode** — **live** stays live and displays the newest settled candidate ("one back"; waiting state R8 if none), **manual** stays manual and pins the **newer neighbour** of the deleted image if there is one, else the newest candidate (no candidates left → pin cleared, waiting state — the image-gone state is for files that disappear on their own), **cycle** stays in cycle mode but the slide **changes immediately** (newer neighbour, else newest) and the **cycle clock restarts** — the new slide is shown for a full cycle interval (spec owner: a deliberate exception to R28's not-reset rule). A **failed** move leaves the file in place, shows the R30 overlay `delete failed` (1 s) + one stderr line, and enters manual mode pinned to the unchanged display. **Undo — `Ctrl+Z` (R37):** renames the last deleted image back from `.trash` to its **original name** (numbered-part rule if the name was retaken in the meantime — never overwrite), switches to **manual mode pinned to the restored file** (exits cycle mode), displays it **immediately — no settle wait** (file-target semantics, R21), shows `undo - image restored` (1 s), and clears the slot; when the trashed file is gone (user emptied `.trash` or moved it out) or the move back fails: `undo failed` (1 s), slot cleared, one stderr line, display and mode unchanged; an empty slot is a silent no-op. `Delete` is a no-op when no image is displayed (waiting / idle / image-gone, or a live hold on an externally deleted file, §5.11). `.trash` is hidden and a subdirectory → never a candidate, never scanned (R5/§5.1) — invisible to selection and `--print`. The §5.9 help list gains the lines `Delete` and `Ctrl+Z` (15 lines); prompt copy (R34) stays hidden. Design-goal amendment: riview is no longer strictly read-only — the delete/undo renames of the displayed image are the sole writes (§3.1). No confirmation, no trash management, no multi-level or persistent undo (§10). §11 cases 8q + 49/50. Behaviour change: rev 1.10 ↔ `riview` 1.10.0. **Implemented as `riview` 1.10.0.** |
 | 1.11 | **Preview PiP mode (new R38 + new §5.13; §1, §2, §3.1, §4.1, §4.3, §5.1, §6.2, §9, §10, §11, §12.1/§12.2/§12.3/§12.5/§12.7/§12.10 amended; D23 — *implemented as `riview` 1.11.0*):** the spec owner asked for the `rigen --direct-sd --preview` workflow (rigen spec §6.10) to stop hijacking the main display: preview mode is ON **by default** (`--no-preview` restores the pre-1.11 behaviour; `--preview` remains accepted as the explicit default; the option name deliberately matches `rigen --preview` — rigen writes the preview file, riview re-stages it) — makes every candidate whose lowercased name matches **`*.preview.<ext>`** (any `--extensions` image extension, case-insensitive; e.g. `shot_001.preview.jpg`) a **preview file**, excluded from the main selection entirely: never the main image (R1/R3/R4), never in the navigation list (R23), never a cycle slide (R27), never the object of `Delete` (R36), and excluded from `--print --preview` (R12) [P1]. Instead the **newest settled preview file** (§4.3 order; several concurrent preview files → only the newest [P4]) is shown in a **picture-in-picture (PiP) overlay** — a thumbnail-sized floating image anchored in the canvas's **top-right** corner (24 logical px margin [P2]), its DISPLAY size **window-relative**: aspect-fit into a box of **20 % of the canvas in both axes**, the scale **capped at 2× the preview's native resolution** — it grows and shrinks with the window and never exceeds twice its native size (upscaling allowed to the cap) [P3]. The PiP updates in place whenever a new preview version **settles** (§5.3 unchanged — rigen's ≤ 3.0 s write cadence vs the 1.6 s default settle window; a `--stable-ms` above 3.75 s delays PiP updates as it has always delayed preview display, rigen spec §6.10; `--stable-ms 0` updates on first observation), keeps its last decoded frame while a rewrite is unsettled and on a failed decode (dual buffer R7, one stderr line per version R15) and while the displayed preview file is gone with a newer still-unsettled preview file present (the no-blink handoff bridge). While shown, the display **re-applies its size live during window drags** (a 50 ms poll — no re-decode; the next preview reload re-decodes at the new size) and a full-screen toggle re-decodes at the new box; and it **disappears only when no preview file exists any more** — on the first observation of the emptied preview set [P5, confirmed]. The main display follows the **non-preview** candidates exactly per R1–R8 (R35 unchanged): during a generation it stays on the previous finished image and switches only when the finished image settles — "the main image is only replaced when the generation finishes". The PiP is independent of the display state and mode: it shows over live, manual, cycle, and the waiting state (a generation started into an empty directory previews over the placeholder [P6]; the idle state has no directory), in windowed and `--fullscreen` alike (R16 amended: the third canvas element); the R30/R32/R33 text overlays keep their positions, the PiP sits below them in the overlay stack. The new key **`v`** toggles the overlay on/off — a pure **visibility switch** (OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan — no settle wait; the state-change-only feedback rule: the `preview on`/`preview off` R30 overlays appear only when nothing is visibly shown or hidden — the §5.9 help list grows to 16 lines). **Not interactive** [P7]: no key selects, navigates, pins, or deletes the PiP (the `v` visibility toggle excepted); it never resizes the window (R24). A **file target naming a preview file** keeps its R21 semantics (the explicit file wins — main display, pinned; the §5.1 extension-bypass precedent) and is excluded from the PiP [P8]. Preview detection uses the `--extensions` set (the single candidacy knob, §5.1) [P9]. `--no-preview` turns the whole requirement off: behaviour is exactly as before rev 1.11. **Prompt extraction repair + `dgl` source (rev-1.11 addition, spec owner: "it should definitely parse both formats"):** the latest stable-diffusion.cpp (via lemond or `--direct-sd`) changed its PNG metadata: the classic `parameters` text now arrives as an **iTXt** chunk (older builds: `tEXt`), beside a new **`dgl`** iTXt chunk — a generation-script block (`var { … }` with `prompt = "…"`, `negative_prompt = "…"`, sampler parameters, `fn` definitions). Riview ≤ 1.10's iTXt parser read the payload fields in the wrong order and yielded the **translated keyword** as the chunk key — empty in the new files — so the `parameters` chunk never matched the source-key set and `i` showed `no information` on every new-format image, while older `tEXt` images kept working (the asymmetry that masked the defect; root cause verified against `out/RBXL-v20-Obsession_0_0.png` → not found vs `out/SD-1.5_0_0.png` → extracted). The repair: (1) the iTXt payload is parsed **per the PNG spec** — key \0, compression flag (1 B), compression method (1 B), language tag \0, translated keyword \0, text (zlib when flag = 1 and method = 0) — restoring the prompt on new-format images (verified against both `out/` generations); (2) **`dgl` becomes an additional source** — when no chunk with a source key exists, the var block's `prompt = "…"` assignment is the prompt (the text between the first and last `"` of that line, `\"`/`\\` unescaped, trailing whitespace rstrip'd; no `split_parameters` — the var block has no metadata line); the `negative_prompt` assignment is deliberately **not** extracted (R33 shows the positive prompt); the source-key chunks keep the unchanged first-match-wins rule, `dgl` is the **fallback** (the A1111-style `parameters` path is the proven, interoperable one; `dgl` covers a future sd-cpp that drops `parameters` — when both are present, as in today's new-format files, they carry the same prompt and `parameters` answers). **Implemented as `riview` 1.11.0** (392 headless tests — cases 8r/8s/8t and the 8m extension): implementation notes — (1) the PiP's decode generations are **negative and disjoint** from the main slot's positive counter, so the result pump routes by sign (§12.5); (2) the original custom-`Gdk.Paintable` PiP (decoupling the §7.1-oversampled decode from the display size) **rendered nothing on screen** — the one mechanism the program had not proven — and was replaced by the proven plain-texture path decoded at the display size with an explicit size request (§12.7); (3) Gtk.Picture draws no CSS border, so the 2 px outline lives on a thin **wrapper box** (`riview-pip`); (4) the `dgl` fallback fires when no source-key chunk **yields a prompt** — an empty or metadata-only `parameters` chunk does not block it; (5) the retired prototype left no trace (§12.11). §5.10/§12.11 amended; case 8m extended. Behaviour change: rev 1.11 ↔ `riview` 1.11.0. **Detail assumptions P1–P9 confirmed by the spec owner at the rev-1.11 review (listed in §5.13).** |
-| 1.12 | **Thumbnail grid view (new R39/R40 + new §5.14; §1, §2, §3.1, §4.1, §4.2, §4.3, §4.4, §5.5, §5.6, §5.9, §9, §10, §11, §12.3, §12.5, §12.7, §12.9, §13.2 amended; R16, R18, R24, R28, R30, R32, R33, R38 amended; D24/D25/D26 — *specified for `riview` 1.12.0, not yet implemented*):** `t` toggles a **thumbnail grid** over the directory's settled images (the navigation list, §5.5) — one tile per image, ordered **oldest → newest** (so `Right` keeps its single-image meaning: newer), row-major, as many tiles as fit; the cursor keys move a **selection** (clamped, no wrap), `Home`/`End` jump to the oldest/newest tile, `Enter` displays the selected image (manual mode, pinned), and `t`/`Esc` leave the grid — displaying the image that was pinned when the grid was entered (the **pin** model: `t` pins the displayed image, R23/R26 semantics; from cycle mode `t` exits cycle first, R27 pattern; re-entering the grid starts the selection on the displayed image's tile — the position the user left, not always the newest (the owner's amendment). Entering hides the PiP (R38) and the prompt info overlay (R33) — both restored unchanged on leave; live grid re-derived from the navigation list on every rescan (new images join at the newest end, deletions drop out, the selection follows its image). `z` rotates the tile size **64→128→192→256** px (default 128), `Shift+Z` backwards — session-persistent, reset on relaunch. `h`/`?` show the grid key list (§5.14); `q`/`f` work as usual; `n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+C`/`Ctrl+Z` are no-ops in grid view; mouse in grid view (owner-confirmed during implementation): a **single click on a tile selects and opens it** (the instant-`Enter` semantics — the pin moves and the grid leaves at once), the **wheel scrolls the view freely** (tiles that scroll into view decode on demand; the keyboard re-syncs the view to the selection), and the R19 double-click toggle is **suspended** in grid view. The new flag **`--grid`** opens directly in grid view: the image a start without `--grid` would display (file target → itself, R21; else the newest settled candidate) is **pre-loaded before the window maps**, the ordinary R24 fit computation sizes the **pre-map default window**, the grid is laid out for that canvas, and that image **is pinned from startup** — every leave (`t`/`Esc`/`Enter`) displays a real image; empty dir → grid armed with the waiting message (the fourth R16 exception), unpinned. **Mutually exclusive with `--cycle`** (exit 2, §4.2). **No** new display state, no window-resize behaviour, no re-decode storm: tiles decode at the tile size on demand (as they become visible), cached while the grid shows, discarded on leave; a third decode-generation family routes the results (§12.5). The grid is an **opaque black surface** (R17 — it fully covers the canvas; the rev-1.12 manual-testing fix), and the decoder has a **priority lane** a display decode (Enter/click/leave) jumps the tile backlog with (§12.4), while the tile backlog itself is **bounded** (`GRID_DECODE_BACKLOG`) and **ordered nearest the selection's row first** — topped up as results arrive (§12.5; the manual-testing findings: a whole-viewport enqueue starved the display decode and made re-entry stare at a black screen). The grid content is a **windowed Gtk.Fixed** (only the visible rows realized; the original FlowBox/ScrolledWindow design overflowed the canvas — GTK propagates the full content size as the container minimum — and the layout churned; the probe-measured rev-1.12 findings), the layout derives from the canvas allocation only, and the scroll is a **row-snapped offset** (wheel + selection-keeping; a geometry change re-ensures the selection's window), so **only complete tiles are visible at rest** and the leftover space is **padded equally on both sides — the tiles are centred** (§5.14). **Selection indication (added after the initial draft, owner-confirmed):** the selected tile's cell is marked with a **2 px `#ffffb5` outline** — the R30/R32/R33 accent, drawn by explicit `riview-grid` CSS, not the theme's selection/focus ring; no pinned-image tile marker in v1 (§5.14/§12.7/D24). §11 cases 54–58; decisions D24 (grid mode & key set), D25 (tile sizes), D26 (`--grid` startup model). Behaviour change: rev 1.12 ↔ `riview` 1.12.0. |
+| 1.12 | **Thumbnail grid view (new R39/R40 + new §5.14; §1, §2, §3.1, §4.1, §4.2, §4.3, §4.4, §5.5, §5.6, §5.9, §9, §10, §11, §12.3, §12.5, §12.7, §12.9, §13.2 amended; R16, R18, R24, R28, R30, R32, R33, R38 amended; D24/D25/D26 — *implemented as `riview` 1.12.0*):** `t` toggles a **thumbnail grid** over the directory's settled images (the navigation list, §5.5) — one tile per image, ordered **oldest → newest** (so `Right` keeps its single-image meaning: newer), row-major, as many tiles as fit; the cursor keys move a **selection** (clamped, no wrap), `Home`/`End` jump to the oldest/newest tile, `Enter` displays the selected image (manual mode, pinned), and `t`/`Esc` leave the grid — displaying the image that was pinned when the grid was entered (the **pin** model: `t` pins the displayed image, R23/R26 semantics; from cycle mode `t` exits cycle first, R27 pattern; re-entering the grid starts the selection on the displayed image's tile — the position the user left, not always the newest (the owner's amendment). Entering hides the PiP (R38) and the prompt info overlay (R33) — both restored unchanged on leave; live grid re-derived from the navigation list on every rescan (new images join at the newest end, deletions drop out, the selection follows its image). `z` rotates the tile size **64→128→192→256** px (default 128), `Shift+Z` backwards — session-persistent, reset on relaunch. `h`/`?` show the grid key list (§5.14); `q`/`f` work as usual; `n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+C`/`Ctrl+Z` are no-ops in grid view; mouse in grid view (owner-confirmed during implementation): a **single click on a tile selects and opens it** (the instant-`Enter` semantics — the pin moves and the grid leaves at once), the **wheel scrolls the view freely** (tiles that scroll into view decode on demand; the keyboard re-syncs the view to the selection), and the R19 double-click toggle is **suspended** in grid view. The new flag **`--grid`** opens directly in grid view: the image a start without `--grid` would display (file target → itself, R21; else the newest settled candidate) is **pre-loaded before the window maps**, the ordinary R24 fit computation sizes the **pre-map default window**, the grid is laid out for that canvas, and that image **is pinned from startup** — every leave (`t`/`Esc`/`Enter`) displays a real image; empty dir → grid armed with the waiting message (the fourth R16 exception), unpinned. **Mutually exclusive with `--cycle`** (exit 2, §4.2). **No** new display state, no window-resize behaviour, no re-decode storm: tiles decode at the tile size on demand (as they become visible), cached while the grid shows, discarded on leave; a third decode-generation family routes the results (§12.5). The grid is an **opaque black surface** (R17 — it fully covers the canvas; the rev-1.12 manual-testing fix), and the decoder has a **priority lane** a display decode (Enter/click/leave) jumps the tile backlog with (§12.4), while the tile backlog itself is **bounded** (`GRID_DECODE_BACKLOG`) and **ordered nearest the selection's row first** — topped up as results arrive (§12.5; the manual-testing findings: a whole-viewport enqueue starved the display decode and made re-entry stare at a black screen). The grid content is a **windowed Gtk.Fixed** (only the visible rows realized; the original FlowBox/ScrolledWindow design overflowed the canvas — GTK propagates the full content size as the container minimum — and the layout churned; the probe-measured rev-1.12 findings), the layout derives from the canvas allocation only, and the scroll is a **row-snapped offset** (wheel + selection-keeping; a geometry change re-ensures the selection's window), so **only complete tiles are visible at rest** and the leftover space is **padded equally on both sides — the tiles are centred** (§5.14). **Selection indication (added after the initial draft, owner-confirmed):** the selected tile's cell is marked with a **2 px `#ffffb5` outline** — the R30/R32/R33 accent, drawn by explicit `riview-grid` CSS, not the theme's selection/focus ring; no pinned-image tile marker in v1 (§5.14/§12.7/D24). §11 cases 54–58; decisions D24 (grid mode & key set), D25 (tile sizes), D26 (`--grid` startup model). Behaviour change: rev 1.12 ↔ `riview` 1.12.0. |
+| 1.12.1 | **Grid scroll & selection refinements (§5.14, R39, D24, §12.3/§12.5/§12.7/§12.9 amended; §11 cases 54/61 amended, case 62 added — *implemented as `riview` 1.12.1*):** the rev-1.12 "only complete tiles are ever visible" rule is narrowed to the **horizontal** axis — a row of complete tiles is still centred horizontally exactly as before, but **partial tiles may now show at the viewport's top and bottom edges**: the standard "more content this way" affordance (the owner's rev-1.12.1 request — the vertical rule was over-broad collateral of the horizontal off-grid fix). The **wheel** therefore scrolls **pixel-granular** — a discrete notch scrolls **25 % of the viewport height** (the owner's rev-1.12.1 decision, replacing the implementer's tile-relative half-pitch proposal: a viewport-relative step scales with the grid's density, where a tile-relative step crawls on small thumbnails; the fraction is a single named constant — `GRID_WHEEL_FRACTION` 0.25, owner-confirmed by feel at the rev-1.12.1 testing; smooth deltas accumulate the same way), with **no snap-back**; the offset clamps at the content's ends (the first/last rows sit flush there — nothing beyond them to show). The **keyboard** rule becomes: a cursor key (and `Home`/`End`) scrolls the **minimum distance that makes the selected tile fully visible — including its selection outline** (the rev-1.12.1 follow-up: the outline paints OUTSIDE the cell's box, so a flush-placed cell clipped its outline line; the ensure and the entry centring now keep the outline-inflated cell inside the viewport, which at the list's ends overshoots the content by up to the outline width — a ≤4 px sliver of black beyond the first/last row, `GRID_OUTLINE_PX`) — a partially clipped selection is un-clipped, never re-centred (entry keeps its centring rule; the wheel may still leave the selection clipped — the next keyboard key un-clips it). **The outline overscroll band is the offset's PERMANENT legal range** (the owner's rev-1.12.1 follow-up: no corrective scroll when the selection leaves the end row — the sliver persists until the selection's visibility window, the wheel, or entry moves the view; the wheel clamps to the same band, so wheeling past an end already in the band never nudges the view the wrong way). **`Up`/`Down` refinement:** a **no-op when the column has no tile in the adjacent row** — the top row for `Up`; the bottom row, or a final row too short to contain the column, for `Down` — instead of the old index clamp that jumped to tile 0 / the very last tile, abandoning the column (the owner's rev-1.12.1 request; the short-final-row case found in the implementer's sweep). **Selection outline widened 2 px → 4 px** (the owner's rev-1.12.1 wish; §5.14/§12.7). **Implemented as `riview` 1.12.1** (449 headless tests + the real-widget layout probe): implementation notes — (1) the scroll offset became a PIXEL offset (`_grid_offset`, clamped to `[0, content height − viewport height]`), with two new pure helpers, `grid_ensure_visible` (the minimal un-clip) and `grid_center_on` (the tile-true entry centring), and the wheel accumulates `delta_y × GRID_WHEEL_FRACTION × viewport height` through a sub-pixel accumulator (tiny smooth deltas are not rounded away); (2) the free wheel offset can realize a PARTIAL bottom row whose extent pokes past the canvas — the Gtk.Fixed's own minimum tracks its children's extent (the rev-1.12 probe-measured behaviour), so the Fixed now over-allocates as an overlay child; it is **clipped to the canvas** (`set_clip_overlay`) — the canvas stays authoritative, the overlay children do not disturb the main child's layout, and the canvas edge cuts the partial row (the intended look; the probe verified the canvas stays 1590×944 with an 88-widget window over a 200-tile grid). Behaviour change: rev 1.12.1 ↔ `riview` 1.12.1. |
+| 1.13 | **Smooth scrolling, right-click menus, Ctrl+wheel zoom, startup hint; grid leave-model change (new R41–R44 + new §5.15; §1, §2, §4.1, §4.4, §4.5, §5.9, §5.14, §9, §10, §11, §12.1/§12.3/§12.5/§12.7/§12.9 amended; R30/R34/R39 amended; D27–D31 — *implemented as `riview` 1.13.0*):** **Grid leave model (the owner's 1.13 wish):** in grid view `t` acts exactly as `Enter` — it displays the **selected** image (ordinary load, manual pin) and leaves the grid; `Esc` is the only **revert** path (it displays the image pinned when the grid was entered). The entry pin stays (it is the revert target); a `t`/`Enter` leave overwrites it, so the revert target follows the **last** grid entry. `Enter`, the left-click open, and the single-image `t` (enter the grid) are unchanged. **Smooth grid scrolling (R41, the owner's C1–C5 answers):** the wheel's discrete notches and every selection-movement scroll (the cursor keys, `Home`/`End`, the right-click tile retarget) **animate** the pixel offset — an ease-out over **`GRID_SCROLL_MS` = 200 ms**, one duration, distance-independent (Home/End cover more ground in the same time); rapid input **retargets** (the animation continues toward the accumulated target; durations do not stack); touchpad continuous deltas keep applying **directly** (revisit after the first implementation — C4); the **entry centring** and the tile-size re-ensure stay **instant**; all geometry rules (the minimal un-clip, the centring, the outline band) hold at the animation's endpoints — only the trajectory changes. **Decode at the target (C3):** while an animation is in flight the tile-decode demand covers the animation's **target** window and is **re-aimed immediately** on every retarget (not the transient viewport — §12.5); a not-yet-decoded tile shows a **dark-grey placeholder** (`GRID_PENDING_COLOR`) — "an image will appear here" — instead of the canvas black (C5; a failed decode keeps the standard gray box, R15). **Right-click menus (R42, new §5.15):** right-click on the canvas (windowed and `--fullscreen` alike; the header excluded) opens a **command menu** for discoverability — every item is an existing key function shown with its key hint and dispatched through the **exact key path** (the same semantics, the same R30 overlays, the same mode rules); items whose action would currently be a no-op are **hidden** (A1); **no navigation items**. Main-view list (normative, in order): `enter fullscreen`/`exit fullscreen` (`f`), `follow newest image` (`n` — manual/cycle mode with candidates; hidden in live, where it would be a no-op), `pause` (`p` — live or cycle mode; hint `p` in both, A2), `start slide show` (`c`), `delete` (`Del`), `undo last delete` (`Ctrl+Z` — the slot non-empty), `show prompt information`/`hide prompt information` (`i` — the label flips with the overlay's state, A3), `copy prompt` (`Ctrl+C` — the displayed file carries a prompt; **the menu de-hides R34** — the §5.9 help list stays curated, A4), `show preview`/`hide preview` (`v` — flips like `i`), `show thumbnail grid` (`t`), `quit` (`q`). **No keyboard-shortcuts item** (A5) — discoverability at startup comes from the **startup hint** instead. Grid menu (normative, in order): `show this image` (`Enter` — acts on the selection), `enter fullscreen`/`exit fullscreen` (`f`), `leave thumbnail grid` (`Esc` — the revert leave; the hint is `Esc` because `t` now means accept — the owner), `quit` (`q`). No tile-size entry (Ctrl+wheel replaces it — the owner); **no grid delete/undo** (B1 — the §10 non-goal stays). In grid view a right-click **on a tile first selects that tile** (B2 — the outline moves; off any tile — the edges, past the last tile — the selection stays where it is). **Ctrl+wheel tile zoom (R43):** Ctrl+wheel in grid view steps the tile size up/down the D25 ladder (wheel up = larger), **clamped** at 64/512 (no wrap — unlike `z`/`Shift+Z`, which keep their wrapping rotation); the re-layout **CENTRES THE ZOOM ANCHOR** (the rev-1.13 addendum — see §5.14). **Startup hint (R44):** every GUI start (the idle state included) shows a **1 s overlay `press h for help`** in the R30 position after the window maps — the one startup exception to R30's nothing-at-startup rule; **`--no-startup-hint`** (§4.1) suppresses it; `--print` never shows it. **Grid header (the owner's addendum, R10 amended):** while the grid shows, the header sources from the **selection** — the title is the selected tile's basename (live on every selection change: keys, right-click retarget, rescan re-anchor), the subtitle degrades by the **owner's ladder** — the directory (the only grid-unique information) is protected longest: the data suffixes richest → poorest (`W×H · mtime`; `W×H`; nothing) form the outer walk and, at each level, the directory forms full path → `~/`-abbreviated (when under `$HOME`) → `.../basename` — the first combination that fits wins: the data degrades only after every form has failed at the current level, so a dropped timestamp can buy back a better path form (the owner's refinement; the fit is measured — the probe findings: the title widget's allocation is stable and content-independent at a given window size, and the internal labels END-ellipsize non-configurably, so an overflowing path would lose its informative tail); the `W×H` fill in when the selected tile's decode reports them; empty grid → `no images · «dir form»`) — fixing the stale entry-pin title the owner found in testing. §11 cases 63–71 new. Decisions D27 (leave model), D28 (smooth scrolling + placeholder), D29 (menus), D30 (Ctrl+wheel zoom), D31 (startup hint). Behaviour change: rev 1.13 ↔ `riview` 1.13.0. **Implemented as `riview` 1.13.0** (497 headless tests + the real-widget layout probe): implementation notes — (1) the animation frames are driven by the proven **16 ms GLib timeout** (`PUMP_MS`), NOT `add_tick_callback` (the rev-1.8.3 finding: this binding raises a TypeError on the first frame, §13.2); the headless tests drive the animator via a `_grid_anim_finish` determinism hook and by backdating the animation's clock; (2) the discrete-notch vs continuous-delta split is a **value heuristic** (`|delta| == 1.0` = a notch — this wheel controller delivers smooth events, so a mouse wheel's notch arrives as exactly ±1.0, probed; fractional deltas = a touchpad → direct, C4), to be revisited with the owner's real touchpad (C4's open question); (3) the grid header's budget needed an explicit **width request of half the header bar** — the header's center Bin otherwise allocates the `Adw.WindowTitle` only its ~170 px minimum (content-independent, probed), which would have forced nearly every path to degrade; the fit uses `get_width()` (the deprecated `get_allocated_width` warns, §13.2); (4) `_on_load_ok` no longer writes the header while the grid shows (a late `--grid` startup decode overwrote the selection-sourced header — the grid header re-asserts instead); (5) the ladder walk is data-major (each data level re-tries every path form — the owner's refinement), and the rung lengths make some middle combinations unreachable (e.g. the bare full path is always shadowed by `.../name` with the data) — a natural consequence of the order, not a defect. **Rev-1.13 addenda (the owner, post-implementation, same version):** the startup hint's lifetime is **5 s** (`HINT_MS`, replacing the original 1 s — the R30 keypress messages keep their 1 s and a keypress replacing the hint restarts at the standard 1 s); **`PgUp`/`PgDn` are grid navigation keys** — the selection moves one row less than the full view, column-keeping, clipped at the grid's ends (PgDn clips to the last row containing the column — a short final row ends the column early — and is a no-op when the column has nothing below), deliberately absent from the help overlay (the owner: a bonus extra for faster keyboard navigation in very large grids; the grid is usable without them); the **session tile cache** (D25 amended): the decoded tiles persist across grid leave/re-enter for the whole session, **all tile sizes kept** (wheeling back a zoom reuses them — the owner's ruling), LRU-evicted beyond `GRID_CACHE_BUDGET` = 64 MiB (touch-on-paint, oldest-first eviction; the R15 failure markers count no bytes), version-keyed self-invalidation, a rescan prunes vanished paths — a quick pop-in/pop-out re-decodes nothing; and the **tile ladder grew 384/512 rungs** (D25 amended: the owner's HiDPI display — a 512-px texture maps 1:1 to the physical pixels of a 256-logical cell at scale factor 2; everything downstream derives from the tuple, so the extension is one constant plus prose); and the **zoom anchor** (R43 amended): a tile-size change centres ONE focal tile — the pointer's tile at the zoom burst's first notch, else the selection — latched across the burst's notches (no re-hovering: the re-flow would otherwise whiplash the view, the owner's catch), ending at any other grid interaction, with **no timeout** (the owner's ruling: "so the user can take their time zooming in and out, even if several seconds pass"; the escape hatch is any interaction, most naturally a bare-wheel notch); the keyboard `z` centres the selection and ends the burst; the selection itself is untouched by the zoom; and the **click-leave defers to the release** (a rev-1.13 fix, the owner's long-session find): a tile click's leave fires on the click gesture's release (one idle tick after it) instead of mid-press, because tearing the tile tree down during the press breaks GTK's active-state accounting (the `Broken accounting of active state for widget GtkPicture` terminal warnings); a fast second press with the leave still pending is absorbed. Reproduced and verified gone with a real-input stress harness (XTEST-driven click/wheel/zoom/toggle cycles under Xvfb: 10/10 warnings from clicks alone before the fix, 0 after, across 37 cycles). **More rev-1.13 addenda (the owner):** the **EXTENDED information** (R33/R34 amended, D32): `Shift+i` shows the file's full metadata text (the model and the parameters beside the prompt — the winning source's value uncut; the dgl assignment lines without the `fn` bodies; the EXIF comment as-is) with an 80 % canvas height budget, and `Ctrl+Shift+C` copies it (`information copied`; the plain `Ctrl+C` stays the prompt-only copy) — hidden functionality, documented in the specification only; and the **pad-aware tile hit test** (a rev-1.13 fix, the owner's find with a few images in a fullscreen window): `grid_index_at` now subtracts the centring padding — a centred grid's clicks used to be computed from the canvas origin and landed on the wrong tiles or on nothing. Also fixed en route: the release handler's arity (`released` carries `gesture, n_presses, x, y` — the TypeError the owner caught in the terminal; it had silently disabled the release-driven leave, the 300 ms fallback covering every click). The real-input stress harness (XTEST under Xvfb) now exercises Shift+i too: a full stderr scan is clean. 533 headless tests. |
 
 ---
 
@@ -118,6 +129,14 @@ selection, `Enter` displays the selected image (pinned, manual mode), and
 entering (R39, §5.14). `--grid` starts directly in grid view (R40); `z`/
 `Shift+Z` rotate the thumbnail size (D25).
 
+Since rev 1.13 the grid also **scrolls smoothly** and the functions become
+**discoverable without the keyboard**: a right-click opens a menu of the
+available actions, each with its key hint (R42, §5.15); the grid's wheel and
+keyboard scrolls animate (R41); `Ctrl+wheel` steps the thumbnail size (R43);
+and every start shows a five-second `press h for help` hint unless `--no-startup-hint`
+suppresses it (R44). In grid view `t` now shows the **selected** image (like
+`Enter`) and only `Esc` reverts to the image shown before entering.
+
 Design goals, in order:
 
 1. **Reactive** — the newest settled image is shown within one settle window of the file
@@ -168,10 +187,11 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | **file version** | The triple `(path, mtime_ns, size)` — identifies one specific content of a file. |
 | **preview file** | A candidate whose lowercased name matches `*.preview.<ext>` — `<base>.preview.` plus an extension in the `--extensions` set (e.g. `shot_001.preview.jpg`); the file `rigen --direct-sd --preview` writes and removes per in-flight request (rigen spec §6.10). An ordinary candidate — and main display — unless preview mode is active (R38, §5.13). |
 | **preview mode** | The default display mode since rev 1.11 (R38, §5.13; `--no-preview` turns it off): preview files are excluded from the main selection (display, navigation, cycle, `--print`) and drive the PiP overlay instead. |
-| **PiP overlay** | Picture-in-picture: the thumbnail-sized floating image on the canvas showing the newest settled preview file in preview mode; non-interactive (`v` toggles its visibility); disappears when no preview file exists (§5.13). |
-| **grid view** | The thumbnail-grid display mode (R39, §5.14): `t`/`--grid` enters, `t`/`Esc`/`Enter` leave — the two faces of the toggle (enter shows the grid over the canvas, leave shows the pinned image again). Entering **pins** the displayed image (R23/R26); every leave displays a real image (the pin, or the selection via `Enter`). |
-| **tile** | One thumbnail cell of the grid view: the image decoded at the current tile size (64/128/192/256 logical px on the longer side, `z`/`Shift+Z` rotate; default 128), aspect-preserved inside the cell (cell = tile + 8 px gap). The tiles are the settled candidates in navigation order — oldest at the top left, newest at the end (§5.14). |
-| **grid selection** | The tile the cursor keys point at in grid view: one per grid (not a multi-select), clamped at both ends, re-anchored on rescan (new tiles join at the newest end, deletions drop out, the selection follows its image). `Enter` displays it — the only way a leave shows a different image than the entry pin (§5.14). Indicated by a 2 px pale-yellow (`#ffffb5`) outline on the selected cell (§5.14). |
+| **PiP overlay** | Picture-in-picture: the thumbnail-sized floating image on the canvas showing the newest settled preview file in preview mode; non-interactive (`v` toggles its visibility; in grid view `v` toggles the session-persistent grid preview status, rev 1.13); disappears when no preview file exists (§5.13). |
+| **grid view** | The thumbnail-grid display mode (R39, §5.14): `t`/`--grid` enters; the leaves split (rev 1.13) — `t`/`Enter` **accept** the selection (display it, manual pin) and leave, `Esc` **reverts** to the image pinned when the grid was entered. Entering **pins** the displayed image (R23/R26) — the revert target; every leave displays a real image (the pin, or the selection). |
+| **right-click menu** | The canvas context menu (R42, §5.15): right-click opens a menu of the available functions, each entry with its key hint, dispatched through the exact key path; items whose action would be a no-op are hidden. A command menu — items act on the current state/selection; in grid view a right-click on a tile first selects that tile. |
+| **tile** | One thumbnail cell of the grid view: the image decoded at the current tile size (64/128/192/256/384/512 logical px on the longer side — the rev-1.13 addendum added the 384/512 rungs for HiDPI displays, where a 512-px texture maps 1:1 to the physical pixels of a 256-logical cell at scale factor 2; `z`/`Shift+Z`/Ctrl+wheel rotate; default 128), aspect-preserved inside the cell (cell = tile + 8 px gap). The tiles are the settled candidates in navigation order — oldest at the top left, newest at the end (§5.14). |
+| **grid selection** | The tile the cursor keys point at in grid view: one per grid (not a multi-select), clamped at both ends, re-anchored on rescan (new tiles join at the newest end, deletions drop out, the selection follows its image). `t`/`Enter` display it — the way a leave shows a different image than the entry pin (§5.14, rev 1.13); the grid menu's `show this image` acts on it (§5.15). Indicated by a 4 px pale-yellow (`#ffffb5`) outline on the selected cell (§5.14). |
 
 ---
 
@@ -188,7 +208,7 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | R7 | **Dual buffer:** the visible image is replaced only after the replacement image has been fully decoded. A decode failure never blanks the display; the previous image stays. |
 | R8 | When there is no settled candidate (empty directory, all files removed), the view shows a *waiting* placeholder. The placeholder returns automatically if the displayed file is deleted or candidates disappear. |
 | R9 | The image always **fits the window** with preserved aspect ratio and no cropping. No zoom, pan, or scroll in v1. |
-| R10 | The window header shows: the displayed file's base name, the decoded pixel dimensions, and the file's mtime formatted as local `YYYY-MM-DD HH:MM:SS`. Not shown in `--fullscreen` mode (R16). |
+| R10 | The window header shows: the displayed file's base name, the decoded pixel dimensions, and the file's mtime formatted as local `YYYY-MM-DD HH:MM:SS`. Not shown in `--fullscreen` mode (R16). **Grid mode (rev 1.13):** while the grid shows, the header sources from the **grid selection** instead of the displayed image (which stays pinned and unchanged underneath) — the title is the selected tile's file's base name, live on every selection change; the subtitle **degrades by the owner's ladder (rev 1.13)** — the watched directory is the only information the single-image view does not show, so it is protected longest: the ladder walks the **data suffixes richest → poorest** (`W×H · YYYY-MM-DD HH:MM:SS`; `W×H` alone; nothing) and, **at each level, the directory forms best → worst** (the full path; the `~/`-abbreviated form when the path lies under `$HOME`; `.../` + the base name) — **the first (data level, form) combination that fits the title area wins**: the data degrades only after every form has failed at the current level, so a dropped timestamp or a dropped dimension can buy back a better path form (the owner's refinement: "if dropping the timestamp fits a longer path then do that"; the fit is measured, §12.9); beyond every combination GTK's end-ellipsis applies (extreme narrowness). The `W×H` appears once the selected tile's decode has reported the image's dimensions (before that the subtitle starts at the mtime); with no tiles the subtitle reads `no images · «directory form»` (the same ladder for the directory part). The cycle suffix never appears in grid mode. On leave the header reverts to the displayed image per the ordinary rule. |
 | R11 | All behaviour is controlled by the command line (§4). No config files, no state, no environment variables. |
 | R12 | `--print` runs headless (no GTK import, no display): prints the path of the image `riview` would display — the newest candidate in a directory, or the file itself when a file is given — as one **absolute path** to stdout (`none` when a directory has no candidates) and exits. The settle window is not applied: it is a point-in-time answer, not a delayed one. |
 | R13 | Exit codes per §8. All diagnostics go to **stderr**; stdout is reserved for `--print` output and nothing else. One target per process. |
@@ -208,17 +228,21 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | R27 | **Cycle mode — slide show (directory mode):** with the window focused, `c` (or `space` when not cycling, R31 — R18 key conventions) enters **cycle mode**: starting at the currently displayed image, the display **advances** one settled image at a time toward the **newer** end of the navigation list (§5.5) every **cycle time** (R28); when the newest settled image is reached, the cycle **wraps to the oldest** settled image and continues. Only **settled** candidates are ever shown — a file still inside its settle window is never a slide (§5.5 rationale). While cycling, live following is **suspended** (R3): newly settled images do **not** interrupt the display; they join the cycle list at the newest end and are shown when the cycle reaches them — the cycle **grows** as new images settle, and files deleted from the directory drop out of the list. Each advance is a normal decode request (dual-buffered, R7); a slide whose version fails to decode (R15) is skipped by subsequent advances, never retried. The cycle position is **re-derived from an anchor on every advance** (the displayed version's entry in the list, or its virtual `(mtime, path)` position when the displayed file is not a settled candidate — §5.5 anchor rules), never stored as an index, so the list may grow and shrink underneath the cycle. Any keypress that selects a display mode **exits cycle mode first**, then applies its normal semantics: `Left`/`Right`/`Home`/`End`/`p` are two-phase as usual (R23/R25/R26) — the attempt resolves against the currently displayed image and then pins it (→ manual mode); `n` exits to **live** mode (newest, R3 resumed). Keys that do not select a display mode — `f`, `Esc`, `r`, the canvas double-click — leave cycle mode running. `c` while already in cycle mode is a no-op. If the currently shown slide ceases to be a candidate (deleted, renamed away), the canvas **holds the last decoded slide** (no image-gone state while cycling); the next advance continues from where that image was (virtual anchor). If no settled candidate exists (nothing on the list), the display shows the waiting state (R8) and cycle mode **stays active** — the first settling candidate becomes a slide at the next advance. `c` in the waiting state enters cycle mode immediately (armed): no advance occurs until the first candidate settles. An in-place update of the displayed slide reloads once settled (R4), as with pinning; the next advance anchors on the new version. In the idle state (R22) there is no directory. For a file target (R21) the cycle starts from the target file, which is a member of the navigation list (§5.1). Advances never resize the window (R24); `--print` unaffected. |
 | R28 | **Cycle time:** the cycle time is set by `--cycle-time` — **integer seconds, minimum 1, default 9** (`0` or negative → usage error, exit 2). `Up`/`Down` (R18 key conventions) **increase / decrease the cycle time by 1 second** at any time — during *or* outside cycle mode — without changing the mode or the display; `Down` at the minimum (1 s) has no effect. An adjustment **rescales the current interval immediately**: the elapsed time of the in-progress slide is preserved — its deadline becomes `now + (new time − elapsed)`; if the new time is **shorter** than the elapsed time (the slide has already outlived its new allotment) the advance fires at the next tick; every following interval is the new full cycle time (worked example: 9 s with 2 s elapsed, `Down`×2 → 7 s → this slide advances after 5 s, the next image gets a full 7 s). The first advance occurs a full cycle time after `c` (the starting image is shown for one full interval), and the cycle clock is not reset by new-image arrivals or by decode failures. While cycling, the header subtitle shows the current value — the R10 subtitle plus ` · cycle {N}s` — so `Up`/`Down` adjustments are visible; the header is hidden in `--fullscreen` (R16), where the R30 overlay (`cycle: {N}s`, `cycle on: {N}s`) is the visible feedback instead. In grid view (R39) `Up`/`Down` are grid-movement keys (§5.14) — the cycle-time adjustment is unavailable while the grid shows. |
 | R29 | **Cycle mode at startup (`--cycle`):** with the flag `--cycle`, `riview` enters **cycle mode automatically at process start** — before any display — instead of starting in live mode: the **first displayed image is the oldest settled candidate** (the last entry of the cycle list, §5.7), not the newest that R3 would show at startup; from there the cycle advances toward the newer end every cycle time and wraps from the newest to the oldest exactly as usual (R27). If no candidate is settled at startup, the waiting state (R8) is shown with cycle mode armed (as for `c` in the waiting state, R27) and the first displayed image is the **oldest** candidate of the first non-empty settled list. No live-mode window ever opens: the first display already belongs to the cycle. All other `--cycle`/cycle-mode semantics are R27/R28 (keys, rescale, wrap, failed-skip, image-gone hold). `--cycle` takes an **optional value — the initial cycle time in seconds** (the flag alone = the R28 default of 9 s; a value must be an integer ≥ 1, §4.2) and is **combinable with `--cycle-time`** — when both give a time, **`--cycle-time` takes precedence** (the dedicated interval option; the flag's value is then ignored — rev 1.7.3 fix). For a **file target** (R21) the first slide is **the target file** — the oldest-start rule does not apply, the explicit file is the start anchor (rev 1.7.4); in `--print` mode (R12) the flag is inert (no window, no cycle state). |
-| R30 | **Keypress feedback (overlay):** an **effective** keypress of `c`, `p`, `n`, `Up`, `Down`, `space`, `Ctrl+C` (R34), `Delete` (R36), `Ctrl+Z` (R37), or `v` (R38) shows a **brief text overlay** on the canvas for **1 second**, in **windowed and `--fullscreen` (R16) modes alike**, then it disappears: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s`, `space` → the text of the action it dispatches (R31), `Ctrl+C` → `prompt copied` (R34), `Delete` → `deleted - Ctrl+Z to undo` (a move performed) or `delete failed` (a move failed) (R36), `Ctrl+Z` → `undo - image restored` or `undo failed` (R37), `v` → `preview on` or `preview off` (R38 — state-change-only: shown only when the toggle's visible change does not happen by itself, §5.13) (N = the current cycle time). An overlay appears **only when the keypress effects its named change** — no-op keypresses show nothing (`c` while already cycling / in the idle state; `p` in manual mode, the image-gone state, or the waiting state (R26); `n` when already in live mode (R23); `Down` at the 1 s floor (R28); `space` when its dispatch is a no-op (R31); `Ctrl+C` when nothing can be copied (R34); `Delete` when no image is displayed (R36); `Ctrl+Z` when the undo slot is empty (R37); `v` when the toggle's change is visibly applied — the preview appearing or disappearing is the feedback (R38/§5.13)). In grid view (R39) the single-image keys are no-ops (R39) — no feedback; the grid keys themselves (`t`, movement, `Enter`, `z`/`Shift+Z`) show none — the visible change is the feedback. The overlay appears **in both modes** (pre-release amendment, tracked as `riview` 1.7.1): in windowed mode the header (R10 subtitle, `· cycle {N}s` indicator, R28) keeps its **persistent** status — the overlay is the **transient** confirmation (the original no-doubling rationale is retired). Position: bottom center of the canvas, its bottom edge **10% up from the canvas bottom** (below the header bar in windowed mode; canvas == window in full screen), computed from the canvas container's allocated height at show time. A further feedback keypress within the 1 s **replaces the text and restarts the 1 s timer** (last wins). A full-screen toggle (`f`/`Esc`/canvas double-click) **dismisses an active overlay immediately**. The overlay is purely cosmetic: it does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24); nothing is shown at startup (e.g. `--cycle --fullscreen` opens without one); `f`/`Esc`/`r`/`h`/`?`/`i`/double-click/`q` show no overlay (`h`/`?` have their own overlay, R32; `i` likewise, R33); `--print` mode is unaffected (no window, R12). |
+| R30 | **Keypress feedback (overlay):** an **effective** keypress of `c`, `p`, `n`, `Up`, `Down`, `space`, `Ctrl+C` (R34), `Delete` (R36), `Ctrl+Z` (R37), or `v` (R38) shows a **brief text overlay** on the canvas for **1 second**, in **windowed and `--fullscreen` (R16) modes alike**, then it disappears: `c` → `cycle on: {N}s`, `p` → `pause`, `n` → `newest live image`, `Up`/`Down` → `cycle: {N}s`, `space` → the text of the action it dispatches (R31), `Ctrl+C` → `prompt copied` (R34), `Delete` → `deleted - Ctrl+Z to undo` (a move performed) or `delete failed` (a move failed) (R36), `Ctrl+Z` → `undo - image restored` or `undo failed` (R37), `v` → `preview on` or `preview off` (R38 — state-change-only: shown only when the toggle's visible change does not happen by itself, §5.13) (N = the current cycle time). An overlay appears **only when the keypress effects its named change** — no-op keypresses show nothing (`c` while already cycling / in the idle state; `p` in manual mode, the image-gone state, or the waiting state (R26); `n` when already in live mode (R23); `Down` at the 1 s floor (R28); `space` when its dispatch is a no-op (R31); `Ctrl+C` when nothing can be copied (R34); `Delete` when no image is displayed (R36); `Ctrl+Z` when the undo slot is empty (R37); `v` when the toggle's change is visibly applied — the preview appearing or disappearing is the feedback (R38/§5.13)). In grid view (R39) the single-image keys are no-ops (R39) — no feedback; `v` is the exception (rev 1.13 — its state-change-only feedback applies to the grid preview status); the grid keys themselves (`t`, movement, `Enter`, `z`/`Shift+Z`) show none — the visible change is the feedback. The overlay appears **in both modes** (pre-release amendment, tracked as `riview` 1.7.1): in windowed mode the header (R10 subtitle, `· cycle {N}s` indicator, R28) keeps its **persistent** status — the overlay is the **transient** confirmation (the original no-doubling rationale is retired). Position: bottom center of the canvas, its bottom edge **10% up from the canvas bottom** (below the header bar in windowed mode; canvas == window in full screen), computed from the canvas container's allocated height at show time. A further feedback keypress within the 1 s **replaces the text and restarts the 1 s timer** (last wins). A full-screen toggle (`f`/`Esc`/canvas double-click) **dismisses an active overlay immediately**. The overlay is purely cosmetic: it does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24); nothing is shown at startup **except the R44 startup hint** (a one-shot `press h for help` overlay shown once at process start; `--no-startup-hint` suppresses it — e.g. `--cycle --fullscreen` opens with only that hint, or nothing with the flag); `f`/`Esc`/`r`/`h`/`?`/`i`/double-click/`q` show no overlay (`h`/`?` have their own overlay, R32; `i` likewise, R33); `--print` mode is unaffected (no window, R12). |
 | R31 | **`space` — the cycle/pause toggle (directory mode, rev 1.7.2):** `space` toggles between **cycle mode** (R27) and **pause** (R26), the action being chosen by the current mode: while **not** cycling it acts *exactly* as `c` — it starts cycle mode from the currently displayed image (all R27 semantics, including the no-op in the idle state); while **cycling** it acts *exactly* as `p` — it stops the cycle and pins the current slide (manual mode, the R26 stop-and-pin). Pressing it again reverses: from the pause it restarts the cycle at the currently displayed image (as `c`). It shows the R30 overlay of the action it dispatches (`cycle on: {N}s` / `pause`) exactly when that action is effective; a no-op dispatch shows nothing. No new mode, state, or message — `space` is an alias, and every existing `c`/`p` rule applies to it unchanged. |
 | R32 | **Keyboard help overlay:** with the window focused, `h` or `?` (R18 key conventions — bare key, Shift tolerated) shows a **keyboard help overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the list of all function keys with a short description for each (normative text in §5.9), **centered** on the canvas (both axes), the same visual family as R30 (pale-yellow text on a semi-transparent gray shade) but at **normal** font size (not 2.5× — the list must be readable at the default window size, 900×675, R24). The overlay **stays on screen until the next keypress**: that keypress **always** dismisses the overlay; if the key is a **bound function key** (the §4.4 table) it is then **executed as usual** (a no-op dispatch also dismisses — the overlay disappears either way); any other key simply dismisses it and the current image or message screen keeps showing. While the help is displayed, `h`/`?` themselves **only dismiss** (no re-show — the overlay can always be closed with `h`). The **dismissing keypress's R30 feedback shows as usual** (e.g. `n` with the help displayed → the help closes and then the `newest live image` overlay appears for 1 s) — the two overlays **never coexist** (the keypress closes the help first); `h`/`?` themselves show no R30 overlay (joining `f`/`Esc`/`r`/`q` on the no-overlay list). **Nothing is shown at startup**; `--print` (R12) unaffected (no window). **Purely cosmetic:** the help overlay does not affect the cycle clock (R28), selection (R3), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and slides may change while it is displayed; a later keypress acts on the *current* slide. **Exclusivity with the prompt information overlay (R33, rev 1.8):** showing the help dismisses an active info overlay, and `i` (a bound key — the dismiss-then-dispatch rule above) dismisses the help and then shows the info overlay — the two **never coexist**, and **no state is remembered** (dismissing the help later does not re-show the info overlay). *(Rev 1.7, pre-release amendment 4 — riview 1.7.5.)* **Grid variant (rev 1.12):** in grid view (R39) `h`/`?` show the same overlay with the **grid key list** (§5.14) instead of the single-image list — same visual family, dismissal, and exclusivity rules; the R30/R33 overlays are hidden in grid view anyway (R39). |
-| R33 | **Prompt information overlay:** with the window focused, `i` (R18 key conventions — bare key, Shift tolerated) **toggles** a **prompt information overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the **generation prompt** extracted from the **currently displayed** image file (sources and the 8 MiB read bound in §5.10) — or **`no information`** when no prompt is found, which includes every state with no displayed image. Display: word-wrapped at **80 % of the rendered image width** — the width the image actually occupies on the canvas under the current R24 layout — **capped at 80 % of the canvas width** (an image wider than the window: unchanged) and **floored at 50 % of the canvas width** (a letterboxed image narrower than 62.5 % of the canvas keeps a usable column) (1.8.2 patch), pale-yellow text at **1.5×** the normal font size on a semi-transparent gray shade (the R30 visual family), in the bottom-center column with its bottom edge **22 % up from the canvas bottom** — above the R30 feedback zone (bottom edge 10 %), so a 1 s R30 feedback can appear below it without overlap and expire as usual while the overlay stays; content taller than **50 % of the canvas height** is elided, the last visible line ending in `…`. **Persistence:** the overlay has **no timer** — it stays on screen until `i` is pressed again; every **display change** (movement keys, `p`, `n`, cycle advances (R27), live arrivals (R1/R3), in-place updates (R4) — any new displayed image version, §5.4) re-extracts the prompt from the newly displayed file and **updates the text in place** (to another prompt, or to `no information`). **Exclusivity with the help overlay (R32):** the two **never coexist**, and **no state is remembered** — `i` with the help displayed dismisses the help (the R32 dismiss-then-dispatch rule) and then shows the info overlay; `h`/`?` with the info overlay displayed dismiss the info overlay and then show the help; dismissing the help later does not re-show the info overlay (`i` again does). **No R30 feedback for `i`** (the overlay is its own feedback — `i` joins `f`/`Esc`/`r`/`h`/`?`/`q` on the no-overlay list); a concurrent R30 feedback (e.g. `c` while the overlay is displayed) appears **below** it as usual and expires after 1 s. `f`/`Esc`/canvas double-click **do not dismiss** the overlay — a full-screen toggle keeps it, **repositioned** from the new canvas dimensions; `r` re-fits and **repositions** the overlay while visible (a re-fit can change the rendered image width — 1.8.2); a **windowed-mode window resize (drag) reflows the overlay live** — while visible, a **50 ms size poll** (a GLib timeout; GTK4 has no resize signal — the R30 constraint) reads the canvas's allocated size and, when it changes, re-applies the wrap, elision, and bottom margin from the **cached extracted text** (no re-extraction — the text did not change) — the reflow follows the drag within one poll period; the poll is installed on show and removed on hide/shutdown (zero cost when hidden) (1.8.3). **Purely cosmetic:** the overlay does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and each advance updates its text. Nothing is shown at startup; `--print` (R12) unaffected (no window). **In grid view (R39) the overlay is hidden on entry and restored unchanged on leave** — while the grid shows there is no displayed image to re-extract from; on leave the text re-applies to the restored pin. *(Rev 1.8 — `riview` 1.8.0.)* |
-| R34 | **Prompt copy (hidden feature, rev 1.8 amendment 5):** with the window focused, `Ctrl+C` (and `Ctrl+Shift+C` — Shift tolerated, R18 convention) **copies the generation prompt of the currently displayed image to the system clipboard** — the **same text the prompt information overlay (R33) displays**: the §5.10/§12.11 extraction (PNG text chunks / JPEG–WebP EXIF `UserComment`, 8 MiB read bound) — in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**. **Effective-only (R30):** a copy actually performed shows the R30 overlay `prompt copied` for 1 s; when there is **nothing to copy** — no displayed image (waiting / idle / image-gone) or the displayed file carries no prompt — the keypress is a **no-op: no clipboard write and no overlay**. **Exclusivity:** with the keyboard help (R32) displayed, `Ctrl+C` **dismisses it first** (the R32 dismiss-then-dispatch rule — it is a bound key) and, when a copy is performed, the `prompt copied` overlay then appears (R30 and R32 never coexist); with the prompt information overlay (R33) displayed it **leaves it in place** (no toggle, no dismissal) and the copied text is the same as the text it shows. **Hidden feature:** it is **not** in the §5.9 help list — documented here, in the README, and in §11 only. (The help list gained only the rev-1.10 `Delete`/`Ctrl+Z` lines; prompt copy stays hidden.) **Purely cosmetic beyond the clipboard write:** no effect on the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer keeps ticking under it and the copy takes the *current* slide's prompt. `--print` (R12) unaffected (no window); `Ctrl+C` **in the terminal** (SIGINT) and `SIGTERM` still quit cleanly (R18). *(Rev 1.8, pre-release amendment 5 — `riview` 1.8.1.)* |
+| R33 | **Prompt information overlay:** with the window focused, `i` (R18 key conventions — bare key; **rev 1.13: `Shift+i` is the EXTENDED overlay** — the owner's secret bonus, the R18 Shift-tolerance exception for this key; a CapsLock-I without Shift stays the plain toggle) **toggles** a **prompt information overlay** on the canvas, in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**: the **generation prompt** extracted from the **currently displayed** image file (sources and the 8 MiB read bound in §5.10) — or **`no information`** when no prompt is found, which includes every state with no displayed image. Display: word-wrapped at **80 % of the rendered image width** — the width the image actually occupies on the canvas under the current R24 layout — **capped at 80 % of the canvas width** (an image wider than the window: unchanged) and **floored at 50 % of the canvas width** (a letterboxed image narrower than 62.5 % of the canvas keeps a usable column) (1.8.2 patch), pale-yellow text at **1.5×** the normal font size on a semi-transparent gray shade (the R30 visual family), in the bottom-center column with its bottom edge **22 % up from the canvas bottom** — above the R30 feedback zone (bottom edge 10 %), so a 1 s R30 feedback can appear below it without overlap and expire as usual while the overlay stays; content taller than **50 % of the canvas height** is elided, the last visible line ending in `…` (**the extended view's budget is 80 %** — the rev-1.13 addendum: the full metadata text is longer; the elision still applies beyond). **The EXTENDED mode (rev 1.13, the owner's secret bonus — hidden functionality, documented in the specification only):** `Shift+i` shows the file's FULL metadata text — the winning source's value UNCUT (the A1111 `parameters` text is the prompt followed by the generator's parameter lines — `Steps:`, `Sampler:`, `CFG scale:`, `Seed:`, `Size:`, `Model`, … — which the plain view cuts), or the `dgl` var block's assignment lines (no `fn` bodies, no comments), or the EXIF `UserComment` as-is (the two views coincide when the format carries nothing beyond the prompt); the wrap/elision/margin geometry is identical, the height budget is 80 %, and `i` closes the overlay from any visible state (the owner's follow-up: extended → `i` → gone; `Shift+i` switches plain → extended in place and toggles off from the extended view). **Persistence:** the overlay has **no timer** — it stays on screen until the same key is pressed again; every **display change** (movement keys, `p`, `n`, cycle advances (R27), live arrivals (R1/R3), in-place updates (R4) — any new displayed image version, §5.4) re-extracts the prompt from the newly displayed file and **updates the text in place** (to another prompt, or to `no information`), re-caching BOTH texts (the plain AND the extended, rev 1.13). **Exclusivity with the help overlay (R32):** the two **never coexist**, and **no state is remembered** — `i` with the help displayed dismisses the help (the R32 dismiss-then-dispatch rule) and then shows the info overlay; `h`/`?` with the info overlay displayed dismiss the info overlay and then show the help; dismissing the help later does not re-show the info overlay (`i` again does). **No R30 feedback for `i`** (the overlay is its own feedback — `i` joins `f`/`Esc`/`r`/`h`/`?`/`q` on the no-overlay list); a concurrent R30 feedback (e.g. `c` while the overlay is displayed) appears **below** it as usual and expires after 1 s. `f`/`Esc`/canvas double-click **do not dismiss** the overlay — a full-screen toggle keeps it, **repositioned** from the new canvas dimensions; `r` re-fits and **repositions** the overlay while visible (a re-fit can change the rendered image width — 1.8.2); a **windowed-mode window resize (drag) reflows the overlay live** — while visible, a **50 ms size poll** (a GLib timeout; GTK4 has no resize signal — the R30 constraint) reads the canvas's allocated size and, when it changes, re-applies the wrap, elision, and bottom margin from the **cached extracted text** (no re-extraction — the text did not change) — the reflow follows the drag within one poll period; the poll is installed on show and removed on hide/shutdown (zero cost when hidden) (1.8.3). **Purely cosmetic:** the overlay does not affect the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer **keeps ticking under the overlay** and each advance updates its text. Nothing is shown at startup; `--print` (R12) unaffected (no window). **In grid view (R39) the overlay is hidden on entry and restored unchanged on leave** — while the grid shows there is no displayed image to re-extract from; on leave the text re-applies to the restored pin. *(Rev 1.8 — `riview` 1.8.0.)* |
+| R34 | **Prompt copy (hidden feature, rev 1.8 amendment 5; the rev-1.13 split):** with the window focused, `Ctrl+C` **copies the generation prompt of the currently displayed image to the system clipboard** — and **`Ctrl+Shift+C` copies the EXTENDED information** (the owner's secret bonus: the file's full metadata text — the model and the parameters beside the prompt, `extract_info`; the two coincide when the format carries nothing more; the R30 feedback for the extended copy is **`information copied`**; NOT in the menus — hidden functionality documented in the specification only) — the **same text the prompt information overlay (R33) displays**: the §5.10/§12.11 extraction (PNG text chunks / JPEG–WebP EXIF `UserComment`, 8 MiB read bound) — in **all windowed states** (live, manual, cycle, waiting (R8), idle (R22), image-gone (R23)) and in **windowed and `--fullscreen` (R16) modes alike**. **Effective-only (R30):** a copy actually performed shows the R30 overlay `prompt copied` for 1 s; when there is **nothing to copy** — no displayed image (waiting / idle / image-gone) or the displayed file carries no prompt — the keypress is a **no-op: no clipboard write and no overlay**. **Exclusivity:** with the keyboard help (R32) displayed, `Ctrl+C` **dismisses it first** (the R32 dismiss-then-dispatch rule — it is a bound key) and, when a copy is performed, the `prompt copied` overlay then appears (R30 and R32 never coexist); with the prompt information overlay (R33) displayed it **leaves it in place** (no toggle, no dismissal) and the copied text is the same as the text it shows. **Hidden feature:** it is **not** in the §5.9 help list — documented here, in the README, and in §11 only. (The help list gained only the rev-1.10 `Delete`/`Ctrl+Z` lines; prompt copy stays hidden.) **Rev 1.13 amendment (the owner's A4):** the right-click menu (R42, §5.15) **does** list the plain copy, as `copy prompt` (visible when the displayed file carries a prompt) — the menu is the exhaustive surface for the PLAIN copy; the help overlay stays curated; the hidden property now means hidden from the help list, not from the UI. **The EXTENDED copy (rev 1.13) is hidden all the way:** not in the help overlay and not in the menus — the owner's ruling ("It's hidden functionality only documented in the specification"). **Purely cosmetic beyond the clipboard write:** no effect on the cycle clock or deadlines (R28), selection (R3/R5), decode (R7), or window size (R24) — in cycle mode the timer keeps ticking under it and the copy takes the *current* slide's prompt. `--print` (R12) unaffected (no window); `Ctrl+C` **in the terminal** (SIGINT) and `SIGTERM` still quit cleanly (R18). *(Rev 1.8, pre-release amendment 5 — `riview` 1.8.1.)* |
 | R35 | **Live-mode hold (rev 1.9):** in live mode, when the currently displayed version ceases to be a settled candidate — the file deleted or renamed away, or an in-place rewrite still settling — the display **holds the last decoded frame**: unchanged, no waiting message, and **never switching to an older settled candidate**. The hold ends, checked **replacement-first on every rescan**: (a) the same path is a candidate again **and settled** → display it (restoration, R4/R6); (b) a candidate with `mtime_ns` **strictly greater** than the held snapshot's has settled → display it; (c) otherwise, after the **hold window** (`--stable-ms`) has elapsed since the hold began with neither (a) nor (b) → the hold expires and the previous live behavior applies (newest settled candidate per §5.2, else the waiting state, R8). The **settle window is 80 % of `--stable-ms`** (§5.3), so a successor published at the removal instant settles before expiry. Any keypress acts immediately per §4.4 and ends the hold (mode changes discard it). Manual (image-gone, R23) and cycle (R27) modes unchanged. (§5.11) |
 | R36 | **Delete to trash (`Delete` key, rev 1.10):** with the window focused, `Delete`/`Del` (R18 key conventions) **moves the currently displayed image file** into the target directory's **trash folder** — the subfolder `.trash`, created on first use — with **no confirmation prompt** (§5.12). A **name collision** in `.trash` never overwrites: the destination gets a **numbered part before the extension** — the first free name `name.1.ext`, `name.2.ext`, … The move is a same-directory **rename** (atomic; mtime preserved). **No-op when no image is displayed** — the waiting (R8), idle (R22), and image-gone (R23) states, and a live hold (R35/§5.11) whose file was deleted or renamed away externally: nothing to move, no overlay, no undo-slot change. After a **successful** move: the **undo slot** is filled (R37), the R30 overlay `deleted - Ctrl+Z to undo` shows for 1 s, and the display follows the **current mode** (delete is not a mode-selecting key) — **live:** stays live and displays the newest settled candidate ("one back"; the waiting state R8 if none; the hold ends — any keypress does, §5.11); **manual:** stays manual and the pin moves to the **newer neighbour** of the deleted image in the navigation list (§5.5 order) if there is one, else to the **newest** candidate — no candidates left → the pin is cleared and the waiting state (R8) shows (the image-gone state is for files that disappear on their own, not for a deliberate delete); **cycle:** stays in cycle mode, the slide **changes immediately** — newer neighbour, else newest — and the **cycle clock restarts**: the next deadline is `now + cycle time`, so the new slide is shown for a **full interval** (a deliberate exception to R28's not-reset rule). A **file target** (R21) follows ordinary directory-mode rules — including deleting the target file itself (the manual rule applies to the pin). On a **failed move** (rename error — permissions, a race): the file stays in place, the display is unchanged, the viewer enters **manual mode pinned to the displayed image**, the R30 overlay `delete failed` shows for 1 s, and one line goes to stderr (R13); the undo slot is **not** filled. The trash folder is **invisible to riview**: hidden and a subdirectory — never a candidate, never scanned (R5/§5.1). `--print` (R12) unaffected. (§5.12) |
 | R37 | **Undo — `Ctrl+Z` (rev 1.10):** with the window focused, `Ctrl+Z` (Shift tolerated) **restores the last deleted image** — the **single undo slot**: the most recent successful delete's record (trashed path + original path), in-memory only, **one image deep**, overwritten by a newer delete, cleared by an undo (success or failure), lost on exit (§5.12). The file is renamed **back from `.trash` into the target directory under its original name**; if that name is occupied in the meantime (the file reappeared — e.g. regenerated by the pipeline), the **numbered-part rule** applies (`photo.png` → `photo.1.png`) — never overwrite. On success: the viewer switches to **manual mode pinned to the restored file** (exits cycle mode), the restored image displays **immediately — no settle wait** (file-target semantics, R21: the rename preserves mtime, so the file would otherwise wait out the settle window), the R30 overlay `undo - image restored` shows for 1 s, and the slot is cleared. When the trashed file is **gone** (the user emptied `.trash` or moved it out) or the move back **fails**: the R30 overlay `undo failed` shows for 1 s, the slot is cleared, one line goes to stderr (R13), and **display and mode are unchanged**. An **empty slot** is a silent no-op — no overlay, no stderr. As a bound key (R32) it dismisses an open keyboard help first, then executes; after a successful undo the display change updates an open prompt information overlay in place (R33). `--print` (R12) unaffected. (§5.12) |
-| R38 | **Preview PiP mode (the DEFAULT since rev 1.11; `--no-preview` opts out):** a candidate whose lowercased name matches **`*.preview.<ext>`** (`<ext>` in the `--extensions` set, §5.1) is a **preview file**, and preview mode applies: (a) preview files are **never the main display** — excluded from selection (R1/R3/R4), the navigation list (R23/§5.5), the cycle list (R27/§5.7), and `Delete`'s reach (R36 acts on the displayed image, which is never a preview file); `--print` (R12) excludes them from the answer — what the GUI would display — unless `--no-preview` is given [P1]; (b) the **PiP (picture-in-picture) overlay** — a thumbnail-sized floating image over the canvas, anchored top-right (24 px margin [P2]); its DISPLAY size is **window-relative**: the preview aspect-fits into a box of **20 % of the canvas in both axes**, the scale **capped at 2× the preview's native resolution** — it grows and shrinks with the window and never exceeds twice its native size (upscaling allowed to the cap) [P3] — and shows the **newest settled preview file** (§4.3 order; several concurrent preview files → only the newest [P4]); it updates in place whenever a newer preview version settles (§5.3 unchanged — the settle machinery applies to previews too), keeps its last decoded frame while a rewrite is unsettled, on a failed decode (R7/R15), and while the displayed preview file is gone with a newer still-unsettled preview file present (the no-blink handoff bridge). While shown, the display **re-applies its size live during window drags** (a 50 ms poll — no re-decode; the next preview reload re-decodes at the new size) and a full-screen toggle re-decodes at the new box; and it **disappears only when no preview file exists any more** — on the first observation of the emptied preview set [P5, confirmed]; (c) the **main display** follows the non-preview candidates exactly per R1–R8 — it stays on the previous finished image during a generation and switches only when the finished image settles; the live-mode hold (R35) applies unchanged; (d) the PiP is independent of the display state and mode — it shows over live, manual, cycle, and the waiting state (R8) [P6, **amended rev 1.12**: *not* over grid view — the grid (R39) hides the PiP on entry and restores it unchanged on leave], in windowed and `--fullscreen` (R16 — the third canvas element) alike; the key **`v`** toggles it — a pure **visibility switch** (OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan — no settle wait; the state-change-only feedback: the `preview on`/`preview off` R30 overlays appear only when nothing is visibly shown or hidden, §4.4/§5.13); it is otherwise **not interactive** [P7] — no key selects, navigates, pins, or deletes it, and it never resizes the window (R24); (e) a **file target naming a preview file** (R21) keeps its file-target semantics — displayed as the main image (pinned) and excluded from the PiP [P8]; preview detection uses the `--extensions` set [P9]. `--no-preview` turns every behaviour of this requirement off: preview files are ordinary candidates exactly as before rev 1.11 (`--preview` remains accepted as the explicit default). (§5.13) |
-| R39 | **Thumbnail grid view (`t`, rev 1.12):** with the window focused, `t` (R18 conventions — bare key, Shift tolerated) **toggles the thumbnail grid** over the directory's settled images. **Entering** — from live mode, manual mode, the waiting state, or out of cycle mode (which exits first, the R27 pattern) — **pins the currently displayed image** (R23/R26 semantics; the waiting state has nothing to pin) and replaces the canvas content with the **grid**: one **tile** per settled candidate of the navigation list (§5.5), ordered **oldest → newest** — the top-left tile is the oldest image and the last tile the newest, so `Right` keeps its single-image meaning (newer) and `Left` older — laid out **row-major**, as many tiles as fit the current canvas (the window is never resized by the grid, R24; a full-screen toggle re-flows it). Entering **hides the PiP overlay** (R38) and the **prompt information overlay** (R33) — both are restored on leave (R38 [P6] amended — the OVERLAY treatment is what is restored unchanged; the PiP's slot kept settling underneath, so the restored frame is the latest one, §5.14); the keyboard help (R32) keeps its dismiss-then-dispatch rule. **Selection:** exactly one tile is selected (`grid selection`, §2); `Right`/`Left` move one tile newer/older, `Up`/`Down` one row — keeping the column —, `Home`/`End` jump to the oldest/newest tile; all clamped, **no wrap**; the **keyboard** scrolls only to keep the selection visible. The **selection indication** is a **2 px pale-yellow (`#ffffb5`) outline** around the selected tile's cell — the R30/R32/R33 accent, drawn explicitly via CSS, not the theme's selection/focus ring (§5.14; no pin-tile marker in v1). **Enter** displays the selected image (an ordinary load — dual-buffered; the pin moves to it, manual mode) and **leaves the grid**. Leaving with `t`/`Esc` **displays the pinned image** — the one from entry, restored without a re-decode when it is still the displayed version (dual buffer) — a no-`Enter` grid visit is thus display-neutral. In the waiting state (no candidates) the grid is **empty** — the canvas keeps the waiting message (the fourth R16 exception; entering pins nothing, the first leave re-displays whatever R1/R8 show). **Live:** the grid is re-derived from the navigation list on every rescan — newly settled images join at the newest end, deletions drop out, and the selection **follows its image**; when the selected image vanishes the selection moves to the closest tile at or before the old position (the §5.5 anchor philosophy). **No-ops in grid view:** `n`, `c`, `space`, `p`, `i`, `v`, `r`, `Delete`, `Ctrl+Z` — the single-image keys do not act on tiles (R30 feedback never fires for them here); `Ctrl+C` is a no-op when nothing can be copied — in grid view the pinned image is not displayed, so nothing can (R34); `q` quits; `f`/`Esc` keep their full-screen semantics (the R19 double-click toggle is **suspended** while the grid shows, §4.5); `h`/`?` show the **grid key list** (§5.14); `z`/`Shift+Z` rotate the tile size (R39/D25). **Mouse (owner-confirmed during implementation):** a **single left click on a tile selects and opens it** — the exact semantics of `Enter` on an already-selected image: the pin moves to it and the grid leaves at once (the decode rides the leave rescan; a press off any tile is ignored) — and the **wheel scrolls the view freely** (the viewport moves, not the selection; tiles that scroll into view decode on demand; the next keyboard movement scrolls the selection back into view). `--print` (R12) unaffected. (§5.14) |
+| R38 | **Preview PiP mode (the DEFAULT since rev 1.11; `--no-preview` opts out):** a candidate whose lowercased name matches **`*.preview.<ext>`** (`<ext>` in the `--extensions` set, §5.1) is a **preview file**, and preview mode applies: (a) preview files are **never the main display** — excluded from selection (R1/R3/R4), the navigation list (R23/§5.5), the cycle list (R27/§5.7), and `Delete`'s reach (R36 acts on the displayed image, which is never a preview file); `--print` (R12) excludes them from the answer — what the GUI would display — unless `--no-preview` is given [P1]; (b) the **PiP (picture-in-picture) overlay** — a thumbnail-sized floating image over the canvas, anchored top-right (24 px margin [P2]); its DISPLAY size is **window-relative**: the preview aspect-fits into a box of **20 % of the canvas in both axes**, the scale **capped at 2× the preview's native resolution** — it grows and shrinks with the window and never exceeds twice its native size (upscaling allowed to the cap) [P3] — and shows the **newest settled preview file** (§4.3 order; several concurrent preview files → only the newest [P4]); it updates in place whenever a newer preview version settles (§5.3 unchanged — the settle machinery applies to previews too), keeps its last decoded frame while a rewrite is unsettled, on a failed decode (R7/R15), and while the displayed preview file is gone with a newer still-unsettled preview file present (the no-blink handoff bridge). While shown, the display **re-applies its size live during window drags** (a 50 ms poll — no re-decode; the next preview reload re-decodes at the new size) and a full-screen toggle re-decodes at the new box; and it **disappears only when no preview file exists any more** — on the first observation of the emptied preview set [P5, confirmed]; (c) the **main display** follows the non-preview candidates exactly per R1–R8 — it stays on the previous finished image during a generation and switches only when the finished image settles; the live-mode hold (R35) applies unchanged; (d) the PiP is independent of the display state and mode — it shows over live, manual, cycle, and the waiting state (R8) [P6, **amended rev 1.12**: *not* over grid view — the grid (R39) hides the PiP on entry and restores it unchanged on leave; **amended rev 1.13**: the grid hide is the DEFAULT — **`v` is active in grid view** and toggles a **session-persistent grid preview status** (default hidden, reset on relaunch — the D25 model): while the grid shows, the PiP follows that status (shown over the tiles when on — a newly settling preview pops it up; hidden when off), and the single-view state is untouched, restored on leave], in windowed and `--fullscreen` (R16 — the third canvas element) alike; the key **`v`** toggles it — a pure **visibility switch** (OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan — no settle wait; the state-change-only feedback: the `preview on`/`preview off` R30 overlays appear only when nothing is visibly shown or hidden, §4.4/§5.13 — in grid view the same rule applies to the grid status, rev 1.13); it is otherwise **not interactive** [P7] — no key selects, navigates, pins, or deletes it, and it never resizes the window (R24); (e) a **file target naming a preview file** (R21) keeps its file-target semantics — displayed as the main image (pinned) and excluded from the PiP [P8]; preview detection uses the `--extensions` set [P9]. `--no-preview` turns every behaviour of this requirement off: preview files are ordinary candidates exactly as before rev 1.11 (`--preview` remains accepted as the explicit default). (§5.13) |
+| R39 | **Thumbnail grid view (`t`, rev 1.12):** with the window focused, `t` (R18 conventions — bare key, Shift tolerated) **toggles the thumbnail grid** over the directory's settled images. **Entering** — from live mode, manual mode, the waiting state, or out of cycle mode (which exits first, the R27 pattern) — **pins the currently displayed image** (R23/R26 semantics; the waiting state has nothing to pin) and replaces the canvas content with the **grid**: one **tile** per settled candidate of the navigation list (§5.5), ordered **oldest → newest** — the top-left tile is the oldest image and the last tile the newest, so `Right` keeps its single-image meaning (newer) and `Left` older — laid out **row-major**, as many tiles as fit the current canvas (the window is never resized by the grid, R24; a full-screen toggle re-flows it). Entering **hides the PiP overlay** (R38 — unless the session grid preview status is on, rev 1.13) and the **prompt information overlay** (R33) — both are restored on leave (R38 [P6] amended — the OVERLAY treatment is what is restored unchanged; the PiP's slot kept settling underneath, so the restored frame is the latest one, §5.14); the keyboard help (R32) keeps its dismiss-then-dispatch rule. **Selection:** exactly one tile is selected (`grid selection`, §2); `Right`/`Left` move one tile newer/older, `Up`/`Down` one row — keeping the column; a **no-op when the column has no tile in the adjacent row** (the top row for `Up`; the bottom row, or a final row too short to contain the column, for `Down` — the column is never abandoned, rev 1.12.1) —, `Home`/`End` jump to the oldest/newest tile; **`PgUp`/`PgDn` page the selection one row less than the full view, column-keeping, clipped at the grid's ends** (the rev-1.13 addendum, the owner's bonus extra for very large grids: PgDn clips to the LAST ROW CONTAINING THE COLUMN — a short final row ends the column early — and is a no-op when the column has nothing below; deliberately absent from the help overlay); all clamped, **no wrap**; the **keyboard** scrolls the minimum that keeps the selected tile **fully visible** (a partially clipped selection is un-clipped, rev 1.12.1). The **selection indication** is a **4 px pale-yellow (`#ffffb5`) outline** around the selected tile's cell (widened from 2 px, rev 1.12.1) — the R30/R32/R33 accent, drawn explicitly via CSS, not the theme's selection/focus ring (§5.14; no pin-tile marker in v1). **Enter — and, rev 1.13, `t` — display the selected image** (an ordinary load — dual-buffered; the pin moves to it, manual mode) and **leave the grid**. Leaving with `Esc` **displays the pinned image** — the one from entry, restored without a re-decode when it is still the displayed version (dual buffer); `Esc` is the only revert path, and a `t`/`Enter` leave overwrites the pin (the revert target follows the last grid entry, rev 1.13/D27). In the waiting state (no candidates) the grid is **empty** — the canvas keeps the waiting message (the fourth R16 exception; entering pins nothing, the first leave re-displays whatever R1/R8 show). **Live:** the grid is re-derived from the navigation list on every rescan — newly settled images join at the newest end, deletions drop out, and the selection **follows its image**; when the selected image vanishes the selection moves to the closest tile at or before the old position (the §5.5 anchor philosophy). **No-ops in grid view:** `n`, `c`, `space`, `p`, `i`, `r`, `Delete`, `Ctrl+Z` — the single-image keys do not act on tiles (R30 feedback never fires for them here); **`v` is the exception (rev 1.13): it toggles the session-persistent grid preview status** — the PiP over the tiles when on (a newly settling preview pops it up), hidden when off; the state-change-only feedback rule applies (`preview on`/`preview off` only when the change is not visible by itself); the status is remembered for the session, reset on relaunch (the D25 model), and the single-view PiP state is untouched (restored on leave); `Ctrl+C` is a no-op when nothing can be copied — in grid view the pinned image is not displayed, so nothing can (R34); `q` quits; `f`/`Esc` keep their full-screen semantics (the R19 double-click toggle is **suspended** while the grid shows, §4.5); `h`/`?` show the **grid key list** (§5.14); `z`/`Shift+Z` rotate the tile size (R39/D25); **Ctrl+wheel steps the same ladder** (R43, rev 1.13 — clamped, no wrap). **Mouse (owner-confirmed during implementation):** a **single left click on a tile selects and opens it** — the exact semantics of `Enter` on an already-selected image: the pin moves to it and the grid leaves at once (the decode rides the leave rescan; a press off any tile is ignored) — and the **wheel scrolls the view freely** — pixel-granular: partial tiles may show at the viewport's top and bottom edges (rev 1.12.1) — (the viewport moves, not the selection; tiles that scroll into view decode on demand; the next keyboard movement un-clips the selection); the scrolls **animate** (R41, rev 1.13). A **right-click** opens the menu (R42, §5.15) — on a tile it first selects that tile. `--print` (R12) unaffected. (§5.14) |
 | R40 | **`--grid` at startup (rev 1.12):** the flag `--grid` opens the window directly in **grid view**. The image a start **without** `--grid` would display — the **file target** itself (R21) or the **newest settled candidate** (R1) — is **decoded before the window maps** (the ordinary first-display decode box, §7.1), the ordinary R24 fit computation sizes the **pre-map default window** (`set_default_size`, the early-fit path — the fit pass is thereby satisfied, `fitted = True`, and never fires again), and the grid is laid out for that canvas. That image **is pinned from startup** — its decoded snapshot is kept, so `t`/`Esc` leave displays it **instantly** (no re-decode) and `Enter` on its tile is the same image; the selection starts on its tile (the newest tile — the same visible outcome). **Empty directory** (no image to pre-load): the window opens at the D11 pre-image default, the grid is **armed and unpinned** (the waiting message shows; all three leaves display the selection once candidates exist — there the ordinary **R24 fit pass fires** on that first displayed load, the pre-existing rule); a **failed startup decode** (R15) behaves the same (default size, pin kept, fit pass on the first success). `--fullscreen` combines — the window goes full screen first, the grid activates on top (the §7.1 order; the empty-grid waiting message is the fourth R16 exception); `--fit off` skips only the sizing. **Mutually exclusive with `--cycle`** (§4.2 — exit 2; both want the startup display). Inert in `--print` (R12) and with the desktop install flags (§4.2). |
+| R41 | **Smooth grid scrolling (rev 1.13):** the grid's scroll movements **animate** (§5.14): the wheel's discrete notches and every **selection-movement** scroll — the cursor keys, `Home`/`End`, the right-click tile retarget (R42) — ease the pixel offset toward its target with an **ease-out** over **`GRID_SCROLL_MS` = 200 ms** (one duration, distance-independent); **rapid input retargets** — a new target during flight replaces the old one and the animation continues toward it (durations do not stack); **touchpad continuous deltas keep applying directly** (they are already smooth; revisit after the first implementation — the owner's C4); the **entry centring** and the **tile-size re-ensure** remain **instant**. All geometry rules (the minimal un-clip, the centring, the outline band, §5.14) hold at the animation's endpoints — only the trajectory changes. While an animation is in flight the tile-decode demand covers the animation's **target** window and is **re-aimed immediately** on every retarget (§12.5); a not-yet-decoded tile shows a **dark-grey placeholder** (`GRID_PENDING_COLOR`) instead of the canvas black (a failed decode keeps the standard gray box, R15). (§5.14, §12.7) |
+| R42 | **Right-click menus (rev 1.13):** a **right-click** (single press, button 3) on the canvas — the image/letterbox in the single-image view, anywhere on the grid surface in grid view; the header bar excluded; windowed and `--fullscreen` (R16) alike; every windowed state — opens a **command menu** of the available functions (§5.15): every entry is an existing §4.4 function shown with its **key hint** and dispatched through the **exact key path** (the same semantics, the same R30 overlays, the same mode rules); items whose action would currently be a **no-op are hidden**; **no navigation items**. In grid view a right-click **on a tile first selects that tile** (the outline moves — the same selection-change path as the keys); a right-click **off any tile leaves the selection** where it is. (§5.15) |
+| R43 | **Ctrl+wheel tile zoom (rev 1.13):** with Ctrl held, the wheel in **grid view** steps the tile size **up/down the D25 ladder** (64/128/192/256/384/512 px; wheel up = larger tiles), **clamped** at the ladder's ends (no wrap); `z`/`Shift+Z` keep their wrapping rotation unchanged. The re-layout re-derives the geometry and **re-ensures the selection's window instantly** (the existing geometry-change rule — no animation). Bare wheel scrolling is unaffected. Grid-only: no effect in the single-image view. (§5.14) |
+| R44 | **Startup hint (rev 1.13):** on every GUI start — the idle state (R22) included — after the window maps, a **5 s overlay `press h for help`** shows in the R30 position (the R30 visual family, the startup exception R30 now names; the **5 s lifetime is the rev-1.13 addendum** — `HINT_MS`, replacing the original 1 s: the hint is discoverability, not a keypress confirmation, and deserves the longer dwell; the R30 keypress messages keep their 1 s, and a keypress replacing the hint restarts at the standard 1 s); it is purely cosmetic and disappears after 5 s (an early keypress's R30 overlay replaces it in the slot, the last-wins rule). The flag **`--no-startup-hint`** suppresses it. `--print` (R12) never shows it (no window). |
 
 ### 3.1 Non-functional
 
@@ -327,11 +351,15 @@ file target (R21) starts in manual mode pinned to the target file — this full
 table applies from there):
 
 In **grid view** (R39, entered with `t` or `--grid`), the **grid keys** are
-active — `t`/`Esc` leave, the cursor keys + `Home`/`End` move the selection,
-`Enter` opens it, `z`/`Shift+Z` rotate the tile size — and the single-image
-keys act as follows: `q`/`f`/`h`/`?` work as usual; `Left`/`Right`/`Home`/
+active — `t`/`Enter` display the selected image and leave (accept),
+`Esc` leaves and reverts to the pinned image, the cursor keys +
+`Home`/`End` move the selection, `PgUp`/`PgDn` page it (rev 1.13
+addendum), `z`/`Shift+Z` rotate the tile size
+(Ctrl+wheel steps it too, R43) — and the single-image
+keys act as follows: `q`/`f`/`h`/`?`/`v` work as usual (`v` toggles the
+session grid preview status, rev 1.13); `Left`/`Right`/`Home`/
 `End`/`Up`/`Down`/`Enter` are re-purposed by the grid (§5.14); `n`/`c`/`space`/
-`p`/`i`/`v`/`r`/`Delete`/`Ctrl+Z` are **no-ops** (the single-image keys do not
+`p`/`i`/`r`/`Delete`/`Ctrl+Z` are **no-ops** (the single-image keys do not
 act on tiles); `Ctrl+C` has nothing to copy (the pinned image is not
 displayed) — a silent no-op (R34). Mouse: a single click on a tile selects and
 opens it, the wheel scrolls the view freely (§5.14); the R19 double-click
@@ -350,7 +378,7 @@ changes immediately and the cycle clock restarts, R36); only a **failed** delete
 | `q` | Quit (exit 0). |
 | `h` or `?` | **R32:** show the keyboard help overlay (§5.9) — all windowed states, windowed and full-screen alike. Stays until the next keypress; that keypress always dismisses it and, if it is a bound function key, executes it as usual (any other key simply dismisses). `h`/`?` only dismiss (no re-show). Dismisses an active prompt information overlay (R33 — the two never coexist). |
 | `i` | **R33:** toggle the **prompt information overlay** (§5.10) — the generation prompt of the currently displayed image, or `no information`, all windowed states, windowed and full-screen alike. **Stays until `i` again**; every display change updates its text. No R30 feedback (the overlay is its feedback). Dismisses an active keyboard help overlay (R32 — the two never coexist). |
-| `v` | **R38:** toggle the **preview PiP overlay** on/off (§5.13) — preview mode only, a no-op with `--no-preview`. A display key: cycle mode keeps running. The visible change is the feedback; the `preview on`/`preview off` overlays appear only when the state change is not visible by itself (nothing shown to hide / nothing to show). |
+| `v` | **R38:** toggle the **preview PiP overlay** on/off (§5.13) — preview mode only, a no-op with `--no-preview`. A display key: cycle mode keeps running. The visible change is the feedback; the `preview on`/`preview off` overlays appear only when the state change is not visible by itself (nothing shown to hide / nothing to show). **In grid view (rev 1.13) `v` is active**: it toggles the session-persistent grid preview status (the PiP over the tiles; the single-view state untouched — §5.14). |
 | `Ctrl+C` (window focused) | **R34 (hidden — not in the §5.9 help):** copy the **currently displayed image's prompt** — the same text the R33 overlay shows — to the **system clipboard** (Shift tolerated: `Ctrl+Shift+C` alike). R30 overlay `prompt copied` when a copy is actually performed; nothing to copy (no prompt / no displayed image) → no-op, no overlay, clipboard unchanged. Dismisses an active keyboard help overlay (R32) first. |
 | `Ctrl+C` (terminal) / `SIGTERM` | Quit cleanly (exit 0, no traceback — the signal path; §11 case 22). |
 | `f` | Toggle full screen ↔ windowed, both directions. |
@@ -370,7 +398,7 @@ changes immediately and the cycle clock restarts, R36); only a **failed** delete
 | `r` | Re-fit the window to the **currently displayed** image per the `--fit` mode (R24, §5.6). No-op in `off` mode, in the waiting/idle/image-gone states, and in `--fullscreen`. **No-op in grid view** (R39): the grid never resizes the window (D24). |
 | `t` | **Toggle the thumbnail grid view** (R39, §5.14): entering pins the displayed image (from cycle mode it exits cycle mode first, R27) and shows the grid over the canvas; leaving with `t`/`Esc` restores the pinned image. `--grid` starts there (R40). The §5.14 grid key set governs while it shows; the single-image keys are no-ops (the grid-view note above). |
 | `Enter` | In **grid view**: display the **selected** image (ordinary load, manual pin) and leave the grid (R39, §5.14). Elsewhere: unbound (no effect). |
-| `z` / `Shift+Z` | In **grid view**: rotate the tile size — `z` ascending 64 → 128 → 192 → 256 px, `Shift+Z` descending (wrapping); default 128, session-persistent, reset on relaunch (R39/D25, §5.14). Elsewhere: unbound (no effect). |
+| `z` / `Shift+Z` | In **grid view**: rotate the tile size — `z` ascending 64 → 128 → 192 → 256 → 384 → 512 px (the 384/512 rungs are the rev-1.13 addendum, D25), `Shift+Z` descending (wrapping); default 128, session-persistent, reset on relaunch (R39/D25, §5.14). Elsewhere: unbound (no effect). |
 
 The **effective** keypresses `c`/`p`/`n`/`Up`/`Down`/`space` show a brief (1 s)
 on-canvas overlay message — `cycle on: {N}s` / `pause` / `newest live image` /
@@ -392,7 +420,7 @@ exact behaviour; the table above describes the single-image modes.
 
 | Gesture | Area | Action |
 |---------|------|--------|
-| Left double-click (two presses within 400 ms) | The canvas — the image and/or the black letterbox (the header bar is excluded) | Toggle full screen ↔ windowed, both directions (same as `f`). **Suspended while the grid shows** (R39): in grid view a **single left click on a tile selects and opens it** — the exact semantics of `Enter` on an already-selected image (the pin moves, the grid leaves at once; the decode rides the leave rescan; an off-tile press is ignored), and the fast second press of a double-click is **absorbed** (the detector is reset — no accidental full-screen toggle; `f` remains the full-screen key in grid view). The **mouse wheel** scrolls the grid view freely (§5.14) — it moves the viewport, not the selection. |
+| Left double-click (two presses within 400 ms) | The canvas — the image and/or the black letterbox (the header bar is excluded) | Toggle full screen ↔ windowed, both directions (same as `f`). **Suspended while the grid shows** (R39): in grid view a **single left click on a tile selects and opens it** — the exact semantics of `Enter` on an already-selected image (the pin moves, the grid leaves **on the click's release** — the rev-1.13 fix: the leave defers to the click gesture's release, one idle tick after it, because tearing the tile tree down during the press breaks GTK's active-state accounting (the 'Broken accounting of active state' warning, the owner's long-session find); a fast second press whose predecessor's leave is still pending is **absorbed**; the decode rides the leave rescan; an off-tile press is ignored), and the fast second press of a double-click is **absorbed** (the detector is reset — no accidental full-screen toggle; `f` remains the full-screen key in grid view). The **mouse wheel** scrolls the grid view freely (§5.14) — it moves the viewport, not the selection. |
 
 ### 4.6 Launch context & idle state (R22)
 
@@ -1283,7 +1311,12 @@ image.
 
 - **Enter (`t`; R39):** pins the currently displayed image (R23/R26 semantics —
   in live mode this is the newest; from cycle mode `t` exits cycle first, the R27
-  pattern; the waiting state pins nothing) and shows the grid. The PiP (R38) and
+  pattern; the waiting state pins nothing) and shows the grid. The pin is the
+  **revert target** — only the `Esc` leave consumes it (the Leave bullet below;
+  rev 1.13). The PiP (R38) is hidden on entry UNLESS the session grid preview
+  status is on (rev 1.13 — then it shows over the tiles and follows settling
+  previews); the prompt info overlay (R33) is always hidden on entry; both
+  restore per the leave rules below. The PiP (R38) and
   the prompt info overlay (R33) are hidden on entry and restored **unchanged** on
   leave; an active keyboard help (R32) keeps its dismiss-then-dispatch rule (a
   bound key's dispatch in grid view = the grid semantics).
@@ -1296,28 +1329,54 @@ image.
   fills it and shows **no scrollbars** (the layout derives from the canvas
   allocation only; a scrollbar would steal viewport width and the container
   minimum would track its content, overflowing the canvas — the rev-1.12
-  probe-measured findings) — so **only complete tiles are
-  ever visible** at rest; the cell is
-  the tile size plus an **8 px gap**; the leftover space (a fraction of a cell
-  wide/tall) is **padded equally on both sides — the tiles are centred**
-  (horizontally always; vertically when the whole grid fits without scrolling —
-  a scrollable grid fills the viewport and scrolls, complete rows only; the
-  rev-1.12 manual-testing finding: partial tiles used to show at the right and
-  bottom edges); a full-screen toggle re-flows
+  probe-measured findings) — the **horizontal** rule is absolute: a row consists of **complete tiles,
+  centred** (no partial tile may ever show at the left or right edge — the
+  rev-1.12 off-grid fix, kept); **vertically the viewport may clip rows** at
+  its top and bottom edges — a partial tile there is the affordance that more
+  content lies in that direction (the rev-1.12.1 owner amendment: the vertical
+  rule was over-broad collateral of the horizontal fix); at the content's ends
+  the first/last rows sit flush (nothing beyond them to show); when the whole
+  grid fits without scrolling it is centred vertically as before; the cell is
+  the tile size plus an **8 px gap**; the horizontal leftover space (a
+  fraction of a cell wide) is **padded equally on both sides — the tiles are
+  centred**; a full-screen toggle re-flows
   the grid on the new canvas (the window itself is never resized by the grid,
   R24). The **tile size** is the decoded/displayed square bounding box per tile
-  (the image aspect-preserved inside it, centred): `z` rotates **64 → 128 → 192 →
-  256** px, `Shift+Z` backwards (256 → … → 64, wrapping); the default is **128**
+  (the image aspect-preserved inside it, centred): `z` rotates **64 → 128 →
+  192 → 256 → 384 → 512** px (the rev-1.13 addendum added the 384/512
+  rungs — the owner's HiDPI display, D25), `Shift+Z` backwards
+  (512 → … → 64, wrapping); the default is **128**
   px; the size is session-persistent (kept across grid leave/re-enter, unchanged
   by single-image browsing) and **resets to the default on relaunch** (D25 — no
   config, R11).
 - **Selection (D24):** exactly one tile is selected. `Right`/`Left` move one tile
-  newer/older, `Up`/`Down` one row keeping the column (clamped to the last row's
-  extent), `Home`/`End` jump to the oldest/newest tile — all **clamped, no wrap**;
-  the **keyboard** scrolls only to keep the selection visible: the window's
-  ROW-SNAPPED offset (whole rows — only complete rows are ever on screen,
-  §12.7) moves by as many rows as the selection's row needs, never a smooth
-  animation; the wheel is row-snapped view scrolling (the Mouse bullet
+  newer/older, `Up`/`Down` one row keeping the column — a **no-op when the
+  column has no tile in the adjacent row**: the top row for `Up`; the bottom
+  row, or a final row too short to contain the column, for `Down` (the column
+  is never abandoned — the rev-1.12.1 owner amendment; the old index clamp
+  jumped to tile 0 / the last tile); `Home`/`End` jump to the oldest/newest
+  tile; **`PgUp`/`PgDn` page the selection one row less than the full
+  view** (the rev-1.13 addendum, the owner's bonus extra for very large
+  grids — column-keeping, clipped at the grid's ends: PgDn clips to the
+  LAST ROW CONTAINING THE COLUMN and is a no-op when the column has
+  nothing below; deliberately absent from the help overlay — the grid is
+  usable without them) — **no wrap**; the **keyboard** scrolls the **minimum distance that
+  makes the selected tile fully visible — including its 4 px selection
+  outline** (rev 1.12.1: the outline paints OUTSIDE the cell's box, so a
+  flush-placed cell clipped its outline line at the viewport edge — the
+  owner's follow-up): the window's pixel scroll offset (§12.7) moves just
+  enough that the outline-inflated cell lies inside the viewport — at the
+  list's ends the view overshoots the content by up to the outline width
+  (a sliver of black beyond the first/last row; the overscroll band is the
+  offset's PERMANENT legal range — the owner's follow-up: no corrective
+  scroll when the selection leaves the end row, the sliver persists until
+  the selection's visibility window, the wheel, or entry moves the view);
+  a partially clipped selection is un-clipped;
+  never a re-centre (entry keeps the centring rule); the scroll
+  **animates smoothly** (rev 1.13/R41: the offset eases to the ensure
+  position over `GRID_SCROLL_MS`, retargeting on rapid input — the geometry
+  rules above are unchanged, only the trajectory eases); the wheel is
+  pixel-granular view scrolling (the Mouse bullet
   below). The selection starts on the **displayed image's
   tile** — the tile of the image the entry pins (in live mode that is the
   newest, matching R1's startup display; in manual mode the pinned image, so
@@ -1327,15 +1386,18 @@ image.
   allow (clamped flush at both ends — the owner's rev-1.12 request); with
   nothing displayed (the waiting state) it starts on the newest tile; for
   `--grid` on the pre-pinned image's tile (the same rule).
-- **Selection indication (D24):** the selected tile's cell carries a **2 px
-  pale-yellow (`#ffffb5`) outline** — the R30/R32/R33 accent. The outline is
+- **Selection indication (D24):** the selected tile's cell carries a **4 px
+  pale-yellow (`#ffffb5`) outline** (widened from 2 px by the owner's
+  rev-1.12.1 wish) — the R30/R32/R33 accent. The outline is
   drawn **explicitly via CSS** on the selected cell (the `riview-grid`
   provider, §12.7) — not the GTK theme's selection or focus ring, which vary
   across desktops and would not appear at all here (the keys are handled at
   the window level, §12.9, so the grid never holds real GTK focus). The
   outline wraps the **cell** (the tile-size bounding box), not the
   aspect-fit image inside it, and lives at the cell edge over the black
-  canvas and its 8 px gap — visible against every thumbnail. Unselected
+  canvas and its 8 px gap — visible against every thumbnail. The scroll
+  rule keeps it unclipped: the keyboard ensure and the entry centring
+  operate on the outline-inflated cell (§5.14, the rev-1.12.1 follow-up). Unselected
   tiles have no outline (the gap already separates cells); there is no
   hover state (the grid is keyboard-first — the wheel and a single click
   aside, §5.14) and no animation — the outline moves when the
@@ -1343,17 +1405,31 @@ image.
   selected **placeholder** tile. No marker for the pinned image's tile in
   v1 (owner-confirmed — the two coincide in the live-mode and `--grid`
   cases).
-- **`Enter` — open (R39):** an ordinary decode request for the selected image at
+- **`Enter`/`t` — open (R39; the rev-1.13 leave model):** an ordinary decode
+  request for the selected image at
   the ordinary display box (§7.1); on success the image displays (dual buffer),
-  the pin moves to it (**manual mode** — a no-`Enter` visit never changes which
-  image the leave shows), and the grid closes; a repeated `Enter` on the same
+  the pin moves to it (**manual mode**), and the grid closes — **`t` in grid
+  view is exactly this** (rev 1.13: the accept leave); a repeated `Enter` (or
+  `t`) on the same
   target while its decode is in flight is a no-op (§12.9).
 - **Mouse (owner-confirmed during implementation):** the **wheel scrolls the
-  view** — row-snapped whole rows (only complete rows are ever shown); it
-  moves the window, not the selection; the selection may leave the window and
-  the next keyboard movement scrolls back to it (the scroll-to-keep-visible
-  rule is the KEYBOARD's), and the newly visible rows' tiles decode on
-  demand (§12.5). A **single left
+  view** — **pixel-granular** (rev 1.12.1: a discrete notch scrolls **25 % of
+  the viewport height** — viewport-relative, so the step scales with the
+  grid's density; the fraction is a named constant, owner-confirmed by
+  feel; smooth
+  deltas accumulate; no
+  snap-back — the offset stays where the wheel left it), so partial tiles may
+  show at the viewport's top and bottom edges. **A discrete notch's scroll
+  animates** (rev 1.13/R41): the notch adds to a scroll **target** and the
+  offset eases toward it (`GRID_SCROLL_MS`, ease-out); a further notch during
+  flight **retargets** (the accumulated target, no duration stacking);
+  touchpad continuous deltas keep applying **directly** — no animation on
+  top (revisit after the first implementation, the owner's C4). It
+  moves the window, not the selection; the selection may end up clipped or
+  outside the window and the next keyboard movement un-clips/reveals it (the
+  scroll-to-fully-reveal rule is the KEYBOARD's), and the newly visible rows'
+  tiles decode on demand (§5.14) — during an animation the demand follows the
+  animation's **target** window, re-aimed immediately on a retarget (R41). A **single left
   click on a tile selects it and leaves the grid with the image pinned** — the
   exact semantics of `Enter` on an already-selected image (an instant leave;
   the decode rides the leave rescan's pinned branch, so an already-displayed
@@ -1361,21 +1437,90 @@ image.
   version that fails to decode takes the ordinary R15 path); a press off any
   tile (the empty grid, the area past the tiles) is ignored — a press on a
   tile whose version already failed to decode (R15) is a no-op, like `Enter`
-  (its tile is the placeholder). The grid is an **opaque black surface** (R17):
+  (its tile is the placeholder). A **right-click on a tile first selects
+  that tile** (the outline moves — the same selection-change path as the
+  keys, with its animated ensure); a right-click **off any tile** (the
+  edges, past the last tile) opens the menu with the selection unchanged;
+  the menu itself is §5.15 (R42). The grid is an **opaque black surface** (R17):
   it fully covers the canvas — the picture underneath is not visible through
   it (the rev-1.12 manual-testing fix; the tiles fill in over black). The R19
   double-click full-screen toggle is **suspended** while the grid shows
   (§4.5 — the fast second press of a double-click is absorbed; `f` remains the
   full-screen key in grid view).
-- **Leave (`t`/`Esc`; R39):** displays the **pinned image** — the one from entry
+- **Ctrl+wheel tile zoom (R43, rev 1.13; the zoom-anchor addendum):** with
+  Ctrl held, the wheel steps
+  the tile size up/down the D25 ladder — wheel up = larger tiles — **clamped**
+  at the ladder's ends (no wrap; `z`/`Shift+Z` keep their wrapping rotation).
+  The step re-derives the geometry (columns, rows, content height) and
+  **CENTRES THE ZOOM ANCHOR** — the rev-1.13 addendum (the owner: "when I
+  change zoom level, the grid shifts in a way that I lose track of where I
+  was looking"): a zoom **burst** (the notches between two other grid
+  interactions) centres ONE focal tile, chosen at the burst's FIRST notch —
+  the tile under the pointer (the pointer's last canvas position, tracked
+  by a motion controller), else the current selection. The latch is what
+  makes the burst stable: the tiles re-flow at every step (the columns
+  shift horizontally — unavoidable, the horizontal rule is absolute), and
+  re-hovering per notch would whiplash the view between neighbours (the
+  owner caught that flaw in the implementer's first proposal). No timeout:
+  the burst ends at any other grid interaction — a selection change (the
+  cursor keys, a click, a right-click), a bare-wheel scroll, or a leave —
+  and a fresh burst re-hovers (the owner's ruling: taking your time
+  zooming must not lose the focus; the escape hatch is any interaction,
+  most naturally a bare-wheel notch). The selection itself is untouched by
+  the zoom. The centring is tile-true, clamped at the ends, and instant
+  (the entry-centring machinery, `grid_center_on`); a vanished anchor
+  falls back to the selection's ordinary ensure. The keyboard zoom `z`
+  has no pointer: it centres the SELECTION and ends any pending burst.
+  The visible tiles re-decode at the
+  new size (the session cache is keyed by tile size). Bare wheel scrolling
+  is unaffected; in the single-image view
+  Ctrl+wheel has no effect.
+- **`v` in grid view (R38, rev 1.13):** the single-image no-op list's one
+  exception — `v` toggles the **session-persistent grid preview status**
+  (default hidden — the P6 default is unchanged; remembered across grid
+  leave/re-enter within the session, reset on relaunch, the D25 model).
+  ON: the PiP shows over the tiles (from the slot's cached frame or the
+  settle path — a newly settling preview pops it up while on); OFF: hidden
+  (the slot state is untouched). The single-view PiP state is NOT touched:
+  the entry snapshot restores it on leave (when the main state was hidden,
+  a grid session that showed the PiP hides it again on leave). The
+  state-change-only feedback rule applies as in the single view.
+- **Leave — `Esc` reverts, `t`/`Enter` accept (R39; the rev-1.13 leave
+  model):** the `Esc` leave displays the **pinned image** — the one from entry
   — restoring its cached frame instantly when it is still the displayed version
   (the dual buffer was never replaced by grid traffic); a failed/missing pin
   (deleted while browsing, or the waiting state) falls back to the current mode's
-  ordinary display rule (R1/R8) on the leave rescan.
+  ordinary display rule (R1/R8) on the leave rescan. The `t`/`Enter` leave
+  instead **accepts the selection** (the open bullet above) — the pin moves to
+  the selected image, so a subsequent grid entry's revert target is that image
+  (the revert target follows the last grid entry). A grid visit ended by
+  neither key (a rescan cannot close the grid) leaves the display state
+  untouched, as before.
+- **Header (R10; rev 1.13):** while the grid shows, the header sources from
+  the **grid selection** instead of the displayed image (which stays pinned
+  and unchanged underneath): the title is the selected tile's file's base
+  name — updated live on every selection change (the cursor keys, the
+  right-click retarget, a rescan re-anchor) — and the subtitle is the
+  selected image's data in the R10 format plus the watched directory:
+  the watched directory in one of the ladder's combinations (R10 — the
+  owner's ladder, rev 1.13: the **data suffixes richest → poorest**
+  (`W×H · mtime`; `W×H` alone; nothing) form the outer walk and, at each
+  level, the directory forms **full path** → **`~/`-abbreviated** (when
+  under `$HOME`) → **`.../basename`** — the first combination that fits
+  wins: the data degrades only after every form has failed at the current
+  level, so a dropped timestamp can buy back a better path form (the
+  owner's refinement); the fit is measured, §12.9). The
+  `W×H` is the image's decoded pixel dimensions — filled in when the
+  selected tile's decode reports them (a not-yet-decoded selection shows the
+  subtitle from the mtime onward). With no tiles (the waiting grid) the
+  subtitle reads `no images · «directory form»` (the same ladder). The cycle suffix never appears
+  in grid view (no cycle while the grid shows). On leave the header reverts
+  to the displayed image per the ordinary R10 rule (the accept/revert
+  result). Purely cosmetic — no decode, no selection, no state change.
 - **Live (D24):** every rescan re-derives the grid from the navigation list —
   newly settled images appear as tiles at the **newest** end (the selection
-  follows its image; a visible newly selected tile is scrolled into view
-  identically), deleted images drop out, and the selection moves to the closest
+  follows its image; a newly selected tile is revealed per the keyboard
+  ensure rule — fully visible, minimally, rev 1.12.1), deleted images drop out, and the selection moves to the closest
   tile at or before the vanished one when its image disappears (the §5.5 anchor
   philosophy — the *content* selection stays, the index re-anchors).
 - **Tile decode (D25):** tiles are decoded **at the current tile size, on demand,
@@ -1392,13 +1537,30 @@ image.
   or PiP result), and **cached while the grid shows** (a failed decode shows a
   **placeholder tile** — the standard gray box — plus the ordinary one-line R15
   stderr warning, once per file version; no retry until the version changes, and
-  no retry on tile-size change of a failed version). Tiles are **discarded on
-  leave** (view-scoped cache, §10) — a re-entry decodes afresh. A `z` rotation
-  re-decodes the visible tiles at the new size (the cache is keyed by (path,
-  version, tile size)).
+  no retry on tile-size change of a failed version). A tile whose decode has
+  **not arrived yet** (in flight, or queued behind the backlog) shows a
+  **dark-grey placeholder rectangle** in the cell — `GRID_PENDING_COLOR`
+  (§12.7), the "an image will appear here" affordance (rev 1.13/R41) — so the
+  undecoded cell reads as pending, not as an empty hole; the black gap
+  between tiles stays black. The decoded textures live in the **session
+  tile cache** (the rev-1.13 addendum, D25): they **persist across grid
+  leave/re-enter for the whole session, ALL tile sizes kept** (wheeling
+  back a zoom reuses them — the owner's ruling), keyed by (path,
+  version, tile size) so a rewrite self-invalidates; a rescan prunes
+  entries whose path vanished; the cache is evicted **least-recently-used
+  beyond `GRID_CACHE_BUDGET` = 64 MiB** (a paint hit touches the entry's
+  recency). A `z`
+  rotation (or a Ctrl+wheel step, R43)
+  re-decodes the visible tiles at the new size (the in-flight batch is
+  superseded — a stale-size result must not fill the current size's
+  cache key — while the OTHER sizes' completed entries persist); the
+  cache also records each entry's image's ORIGINAL pixel
+  dimensions captured pre-scale — the grid header's `W×H` source, R10/rev
+  1.13).
 - **Keyboard (normative, R39):** in grid view the single-image keys are no-ops
-  (`n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+Z`; `Ctrl+C` has nothing to
-  copy — the pinned image is not displayed, R34) and the grid keys are:
+  (`n`/`c`/`space`/`p`/`i`/`r`/`Delete`/`Ctrl+Z`; `Ctrl+C` has nothing to
+  copy — the pinned image is not displayed, R34; `v` is the exception —
+  the grid preview status, rev 1.13) and the grid keys are:
 
 **Grid help text (normative — shown with the `Keys` header line while the grid
 is displayed; R32 grid variant):**
@@ -1408,9 +1570,11 @@ Keys
   Right / Left     select newer / older tile
   Up / Down        select one row up / down
   Home / End       select oldest / newest tile
-  Enter            display the selected image
-  t / Esc          leave the grid (back to the pinned image)
+  Enter / t        display the selected image
+  Esc              leave the grid (back to the pinned image)
   z / Shift+Z      tile size up / down (64–256 px)
+  Ctrl+wheel       tile size up / down (64–256 px, clamped)
+  v                preview on/off (session grid status)
   f                toggle full screen
   h / ?            show this help
   q                quit
@@ -1428,7 +1592,8 @@ The single-image help list (§5.9) gains one line, after `v`:
   result on its probed dimensions (§12.3) is applied as the window's
   **pre-map default size** — the window opens already fitted, the grid laid out
   for that canvas, `fitted = True` (the fit pass never fires again); the image
-  **is pinned** (its snapshot kept) and the selection starts on its tile; the
+  **is pinned** (its snapshot kept — the `Esc` revert target) and the
+  selection starts on its tile; the
   entry semantics apply from the start — the PiP (R38) is hidden from the
   start (a preview version settling during the grid does not pop it up; P6).
   Empty
@@ -1438,6 +1603,77 @@ The single-image help list (§5.9) gains one line, after `v`:
   order); the empty-grid waiting message is the **fourth R16 exception**.
   **Mutually exclusive with `--cycle`** (§4.2, exit 2 — both want the startup
   display).
+
+### 5.15 Right-click menus (R42; rev 1.13)
+
+The menus make the existing functions **discoverable without the keyboard**:
+every entry is a §4.4 function shown with its key hint, dispatched through
+the **exact key path** — the same semantics, the same R30 overlays, the same
+mode rules (a menu `pause` in cycle mode exits the cycle and pins exactly as
+the `p` key does). They are **command menus**, not context menus: every item
+acts on the current state/selection; in the single-image view the pointer
+position has no effect, and in grid view the only pointer effect is the
+tile-retarget rule below. **No navigation items** (no
+`up`/`down`/`left`/`right`/`home`/`end` — the owner's rule).
+
+- **Trigger:** a right-click (single press, button 3) on the **canvas** — the
+  image/letterbox in the single-image view, anywhere on the grid surface in
+  grid view; the **header bar is excluded**. Works in windowed and
+  `--fullscreen` mode alike and in every windowed state (live, manual, cycle,
+  waiting, idle, image-gone) — the menu lists whatever applies to the current
+  state.
+- **Tile retarget (grid view, the owner's B2):** a right-click **on a tile**
+  first runs the selection change to that tile (the outline moves — the same
+  selection-change path as the cursor keys, including the animated ensure,
+  R41) and then opens the menu; a right-click **off any tile** (the window
+  edges, the area past the last tile) opens the menu with the selection
+  **unchanged**.
+- **Mechanics:** the menu opens at the pointer (a GTK popover); `Esc` or a
+  click elsewhere dismisses it (`Esc` closes the menu before the app sees it
+  — it does not un-fullscreen or leave the grid); opening it pauses nothing —
+  the watcher, the cycle clock, and the decodes continue underneath. The menu
+  **snapshots at open**: a rescan behind an open menu does not rewrite it
+  (the items re-evaluate on the next open).
+- **Visibility rule (the owner's A1):** an item whose action would currently
+  be a **no-op is hidden** — not shown greyed out.
+
+**Main-view menu (normative — the item list, in order; the label strings are
+normative):**
+
+| Menu item | Hint | Visible when |
+|---|---|---|
+| `enter fullscreen` / `exit fullscreen` | `f` | always (the label follows the mode) |
+| `follow newest image` | `n` | manual or cycle mode with at least one settled candidate (hidden in live mode — it would be a no-op — and in the idle/waiting states) |
+| `pause` | `p` | live or cycle mode |
+| `start slide show` | `c` | an image is displayed and riview is not already cycling |
+| `delete` | `Del` | an image is displayed (not the waiting/idle/image-gone states) |
+| `undo last delete` | `Ctrl+Z` | the undo slot is non-empty |
+| `show prompt information` / `hide prompt information` | `i` | always (the label flips with the overlay's state — the owner's consistency rule) |
+| `copy prompt` | `Ctrl+C` | the displayed image carries a prompt (the R34 effective condition) |
+| `show preview` / `hide preview` | `v` | preview mode (`--no-preview` hides the item; the label flips with the PiP's visibility) |
+| `show thumbnail grid` | `t` | not already in grid view |
+| `quit` | `q` | always |
+
+**Grid menu (normative — the item list, in order):**
+
+| Menu item | Hint | Visible when |
+|---|---|---|
+| `show this image` | `Enter` | always — acts on the selection (which a right-click on a tile has just set); the `Enter`/`t` accept-leave semantics |
+| `enter fullscreen` / `exit fullscreen` | `f` | always (the label follows the mode) |
+| `show preview` / `hide preview` | `v` | preview mode — toggles the session grid preview status (rev 1.13; the label flips with it) |
+| `leave thumbnail grid` | `Esc` | always — the revert leave (displays the pinned image); the hint is `Esc` because `t` now means accept (the owner's B answer) |
+| `quit` | `q` | always |
+
+Deliberately **absent from the grid menu**: the single-image functions that
+are no-ops in grid view (`follow newest`, `pause`, `start slide show`,
+`prompt information`, `delete`, `undo` — "leave the grid, then
+act" wrappers would blur the grid's model and are not added; `preview` is
+NOT absent any more — `v` works in grid view, rev 1.13) and the
+**tile-size entry** (Ctrl+wheel, R43, replaces it — the owner's B answer;
+the grid help list, §5.14, carries the discoverability). **No grid
+delete/undo** (B1 — the §10 non-goal stands). **No keyboard-shortcuts item**
+in either menu (A5) — discoverability at startup comes from the R44 hint
+instead.
 
 ## 6. Directory watching
 
@@ -1562,11 +1798,16 @@ riview out --fit exact     # --fit-window exact is the same (synonym)
 riview out --fit off       # pre-image 80 % window, no resize on load
 
 # Thumbnail grid (rev 1.12): browse the settled images as tiles; cursor keys
-# move the selection, Enter opens an image, t/Esc leave (R39/§5.14).
+# move the selection, Enter/t show the selected image, Esc reverts to the
+# image from before the grid (R39/§5.14, rev 1.13).
 riview out            # then press t
 
+# Suppress the startup hint (R44).
+riview out --no-startup-hint
+
 # Start directly in grid view: the window opens at the size the newest image
-# would have produced, with that image pinned for t/Esc (R40/D26).
+# would have produced, with that image pinned for Esc (R40/D26; t/Enter show
+# the selection, rev 1.13).
 riview out --grid
 
 # Headless: which file would riview show right now? (scripts, tests)
@@ -1619,19 +1860,30 @@ riview --install-desktop
   deletable, or movable, and no key controls it; a single PiP only — with several
   concurrent preview files only the newest is shown, no tiling; no preview management
   beyond the overlay itself (no listing, opening, or deleting of preview files as such).
-- **Grid-view mouse interaction is exactly two gestures** (R39, amended during
-  implementation, owner-confirmed): a **single left click on a tile** selects and
+- **Grid-view mouse interaction** (R39, amended during implementation,
+  owner-confirmed; rev 1.13 adds the third and fourth gestures): a **single
+  left click on a tile** selects and
   opens it (the instant-`Enter` semantics — the pin moves and the grid leaves at
-  once, §5.14), and the **mouse wheel** scrolls the view freely (tiles that scroll
-  into view decode on demand; the keyboard selection re-syncs the view). Everything
-  else stays out: no drag, no context menu, no hover states, no multi-select, no
-  grid-side delete/undo (`Delete`/`Ctrl+Z` are no-ops in grid view), no renaming or
+  once, §5.14), the **mouse wheel** scrolls the view freely (tiles that scroll
+  into view decode on demand; the keyboard selection re-syncs the view),
+  **Ctrl+wheel** steps the tile size (R43), and a **right-click** opens the
+  command menu (R42, §5.15 — on a tile it first selects it). Everything
+  else stays out: no drag, no hover states, no multi-select, no
+  grid-side delete/undo (`Delete`/`Ctrl+Z` are no-ops in grid view — the
+  rev-1.13 menu adds no tile delete/undo either, B1), no renaming or
   moving from the grid, no tile labels, file names, or hover zoom; no
-  PageUp/PageDown or jump-by-tiles-beyond-Home/End; no cross-directory grid (the
-  grid shows the target directory's settled images only).
+  PageUp/PageDown ~~or jump-by-tiles-beyond-Home/End~~ — *amended rev 1.13:
+  `PgUp`/`PgDn` ARE grid keys now (the owner's bonus-extra addendum — one
+  row less than the full view, column-keeping, clipped; deliberately
+  absent from the help overlay); no jump-by-tiles-beyond-Home/End*; no cross-directory grid (the
+  grid shows the target directory's settled images only); no continuous tile
+  zoom (the D25 ladder only, R43); no menu customization (the item lists are
+  fixed, §5.15).
 - **No persistent grid settings** (D25): the tile size is session-persistent and
   resets to the 128 px default on relaunch (no config files, R11); the grid tile
-  cache is view-scoped and discarded on leave (no disk cache).
+  cache is a MEMORY-BOUNDED session cache (the rev-1.13 addendum: it
+  persists across leave/re-enter, LRU-capped at `GRID_CACHE_BUDGET` 64 MiB
+  — no disk cache).
 
 ---
 
@@ -2160,13 +2412,19 @@ authority, so these are manual/semi-automated):
 54. **Grid view keys (R39, rev 1.12, unit)** → `grid_geometry(canvas_w, canvas_h,
     tile, count)` yields the §5.14 column/row counts and the row-major
     oldest→newest placement (1 tile → one cell centred; 5 tiles at 3 columns →
-    rows of 3+2); the selection clamps at both ends (no wrap) and `Up`/`Down`
-    keep the column (clamped to the last row's extent); `Home`/`End` select the
-    oldest/newest tile; the entry selection starts on the displayed image's
+    rows of 3+2); the selection never wraps; `Up`/`Down`
+    keep the column and are **no-ops when the adjacent row has no tile in that
+    column** (the top row for `Up`; the bottom row or a short final row for
+    `Down` — no jump to tile 0/the last tile, rev 1.12.1); `Home`/`End` select
+    the oldest/newest tile; **`PgUp`/`PgDn` page the selection one row less
+    than the full view** (the rev-1.13 addendum: column-keeping, clipped —
+    PgDn clips to the last row containing the column and is a no-op when
+    the column has nothing below; not in the help overlay, the owner's
+    bonus extra); the entry selection starts on the displayed image's
     tile (the pin's tile in manual mode — re-entry returns to the position the
     user left; the newest in live mode and the waiting state), with the
     window centred on that row (clamped flush at the ends; movement keeps
-    the row-at-a-time visibility rule).
+    the minimal full-reveal rule, rev 1.12.1).
 55. **Grid rescan (R39, unit)** → new settled images join at the newest end with
     the selection following its image; a deletion drops the tile and the
     selection moves to the closest tile at or before the vanished one (the §5.5
@@ -2175,7 +2433,7 @@ authority, so these are manual/semi-automated):
     the current tile size through the grid generation family (§12.5 — a grid
     result never reaches the main or PiP slots); a failed version shows the
     placeholder tile and warns once (R15); a `z` size change re-decodes at the
-    new size; a wheel scroll (the row-snapped offset) triggers the on-demand
+    new size; a wheel scroll (the pixel offset, rev 1.12.1) triggers the on-demand
     requests for the newly visible rows (§5.14); leaving the grid discards the
     cache (view-scoped, §10).
 57. **`--grid` startup (R40/D26, unit)** → the pre-map default size equals the
@@ -2208,9 +2466,114 @@ authority, so these are manual/semi-automated):
     inside the canvas — zero overflow, at any offset and geometry); the
     leftover space is folded into the positions equally on both sides (the
     tiles centred; a short grid centred vertically too, a scrollable one
-    not); the scroll is a row-snapped offset moved by the wheel and
-    selection-keeping (a rescan with a stable geometry never re-scrolls; a
+    not); the scroll is a pixel offset (rev 1.12.1): the viewport may clip the
+    top/bottom rows partially (never the left/right columns — the horizontal
+    centring holds), the realized window covers every row intersecting the
+    viewport, and the keyboard ensure scrolls the minimum that fully reveals
+    the selection (a rescan with a stable geometry never re-scrolls; a
     geometry change re-ensures the selection's window).
+62. **Grid partial-row viewport & column-end no-ops (rev 1.12.1, unit)** →
+    the scroll offset is pixel-granular: a wheel notch scrolls a quarter of
+    the viewport height, so a step from a flush position generically lands
+    mid-row — a partial row shows at the leading edge (and vice versa; the
+    exact geometry follows the viewport/pitch ratio), the offset clamps at
+    the content's ends (the
+    first/last rows flush there), and there is no snap-back; the realized
+    window covers every row intersecting the viewport (a partially visible
+    row's tiles decode too); the keyboard ensure scrolls the MINIMUM that
+    fully reveals the selection's cell INCLUDING its 4 px outline (the
+    owner's follow-up: the outline paints outside the cell — a flush-
+    placed cell clipped its outline line; at the list's ends the view
+    overshoots the content by up to the outline width, a sliver of black
+    beyond the first/last row; the overscroll band is the offset's
+    PERMANENT legal range — no corrective scroll when the selection
+    leaves the end row, and the wheel clamps to the same band) — a `Down`
+    onto a half-visible tile
+    below un-clips it, an
+    `Up` onto a half-visible tile above likewise — and never re-centres;
+    `Up` in the top row and `Down` in the bottom row (or above a short final
+    row whose extent excludes the column) change nothing (the selection and
+    the scroll stay); `Home`/`End` still jump and fully reveal; a partial
+    bottom row over-allocates the Fixed (its minimum tracks the children's
+    extent) and the Fixed is CLIPPED to the canvas — the canvas allocation
+    stays authoritative (probe-verified: an 88-widget window over a
+    200-tile grid leaves the canvas 1590×944).
+63. **Grid leave model (rev 1.13, unit)** → in grid view `t` displays the
+    SELECTED image (ordinary load, manual pin — the exact `Enter` semantics,
+    including the repeated-press no-op on an in-flight decode) and leaves the
+    grid; `Esc` displays the image pinned at entry; a `t`/`Enter` leave
+    overwrites the pin, so a re-entry's `Esc` reverts to the LAST entered
+    grid's displayed image; the left-click open is unchanged.
+64. **Right-click menu, main view (rev 1.13, unit)** → the item list follows
+    the state (§5.15): in manual mode `pause` is hidden and `follow newest
+    image` shown; in live mode the reverse; `undo last delete` only with a
+    non-empty slot; `copy prompt` only when the displayed file carries a
+    prompt; the `i`/`v` labels flip with their overlay/PiP state; every
+    dispatch takes the exact key path (the R30 overlay appears — e.g. the
+    menu `pause` in cycle mode exits the cycle and pins, overlay `pause`).
+65. **Right-click menu, grid view + tile retarget (rev 1.13, unit)** → a
+    right-click on tile k first moves the selection to k (the outline moves,
+    the animated ensure runs) and opens the grid menu (`show this image` /
+    `enter·exit fullscreen` / `leave thumbnail grid` / `quit`); a right-click
+    off any tile keeps the selection; `show this image` = the `Enter`
+    semantics (the pin moves, the grid leaves); `leave thumbnail grid` = the
+    `Esc` semantics (the pinned image returns).
+66. **Menu mechanics (rev 1.13, unit)** → the menu snapshots at open (a
+    rescan behind an open menu does not rewrite it); the items re-evaluate on
+    the next open; Esc/click-elsewhere dismisses; the trigger excludes the
+    header bar; the menu works in `--fullscreen` and in every windowed state
+    (the idle state shows only `enter fullscreen` / `quit` plus the
+    applicable items).
+67. **Smooth scroll animation (rev 1.13, unit)** → a wheel notch sets a
+    target 25 % of the viewport away and the offset eases toward it
+    (`GRID_SCROLL_MS`, ease-out); rapid notches retarget (the accumulated
+    target, no duration stacking); a keyboard ensure during flight retargets
+    to its ensure position; the entry centring and the tile-size re-ensure
+    are instant; the geometry rules (minimal un-clip, centring, the outline
+    band) hold at the animation's endpoints.
+68. **Decode at the animation target (rev 1.13, unit)** → while an animation
+    is in flight the tile-decode demand covers the TARGET window (not the
+    transient viewport) and a retarget re-aims immediately; a not-yet-decoded
+    tile shows the dark-grey placeholder (`GRID_PENDING_COLOR`), a failed one
+    the standard gray box (R15).
+69. **Ctrl+wheel tile zoom (rev 1.13, unit)** → Ctrl+wheel-up steps the tile
+    ladder up, wheel-down down, clamped at 512/64 (no wrap — unlike
+    `z`/`Shift+Z`); the geometry re-derives and the ZOOM ANCHOR is centred
+    instantly (the rev-1.13 addendum: the pointer's tile at the burst's
+    first notch, else the selection — the latch holds across the burst's
+    notches against pointer drift, ends at any other grid interaction, no
+    timeout; the selection untouched); a vanished anchor falls back to the
+    selection's ensure; bare wheel still scrolls (and ends the burst); no
+    effect outside grid view.
+70. **Startup hint (rev 1.13, unit)** → a GUI start shows the **5 s** overlay
+    `press h for help` in the R30 position after the window maps (the
+    rev-1.13 addendum: HINT_MS = 5000 — the keypress messages keep their
+    1 s, and one replacing the hint restarts at the standard 1 s);
+    `--no-startup-hint` suppresses it; `--print` never shows it; an early keypress's
+    R30 overlay replaces it (last wins); purely cosmetic.
+71. **Grid header (rev 1.13, unit)** → while the grid shows, the title is
+    the selected tile's basename; the subtitle follows the owner's ladder
+    (`grid_header_subtitle`, §12.3 — the data levels form the outer walk,
+    the forms the inner one): with room, `W×H · mtime · /home/…/out`;
+    tighter, `W×H · mtime · .../out` (the level's best fitting form);
+    tighter still, the timestamp drops and the forms are re-tried —
+    `W×H · ~/pictures/generated/out` can beat `W×H · .../out` — then the
+    dimensions drop and the forms are re-tried again; `grid_dir_forms`
+    skips the `~/` rung outside `$HOME`; with no tiles the subtitle reads
+    `no images · «directory form»`; the `W×H` appear when the selected
+    tile's decode reports the dimensions; every selection change updates
+    the header immediately; on leave the header reverts to the displayed
+    image.
+72. **`v` in grid view (rev 1.13, unit)** → `v` toggles the session grid
+    preview status (default hidden): on, the PiP shows over the tiles (and
+    a newly settling preview pops it up); off, hidden; the status survives
+    a grid leave/re-enter within the session and resets on relaunch; the
+    single-view state is untouched (restored per the entry snapshot — a
+    grid session that showed the PiP hides it again on leave when the main
+    state was hidden); the state-change-only feedback applies (`preview on`
+    only when nothing appears; `preview off` only when nothing was shown);
+    the grid menu carries `show preview`/`hide preview`; `--no-preview`
+    keeps `v` a no-op.
 
 ---
 
@@ -2254,9 +2617,15 @@ persistence, and the `Ctrl+C` no-op in grid view).
 | D21 | **Delete to trash (rev 1.10, R36):** `Delete` renames the displayed image into the target directory's hidden `.trash` subfolder (created on first use; a collision gets a numbered part before the extension — never overwrite); no confirmation; mode-transparent display rule — live → newest settled ("one back"), manual → newer neighbour else newest (pinned; pin cleared → waiting if no candidates remain), cycle → immediate change + **cycle clock restart** (full interval for the new slide); failure → `delete failed` overlay + manual pin at the unchanged display. | Spec owner's rev-1.10 request: "the current image shall then be moved to a subfolder `.trash`"; "no confirmation prompt; if the user inadvertently deletes something, they can get it back from the .trash folder"; manual → "move to the next **newer** image (if there is one, else to the newest)"; cycle → "change the image immediately like in manual mode, then continue to cycle from there" plus "the cycle clock would restart after delete" (a deliberate exception to R28's not-reset rule); failure → "pop up 1s message `delete failed` and enter manual mode (pin) at that image". `.trash` is hidden + a subdirectory → automatically never a candidate and never scanned (§5.1) — no selection-layer change; the move is a same-directory rename (atomic, main thread — microseconds, no worker needed); mtime is preserved, which the undo's immediate display (D22) relies on. |
 | D22 | **Undo — single in-memory slot (rev 1.10, R37):** `Ctrl+Z` renames the last deleted image back from `.trash` to its original name (numbered-part collision rule on the way back — never overwrite), pins it in **manual mode** (exits cycle mode), displays it **immediately — no settle wait** (file-target semantics, R21), overlay `undo - image restored`; trashed-file-gone / move-failed → `undo failed` + slot cleared + one stderr line, display and mode unchanged; empty slot → silent no-op. One slot: overwritten by a newer delete, cleared by an undo (success or failure), lost on quit. | Spec owner's rev-1.10 addition: "on delete, I want a 1s pop-up that says `deleted - Ctrl+Z to undo`. When user types `Ctrl+Z`, the last [deleted] image is restored and re-displayed. In this case the mode switches to manual and the restored image is pinned and shown with a 1s pop-up `undo - image restored`"; the single slot, the numbered rename on a restore collision, the `undo failed` overlay, and the immediate display were each confirmed by the spec owner. The immediate display follows the file-target precedent (R21: an explicitly selected file displays without a settle wait); the settle machinery itself stays untouched (§12.5) — the undo pins the file, and pinning never blocks a later in-place reload (R4). |
 | D23 | **Preview PiP mode (rev 1.11, R38) — the default; `--no-preview` opts out:** the candidate set is partitioned — `*.preview.<ext>` files never reach the main selection, navigation, cycle, or `--print` (what the GUI would display) — and a second display slot shows the newest settled preview file as a thumbnail PiP overlay in the canvas's top-right corner, **sized window-relative**: aspect-fit into a box of 20 % of the canvas in both axes, the scale capped at 2× the preview's native size (upscaling allowed to the cap); the slot dual-buffers like the main one (settled updates only; the last frame held across unsettled rewrites, failed decodes, and a removed displayed preview with a newer unsettled preview file present — no blink) and disappears only when no preview file exists any more; the main display follows the non-preview candidates per the unchanged R1–R8/R35 rules; the `v` key toggles the overlay (a pure visibility switch — OFF preserves the decoded frame and slot state, ON restores it instantly within a synchronous rescan) with the state-change-only feedback rule. | Spec owner's rev-1.11 request: "When riview is called with the --preview option, the preview images … will overlay the currently displayed image like a picture-in-picture. The main image will only be replaced when the generation finishes (after the last preview for this image). When there currently is no preview image, the preview PiP overlay will disappear." The option name deliberately matches `rigen --preview`. Provisional detail assumptions P1–P9 (§5.13) were confirmed by the owner at the rev-1.11 review. The final sizing — **20 % of the window capped at 2× the preview's native resolution, re-applied live during window resizes** — the `v` toggle (default-on preview mode, `--no-preview` escape) and its state-change-only feedback are the owner's design. |
-| D24 | **Thumbnail grid view (rev 1.12, R39):** `t` toggles the grid as a **display face** — no new display state: entering pins the displayed image (R23/R26), leaving restores it; the tiles are the navigation list **reversed** (oldest top-left, newest last) so `Right` keeps its single-image meaning (newer); one selection, cursor keys + `Home`/`End` (clamped, no wrap; `Up`/`Down` keep the column); `Enter` opens the selection (ordinary load, manual pin); the grid is re-derived from the navigation list on every rescan (new tiles at the newest end, the selection follows its image — closest-tile re-anchor on a vanished image); the single-image keys are no-ops in grid view (`n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+Z`; `Ctrl+C` a silent no-op — nothing is displayed to copy from); the PiP (R38) and the prompt info overlay (R33) are hidden in grid view and restored unchanged on leave; the keyboard help shows the grid key list (§5.14). The selection is indicated by a **2 px pale-yellow (`#ffffb5`) outline** on the selected cell — the R30/R32/R33 accent, explicit CSS, not the theme's ring; no pin-tile marker in v1 (owner-confirmed post-draft). Full screen (R16) and grid view are independent layers; `Esc` peels the last-entered layer (the R18 stack-walk rule). **Mouse (amended during implementation, owner-confirmed):** a single left click on a tile selects and opens it (the instant-`Enter` semantics — the pin moves and the grid leaves at once); the wheel scrolls the view freely (the viewport moves, not the selection; scrolled-into-view tiles decode on demand); the R19 double-click toggle is suspended while the grid shows (a fast second press is absorbed). | Spec owner's rev-1.12 request ("a grid view — `t` toggles a grid of thumbnails, arrow keys scroll, `Enter` opens the selected image, `Esc`/`t` leave showing the image that was shown before entering") with the ordering decision overturning the implementer's newest-first proposal: **oldest → newest**, so the arrow keys keep their meaning (the owner's call). Two-phase navigation (D17) is deliberately not carried into the grid — the selection is a cursor, not a pin; it STARTS on the displayed image's tile (the owner's rev-1.12 amendment: in manual mode re-entering the grid returns to the position of the image the user was looking at — in live mode that is still the newest, matching R1's startup display; the waiting state starts on the newest), then moves freely; every leave still displays a real image (the pin, or `Enter`'s selection), so the "never a blank leave" invariant holds. The Esc stack-walk order (fullscreen-first vs grid-first entry), the `Ctrl+C` no-op, and the no-op key set were confirmed explicitly at the rev-1.12 review. |
-| D25 | **Tile sizes (rev 1.12, R39/§5.14):** the tile size — the decoded/displayed square bounding box per tile — is one of **64/128/192/256 logical px**; the default is **128**; `z` rotates **ascending**, `Shift+Z` **descending** (wrapping both ways). The size persists across grid leave/re-enter within the session (single-image browsing does not touch it) and **resets to the default on relaunch** — no config file (R11). Tiles decode at the current tile size on demand (visible-first, bounded prefetch), cached while the grid shows (keyed by (path, version, tile size)), discarded on leave; failed versions show a placeholder tile + the R15 stderr line. | Spec owner's rev-1.12 decisions: the four-step size ladder with `z` as the rotate key; **`Shift+Z` added as the descending direction** (the owner's amendment — one key pair instead of wrap-only rotation); **session-only persistence** ("persists for the session but not across relaunch" — no config, R11). On-demand visible-first decode keeps the worker thread light on directories with thousands of images; the view-scoped cache avoids a second, long-lived memory consumer next to the main dual buffer. |
+| D24 | **Thumbnail grid view (rev 1.12, R39):** `t` toggles the grid as a **display face** — no new display state: entering pins the displayed image (R23/R26), leaving restores it; the tiles are the navigation list **reversed** (oldest top-left, newest last) so `Right` keeps its single-image meaning (newer); one selection, cursor keys + `Home`/`End` (no wrap; `Up`/`Down` keep the column and are no-ops when the adjacent row lacks the column — rev 1.12.1); `Enter` opens the selection (ordinary load, manual pin); the grid is re-derived from the navigation list on every rescan (new tiles at the newest end, the selection follows its image — closest-tile re-anchor on a vanished image); the single-image keys are no-ops in grid view (`n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+Z`; `Ctrl+C` a silent no-op — nothing is displayed to copy from); the PiP (R38) and the prompt info overlay (R33) are hidden in grid view and restored unchanged on leave; the keyboard help shows the grid key list (§5.14). The selection is indicated by a **4 px pale-yellow (`#ffffb5`) outline** on the selected cell (widened from 2 px, rev 1.12.1) — the R30/R32/R33 accent, explicit CSS, not the theme's ring; no pin-tile marker in v1 (owner-confirmed post-draft). Full screen (R16) and grid view are independent layers; `Esc` peels the last-entered layer (the R18 stack-walk rule). **Mouse (amended during implementation, owner-confirmed):** a single left click on a tile selects and opens it (the instant-`Enter` semantics — the pin moves and the grid leaves at once); the wheel scrolls the view freely — pixel-granular, partial rows at the viewport's edges (rev 1.12.1); the viewport moves, not the selection; scrolled-into-view tiles decode on demand; the R19 double-click toggle is suspended while the grid shows (a fast second press is absorbed). The scroll offset is pixel-granular (rev 1.12.1): the keyboard ensure fully reveals the selection minimally (never re-centring — entry keeps the centring); partial tiles may show at the viewport's top/bottom edges, never at the left/right ones. | Spec owner's rev-1.12 request ("a grid view — `t` toggles a grid of thumbnails, arrow keys scroll, `Enter` opens the selected image, `Esc`/`t` leave showing the image that was shown before entering") with the ordering decision overturning the implementer's newest-first proposal: **oldest → newest**, so the arrow keys keep their meaning (the owner's call). Two-phase navigation (D17) is deliberately not carried into the grid — the selection is a cursor, not a pin; it STARTS on the displayed image's tile (the owner's rev-1.12 amendment: in manual mode re-entering the grid returns to the position of the image the user was looking at — in live mode that is still the newest, matching R1's startup display; the waiting state starts on the newest), then moves freely; every leave still displays a real image (the pin, or `Enter`'s selection), so the "never a blank leave" invariant holds. The Esc stack-walk order (fullscreen-first vs grid-first entry), the `Ctrl+C` no-op, and the no-op key set were confirmed explicitly at the rev-1.12 review. Rev 1.12.1 (owner): the complete-tiles rule was over-broad vertically — a partial row at the viewport's top/bottom edge is the standard more-content affordance, and the keyboard ensure (full visibility of the selection, minimal scroll) guarantees nothing the keyboard places is ever half-shown; the `Up`/`Down` index clamp that abandoned the column was a defect — a no-op is the only column-keeping reading (the short-final-row case surfaced in the implementer's sweep). |
+| D25 | **Tile sizes (rev 1.12, R39/§5.14):** the tile size — the decoded/displayed square bounding box per tile — is one of **64/128/192/256/384/512 logical px** (the rev-1.13 addendum added 384/512: the owner's HiDPI display — a 512-px texture maps 1:1 to the physical pixels of a 256-logical cell at scale factor 2, and 384 covers the 192-logical slot likewise); the default is **128**; `z` rotates **ascending**, `Shift+Z` **descending** (wrapping both ways), **Ctrl+wheel steps clamped** (R43). The size persists across grid leave/re-enter within the session (single-image browsing does not touch it) and **resets to the default on relaunch** — no config file (R11). Tiles decode at the current tile size on demand (visible-first, bounded prefetch); the **session tile cache** (the rev-1.13 addendum) keeps the decoded textures **across grid leave/re-enter for the whole session, ALL tile sizes kept** (wheeling back a zoom reuses them), keyed by (path, version, tile size) — a rewrite self-invalidates via the version key — and is evicted **least-recently-used beyond `GRID_CACHE_BUDGET` = 64 MiB** (the owner's budget; ~1000 tiles at 128 px, ~64 at 512 px); a rescan prunes entries whose path vanished; failed versions show a placeholder tile + the R15 stderr line (the markers count no cache bytes). | Spec owner's rev-1.12 decisions: the size ladder with `z` as the rotate key; **`Shift+Z` added as the descending direction** (the owner's amendment — one key pair instead of wrap-only rotation); **session-only persistence** ("persists for the session but not across relaunch" — no config, R11). On-demand visible-first decode keeps the worker thread light on directories with thousands of images. **Rev-1.13 amendments (the owner):** the 384/512 rungs ("I have a hidpi display and these may be reasonable in some circumstances") — everything downstream derives from the tuple, so the extension is one constant plus prose; and the **session cache with the 64 MiB LRU budget** ("we need to limit the cache size... Let's cache all zoom levels; don't invalidate other zoom level cache entries just because I Ctrl+wheeled away, I might just wheel back a second later. Budget: 64 MiB sounds reasonable for a start") — the original view-scoped, discarded-on-leave cache made every quick pop-in/pop-out re-decode everything. |
 | D26 | **`--grid` at startup (rev 1.12, R40):** `--grid` opens directly in grid view. The startup display image — the **file target** (R21) or the **newest settled candidate** (R1) — is decoded **before the window maps** (the ordinary §7.1 box) and the ordinary R24 fit result sizes the **pre-map default window** (the early-fit path; `fitted = True` — the fit pass never fires); the grid is laid out for that canvas, the image **is pinned from startup** (snapshot kept — every leave displays it or `Enter`'s selection instantly), and the selection starts on its tile. **Amendment by the spec owner (final):** "the window fit on start should be already the size that a start without `--grid` would achieve — pre-calculate the size based on the latest image, open a window for that size, then show the grid calculated for that window. That image then also immediately counts as the pinned image for `Esc`/`t`." Empty directory: no pre-calculation possible → the D11 default window, grid armed, unpinned (the fit pass fires on the first displayed load — the pre-existing rule); a failed startup decode (R15) the same, pin kept. `--fullscreen` combines (full screen first, grid on top — the §7.1 order); **mutually exclusive with `--cycle`** (exit 2 — both select the startup display); inert in `--print` and with the desktop install flags. | Spec owner's rev-1.12 request: "a `--grid` flag that starts directly in grid mode"; the pre-calculated fit and the startup pin are the owner's final amendment (quoted above) — they make `--grid`'s window identical to an ordinary start's (no second sizing step) and give every leave a real image. The `--cycle` mutual exclusion follows the §4.2 precedent (`--print --fullscreen`): both flags claim the startup display, and the combination has no sensible resolution (a cycle inside a grid contradicts the grid's manual-leave model). |
+| D27 | **Grid leave model (rev 1.13, R39):** in grid view `t` acts exactly as `Enter` — displays the selected image (ordinary load, manual pin) and leaves; `Esc` is the only revert path (displays the image pinned at entry); the entry pin stays as the revert target and a `t`/`Enter` leave overwrites it (the revert target follows the last grid entry). | Spec owner's 1.13 wish: "I want `t` in grid view to work the same as `enter`: it will show the currently selected image in single image mode. Only `Esc` will exit grid mode and revert to the previously selected image." The model is simpler than the old two-identical-exits toggle: accept vs cancel. |
+| D28 | **Smooth grid scrolling (rev 1.13, R41):** the wheel's discrete notches and every selection-movement scroll (cursor keys, `Home`/`End`, the right-click tile retarget) ease the pixel offset to its target — ease-out, `GRID_SCROLL_MS` = 200 ms, one duration, distance-independent; rapid input retargets (the accumulated target; durations do not stack); touchpad continuous deltas apply directly (revisit after the first implementation — C4); the entry centring and the tile-size re-ensure stay instant; the geometry rules hold at the endpoints. The tile-decode demand follows the animation's TARGET window, re-aimed immediately on a retarget; undecoded tiles show a dark-grey placeholder (`GRID_PENDING_COLOR`) instead of black. | Spec owner's C1–C5 answers: wheel + keyboard animate (entry instant — C1), the implementer's ~200 ms ease-out proposal accepted (C2), retargeting confirmed (C3) with the decode-demand retarget made explicit ("start decoding around the new target immediately, even if the scroll has not reached the new target yet"), touchpad handling deferred (C4), and the grey pending placeholder requested (C5: "the grey rectangle is an indication for 'this is where an image will appear later'"). The pixel-offset model (rev 1.12.1) is what makes this cheap — only the trajectory is new. |
+| D29 | **Right-click menus (rev 1.13, R42, §5.15):** command menus for discoverability — every item = an existing key function with its key hint, dispatched through the exact key path; no-op items are hidden (not greyed); no navigation items; the main-view and grid item lists are normative (§5.15); `copy prompt` joins the menu (de-hidden from the UI, the §5.9 help stays curated); the `i`/`v` labels flip with state; in grid view a right-click on a tile first selects it (off-tile: the selection stays); no grid delete/undo; no keyboard-shortcuts item (the R44 startup hint covers first-run discoverability). | Spec owner's A1–A6/B answers. The menu is the exhaustive surface (A4 put `copy prompt` in it); the startup hint (A5) is the keyboard-discoverability substitute; the grid menu keeps the closed grid key set (B1) with the right-click tile retarget (B2) making it contextual where it matters. |
+| D30 | **Ctrl+wheel tile zoom (rev 1.13, R43):** Ctrl+wheel in grid view steps the D25 tile ladder (wheel up = larger), clamped at 64/512 (no wrap); `z`/`Shift+Z` keep their wrapping rotation; the re-layout **centres the zoom anchor** (the rev-1.13 addendum: the pointer's tile at the burst's first notch, else the selection — latched across the burst, no timeout, ending at any other grid interaction; the selection untouched; `z` centres the selection). | Spec owner's B answer: "it would be better to make Ctrl+wheel zoom up/down the tile size, then we don't need that menu entry at all" — the wheel idiom beats a menu item for a repeated adjustment; clamping (not wrapping) because a wheel zoom bouncing 256→64 reads as a defect. **Rev-1.13 addendum (the owner):** "when I change zoom level, the grid shifts in a way that I lose track of where I was looking" — the owner proposed centring the selection, caught the whiplash flaw in the implementer's per-notch hover-select variant ("the pointer may be pointing to a different tile... a completely different image gets centered"), and approved the latched-burst anchor with the no-timeout ruling ("the user can take their time zooming in and out, even if several seconds pass"). |
+| D31 | **Startup hint (rev 1.13, R44):** every GUI start shows a `press h for help` overlay in the R30 position after the window maps (the one startup exception to R30's nothing-at-startup rule); `--no-startup-hint` suppresses it; `--print` never shows it. **Rev-1.13 addendum (the owner, post-implementation): the lifetime is 5 s** (`HINT_MS`) — "have the initial message stay for 5 seconds instead of 1s. Other messages stay at 1s timeout." | Spec owner's A5 answer: no keyboard-shortcuts menu item — "if the user uses the mouse, the discoverability is via menus. But what we can do is: on initial startup of riview, show a 1s overlay `press h for help`. Add a commandline option to suppress this message." |
+| D32 | **The extended information (rev 1.13 addendum, R33/R34 amended):** `Shift+i` shows the file's FULL metadata text in the info overlay — the winning source's value UNCUT (the A1111 `parameters` prompt + its parameter lines; the `dgl` var block's assignment lines without the `fn` bodies; the EXIF `UserComment` as-is) — with an **80 % canvas height** budget (the plain view keeps 50 %; the elision still applies), and `Ctrl+Shift+C` copies exactly that text (the R30 feedback `information copied`; the plain `Ctrl+C` stays the prompt-only copy). One overlay: `i` shows the plain view, and typing `i` while ANY state is visible CLOSES it (the owner's follow-up: extended → `i` → gone, not a step back down to plain); `Shift+i` shows the extended view, switches plain → extended in place, and toggles off from the extended view. Hidden functionality: not in the help overlay, not in the menus — "documented in the specification" only (the owner). The grid restores the overlay's MODE unchanged on leave. | The owner's request: "if the user presses `Shift+i` (so, uppercase `I` instead of just `i`), then the information overlay will not only show prompt but also model and parameters, and `Ctrl+Shift+C` will copy all that information." The harmonized format is the owner-approved "file's own metadata text, uncut" (the implementer's proposal — lossless, no invented schema; the data was already being read and cut away for the plain prompt). The dgl extended content excludes the `fn` bodies (the owner: "Yes, no `fn` block"); the feedback string `information copied` (the owner: "Good"); the secrets stay out of the menus (the owner: "Correct. It's hidden functionality only documented in the specification"); the extended overlay's 80 % height budget is the owner's add-on ("can we make the overlay larger, e.g. up to 80% canvas height? Elision still applies"). |
 
 ### 12.2 Deliverables
 
@@ -2283,9 +2652,7 @@ Single file `./riview`, top to bottom: (the GUI-layer classes are defined inside
 headless test suite can drive `Watcher`/`Decoder` without a display — `run_gui` calls it
 and runs the app).
 
-1. **Constants** — `VERSION = "1.11.0"` (the doc's constant had lagged at
-   "1.2.0" since the rev-1.2 edit — corrected here; the implementation ships
-   1.11.0, rev 1.12 pending); exit codes (`OK=0, USAGE=2, NO_TARGET=3, INTERNAL=1`);
+1. **Constants** — `VERSION = "1.13.0"`; exit codes (`OK=0, USAGE=2, NO_TARGET=3, INTERNAL=1`);
    defaults (`DEFAULT_EXTENSIONS`, `DEFAULT_STABLE_MS=2000`,
    `COALESCE_MS=200`, `FALLBACK_POLL_S=1.0`, `RECHECK_MS=1000`, `PUMP_MS=16`,
    `OVERSAMPLE=2`, `DOUBLE_CLICK_S=0.4`, `FIT_FLOOR=320`,
@@ -2301,7 +2668,15 @@ and runs the app).
    tile ladder, its default, the grid cell gap, the on-demand decode look-ahead,
    and the bounded tile-decode backlog — at most this many tile decodes queued
    or running, ordered nearest the selection's row first, topped up as results
-   arrive; §5.14)); desktop strings
+   arrive; §5.14), `GRID_CACHE_BUDGET = 64 MiB` (the rev-1.13 addendum: the
+   session tile cache's LRU memory budget — the decoded textures persist
+   across leave/re-enter, all tile sizes kept, D25),
+   `GRID_SCROLL_MS=200` (the R41 ease-out duration) /
+   `GRID_PENDING_COLOR` (the R41 dark-grey undecoded-tile placeholder) /
+   `HINT_TEXT="press h for help"` / `HINT_MS=5000` (the R44 startup hint —
+   shown once per GUI start for **5 s** (the rev-1.13 addendum; the R30
+   keypress messages keep `FEEDBACK_MS` = 1 s), `--no-startup-hint`
+   suppresses)); desktop strings
    (`APP_ID`, `ICON_SVG`, `DESKTOP_MIMETYPES`, `IDLE_TEXT`, `WAITING_TEXT`,
    `IMAGE_GONE_TEXT`).
 2. **Data** — `Observed` (per-path: `mtime_ns, size, last_change_mono`); `Snapshot`
@@ -2356,16 +2731,53 @@ and runs the app).
    scroll/scroll-to-keep-visible and decode-on-demand clauses, and the
    owner's "arrow keys scroll");
    `grid_move(index, count, key, cols, rows) -> int` (§5.14: clamped selection
-   movement — ±1 tile, the column-keeping row step, `Home`/`End`);
+   movement — ±1 tile, the column-keeping row step — a no-op when the
+   adjacent row has no tile in the column, rev 1.12.1 —, `Home`/`End`,
+   and the rev-1.13 addendum's `pageup`/`pagedown`: `rows − 1` rows per
+   page, column-keeping, clipped at the grid's ends — PgDn clips to the
+   LAST ROW CONTAINING THE COLUMN (a short final row ends the column
+   early) and is a no-op when the column has nothing below);
    `grid_reanchor(entries, sel_key) -> int|None` (§5.14: the selection follows
    its image — its `(mtime_ns, path)`; the image gone → the closest older tile,
    else the closest newer; empty → `None` = the armed empty grid);
    `grid_index_at(x, y, cols, tile, count, scroll_y, gap=GRID_GAP_PX) ->
    int|None` (§5.14: the click hit test — the pure geometry inverse of the
-   row-major layout at the cell pitch, `scroll_y` the row-snapped scroll
-   offset; the
+   row-major layout at the cell pitch, `scroll_y` the pixel scroll offset
+   (rev 1.12.1); the
    tile under the press, or `None` off any tile — the empty grid, the area
-   past the tiles, the empty tail of a partial last row).
+   past the tiles, the empty tail of a partial last row);
+   `grid_ensure_visible(offset, idx, cols, tile, count, view_h,
+   gap=GRID_GAP_PX) -> int` (§5.14, rev 1.12.1: the KEYBOARD scroll rule —
+   the minimum pixel offset that makes the selected tile's whole cell
+   fully visible; a clipped edge lands flush; a fully visible selection
+   moves nothing; clamped to the content's ends);
+   `grid_dir_forms(path, home=None) -> [str]` (rev 1.13/R10: the grid
+   header's candidate directory strings in ladder order — the full path;
+   the `~/`-abbreviated form when the path lies under `home` (`~` +
+   the remainder, expanduser semantics; skipped otherwise); `.../` + the
+   base name);
+   `grid_header_subtitle(forms, dims, ts, fit) -> str` (rev 1.13/R10: the
+   ladder walk — the data suffixes richest → poorest (`W×H · ts`; `W×H`;
+   nothing) form the OUTER walk, the directory forms best → worst the
+   inner one; the first combination `fit()` accepts wins — the data
+   degrades only after every form has failed at the current level, so a
+   dropped timestamp or dimension can buy back a better path form (the
+   owner's refinement); `fit(s)` is the injected width test);
+   `ease_out_cubic(t) -> float` (rev 1.13/R41: the animation's easing curve —
+   `1 − (1 − t)³`, t ∈ [0, 1]);
+   `grid_anim_offset(start, target, elapsed_ms) -> int` (rev 1.13/R41: the
+   pure animation step — the eased position between `start` and `target`
+   after `elapsed_ms` of `GRID_SCROLL_MS`; ≥ the duration → the target);
+   `grid_zoom_step(tile, direction) -> int` (rev 1.13/R43: the D25 ladder
+   stepped one way, CLAMPED at 64/256 — no wrap; `None`/unchanged at an end);
+   `menu_items_main(state) -> [(label, hint, action)]` and
+   `menu_items_grid(state) -> [(label, hint, action)]` (rev 1.13/R42: the
+   normative §5.15 item lists as pure data — the label strings, the key
+   hints, and the visibility conditions from the state — so the lists are
+   unit-testable headlessly; the widget assembly sits behind the GUI seam);
+   `grid_center_on(idx, cols, tile, count, view_h, gap=GRID_GAP_PX) ->
+   int` (§5.14, rev 1.12.1: the ENTRY centring — the selection's TILE
+   centred vertically in the viewport, clamped flush at the ends).
 4. **Launch context & target resolution (rev 0.8, pure, unit-tested)** —
    `has_controlling_tty()`, `is_gui_context(environ, has_ctty)` (§4.6),
    `uri_to_path(target)` (`file://` URIs from `%U`),
@@ -2382,7 +2794,7 @@ and runs the app).
    load orchestration (§5.4 swap), initial-size/fullscreen policy (§7.1, D11), idle state
    (R22), file target (R21), manual navigation `pinned_path` + `Left`/`Right`/`n`
    (R23, §12.9), delete-to-trash + undo — the `last_deleted` slot + `Delete`/`Ctrl+Z`
-   handlers (R36/R37, §12.9), window fit `fit_mode`/`fitted` + `r` + `_monitor_box()` (R24, §5.6/§12.7), window icon (R20), the preview PiP slot + overlay (R38, §12.5/§12.7), and the **grid view** — the windowed tile canvas (the row-snapped offset) + selection + tile cache + the `t`/`Enter`/`z`/`Shift+Z` handlers + the `--grid` startup (pre-map fit + startup pin) (R39/R40, §5.14/§12.7/§12.9).
+   handlers (R36/R37, §12.9), window fit `fit_mode`/`fitted` + `r` + `_monitor_box()` (R24, §5.6/§12.7), window icon (R20), the preview PiP slot + overlay (R38, §12.5/§12.7), and the **grid view** — the windowed tile canvas (the pixel scroll offset, rev 1.12.1) + selection + tile cache + the `t`/`Enter`/`z`/`Shift+Z` handlers + the `--grid` startup (pre-map fit + startup pin) (R39/R40, §5.14/§12.7/§12.9), plus the rev-1.13 additions — the scroll animator (R41), the right-click menu controller + the pure item lists (R42), the Ctrl+wheel zoom (R43), the startup hint (R44), and the grid-sourced header (R10).
    **The GTK/GdkPixbuf `gi` imports happen only in this section and are imported lazily**
    (inside the GUI code path), so `--print` never imports them (§13.3).
 8. **CLI** — `build_parser()`, `validate(args)` (raises `UsageError`; maps to exit 2;
@@ -2572,9 +2984,14 @@ Grid results **never** touch the main snapshot, the fit pass, the header, or the
 PiP; the main and PiP slots keep running underneath the grid unchanged (the
 settling machinery continues — the grid content is re-derived from the navigation
 list on every rescan, §12.5 `on_rescan` unchanged). Requests are issued on demand
-as tiles become visible (bounded `GRID_PREFETCH_ROWS` look-ahead), on scrolling
-(the row-snapped offset — the wheel, §5.14) and on tile-size
-changes (`z`/`Shift+Z`); the cache is **discarded on leave** (view-scoped, §10).
+as tiles become visible (bounded `GRID_PREFETCH_ROWS` look-ahead), on scrolling —
+   and, rev 1.13/R41, while a scroll animation is in flight the demand covers the
+   animation's TARGET window (re-aimed immediately on every retarget — decode
+   starts around the destination before the scroll reaches it, the owner's C3)
+(the pixel offset — the wheel, §5.14) and on tile-size
+changes (`z`/`Shift+Z`); the cache is the SESSION tile cache (the rev-1.13
+addendum — it persists across grid leave/re-enter, all tile sizes kept,
+LRU-capped at `GRID_CACHE_BUDGET` 64 MiB, D25).
 **Decode priority (the manual-testing finding):** a tile decode runs at FIFO
 priority — a display decode requested by the grid (`Enter`'s open, the leave's
 pin request) uses the decoder's **priority lane** (§12.4) so the user's chosen
@@ -2820,24 +3237,76 @@ Adw.ApplicationWindow  (icon: com.lemonade.riview if installed, else image-x-gen
   and the PiP; the custom-`Gdk.Paintable` lesson does not apply twice),
   aspect-fit inside homogeneous cells of tile size + 8 px gap
   (`GRID_TILE_SIZES`/`GRID_GAP_PX`, §12.3); a failed decode renders the
-  **placeholder tile** (the standard gray box). The **selection indication**
-  is a **2 px `#ffffb5` outline on the selected cell** — explicit CSS on the
+  **placeholder tile** (the standard gray box), and a tile whose decode has
+  not arrived yet (rev 1.13/R41) shows the **dark-grey pending placeholder**
+  (`GRID_PENDING_COLOR` on the tile widget until its texture swaps in — the
+  "an image will appear here" affordance; the gaps stay black). The
+  **selection indication**
+  is a **4 px `#ffffb5` outline on the selected cell** (widened from 2 px,
+  rev 1.12.1) — explicit CSS on the
   `riview-grid` provider (a toggled selected-state class on the selected
   tile widget), NOT the theme's selection/focus ring (it varies across
   desktops, and the grid never holds real GTK focus — keys are handled at
   the window level, §12.9). Re-layout
   (`grid_geometry` + `grid_tiles`) on window resize, on full-screen toggle,
   and on `z`/`Shift+Z` (§5.14) — the layout viewport is the canvas allocation
-  (the one stable measure), so only complete tiles fit, and the leftover
-  space is folded into the tile positions equally on both sides (the tiles
-  centred; vertically only when the grid fits without scrolling, §5.14);
-  the scroll is a ROW-SNAPPED offset (whole rows only) driven by the wheel
-  (an `EventControllerScroll` on the Fixed) and by the selection-keeping
-  rule; a geometry change re-ensures the selection's window (an offset
-  decided for the old geometry may leave it outside the new one — the
+  (the one stable measure), so only complete tiles fit per ROW, and the
+  horizontal leftover space is folded into the tile positions equally on
+  both sides (the tiles centred; vertically only when the grid fits without
+  scrolling, §5.14); the scroll is a PIXEL offset (rev 1.12.1 — the
+  row-snapped model retired with the vertical complete-rows rule): children
+  are positioned at their cell position minus the offset, the offset
+  clamps to the OUTLINE-AWARE band `[−GRID_OUTLINE_PX, content height −
+  viewport height + GRID_OUTLINE_PX]` — the offset's PERMANENT legal
+  range (the owner's follow-up: no corrective scroll when the selection
+  leaves the end row; the sliver of black persists until the selection's
+  visibility window, the wheel, or entry moves the view; the wheel
+  clamps to the same band — wheeling past an end already in the band
+  never nudges the view the wrong way), and the realized window
+  covers every row intersecting the viewport (partial edge rows included —
+  their tiles decode like any visible row's). A partial bottom row pokes
+  past the canvas, and the Fixed's own minimum tracks its children's
+  extent (the rev-1.12 probe-measured behaviour) — the Fixed is therefore
+  **clipped to the canvas** (`set_clip_overlay`, rev 1.12.1): as an
+  overlay child it may over-allocate without disturbing the main child's
+  layout, the paint stops at the canvas edge (the canvas edge cuts the
+  partial row — the intended look), and the canvas allocation stays
+  authoritative for the layout. The wheel (an
+  `EventControllerScroll` on the Fixed) accumulates
+  `delta_y × GRID_WHEEL_FRACTION × viewport height` into the offset — the
+  owner's rev-1.12.1 decision: a notch scrolls **25 % of the viewport
+  height** (viewport-relative — a tile-relative step crawls on small
+  thumbnails; the fraction is one tunable constant, tuned by feel) — with
+  no snap-back; the keyboard selection-keeping
+  rule computes the minimal offset shift that fully reveals the selection's
+  cell (§5.14); a geometry change re-ensures the selection's window (an
+  offset decided for the old geometry may leave it outside the new one — the
   probe-measured rev-1.12 finding), while a plain rescan with a stable
-  geometry never re-scrolls (the wheel view is preserved, §5.14). Purely a
+  geometry never re-scrolls (the wheel view is preserved, §5.14) — and a
+  TILE-SIZE change centres the zoom anchor instead (the rev-1.13
+  addendum, §5.14: the pointer's tile at the burst's first notch, else
+  the selection). **Animation (rev 1.13/R41):** a discrete wheel notch and every
+  selection-movement ensure no longer apply their result directly — they set
+  a scroll TARGET and an ease-out animation (the pure
+  `grid_anim_offset`/`ease_out_cubic`, §12.3) moves the offset toward it
+  over `GRID_SCROLL_MS` — *implementation note (rev 1.13): this binding's
+  `add_tick_callback` raises a TypeError on the first frame (the rev-1.8.3
+  finding, §13.2), so the frames are driven by the proven 16 ms GLib
+  timeout (`PUMP_MS`, the zero-argument no-argument-return-True
+  convention) — visually equivalent at ~60 Hz; a new target
+  (further notches, a keyboard ensure, the right-click tile retarget)
+  replaces the target mid-flight and the easing restarts from the CURRENT
+  offset toward the new target (durations do not stack); the animator owns
+  the offset only while in flight — the entry centring and the tile-size
+  re-ensure apply instantly (they cancel any in-flight animation). The
+  tile-decode demand is computed from the TARGET window while in flight
+  (§12.5). Touchpad continuous deltas bypass the animator (applied directly).
+  Purely a
   view — it touches no selection, cycle, sizing, or display state.
+- **Ctrl+wheel zoom (R43, rev 1.13):** a Ctrl-modified scroll on the grid's
+  wheel controller steps `grid_zoom_step(tile, direction)` and re-runs the
+  ordinary layout path (re-derive geometry, re-ensure the selection
+  instantly, re-decode the visible tiles at the new size).
 - **Window fit (R24):** the window is sized through two paths. **Early fit**
   (at construction, §5.6): if a candidate is already settled, the size is the
   `fit_window` result for that file's `probe_dimensions` header size (header
@@ -3069,15 +3538,22 @@ Adw.ApplicationWindow  (icon: com.lemonade.riview if installed, else image-x-gen
 pattern) — while the grid shows, the grid key set is dispatched and the
 single-image keys are no-ops (no R30 feedback in grid view, R30):
 
-- `t`/`Esc` → `grid_leave()` — display the **pinned image** (the snapshot is
+- `Esc` → `grid_leave()` — display the **pinned image** (the snapshot is
   kept, no re-decode) and hide the grid; `Esc` additionally peels the
   full-screen layer per the R18 stack-walk rule (the last-entered layer
   first — the entry order is tracked by the `t` handler and the
-  `--grid`/`f` startup paths).
-- `Right`/`Left`/`Up`/`Down`/`Home`/`End` → `grid_move` (§12.3 — clamped, no
-  wrap; `Up`/`Down` keep the column), re-layout the grid, move the selection
-  outline, and scroll to keep
-  the selection visible.
+  `--grid`/`f` startup paths). Rev 1.13: `Esc` is the REVERT leave (D27).
+- `t` → `grid_open()` — the same path as `Enter` (rev 1.13: the ACCEPT
+  leave — the selected image displays, the pin moves; the keypress shows no
+  overlay, like all grid keys).
+- `Right`/`Left`/`Up`/`Down`/`Home`/`End` → `grid_move` (§12.3 — no wrap;
+  `Up`/`Down` keep the column and are no-ops when the adjacent row has no
+  tile in it, rev 1.12.1), re-layout the grid, move the selection
+  outline, and scroll the minimum that fully
+  reveals the selection (§5.14).
+- `PgUp`/`PgDn` (also the KP variants) → `grid_move("pageup"/"pagedown")`
+  (rev 1.13 addendum — one row less than the full view, column-keeping,
+  clipped; the same animated ensure), then the ordinary selection path.
 - `Enter` → `grid_open()` — an ordinary decode request for the selected
   image (§12.5); on success the image displays (dual buffer), the pin moves
   to it (**manual mode**), and the grid hides. A repeated `Enter` on the
@@ -3088,7 +3564,11 @@ single-image keys are no-ops (no R30 feedback in grid view, R30):
   supersedes the pending open as before.
 - `z`/`Shift+Z` → the tile size moves one step along `GRID_TILE_SIZES`
   (ascending/descending, wrapping), the grid re-lays out, visible tiles
-  re-decode at the new size (§12.5).
+  re-decode at the new size (§12.5). **Ctrl+wheel (R43, rev 1.13):** the
+  grid's wheel controller checks the Ctrl modifier state — with Ctrl held the
+  delta's sign steps `grid_zoom_step` (clamped, no wrap) and the ordinary
+  re-layout path runs (instant re-ensure); without Ctrl the scroll animates
+  as usual.
 - `f` → the ordinary full-screen toggle (the grid re-lays out); `h`/`?` →
   the help with the **grid key list** (§5.14); `q` → quit.
 - every other §4.4 key — `n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+Z`/
@@ -3096,7 +3576,7 @@ single-image keys are no-ops (no R30 feedback in grid view, R30):
   nothing to copy — the pinned image is not displayed, R34).
 - a canvas **press** while the grid shows dispatches the **grid click**
   (§5.14): the tile under the press (`grid_index_at`, §12.3 — the pure
-  geometry inverse of the layout, using the row-snapped scroll offset) is
+  geometry inverse of the layout, using the pixel scroll offset) is
   selected and opened — the pin moves to it and the grid leaves at once (the
   instant-`Enter` semantics; the decode rides the leave rescan's pinned
   branch); the press **resets the R19 double-click detector**, so the fast
@@ -3113,7 +3593,67 @@ The grid content is re-derived from the navigation list on every rescan
 (`on_rescan` unchanged, §12.5 — `grid_reanchor` keeps the selection with
 its image); `t` **pins the displayed image** before showing the grid (the
 R23/R26 pin phase; from cycle mode it first stops the cycle — the R27
-pattern). **Startup (`--grid`, R40/D26):** `grid_active = True` and the
+pattern) — the REVERT target of the `Esc` leave (rev 1.13/D27).
+
+**Right-click menu (R42, §5.15, rev 1.13):** a `Gtk.GestureClick` for
+button 3 on the canvas overlay (the same widget family as the R19
+double-click gesture; the header bar is outside it) opens the menu — in
+grid view the press point first runs `grid_index_at` (§12.3): on a tile the
+selection changes (the ordinary selection-change path — `grid_move`-like
+re-layout, outline, animated ensure) before the menu opens; off any tile
+the menu opens with the selection untouched. The menu is a
+`Gtk.PopoverMenu` (or a manually populated `Gtk.Popover` — whichever this
+binding exposes cleanly, §13.2) populated at open time from the pure
+`menu_items_main`/`menu_items_grid` lists (§12.3 — the visibility rules
+unit-tested headlessly); each item's activation calls the SAME handler the
+corresponding key dispatches (`_set_fullscreen`, the `n`/`p`/`c`/`Delete`/
+`Ctrl+Z`/`i`/`v`/`t` handlers, `grid_open`, `grid_leave`, quit) — one
+behavior, two entry points, R30 feedback included. Esc/click-elsewhere
+dismisses via the popover's own grab; the app's key handler never sees the
+menu's Esc.
+
+**Startup hint (R44, rev 1.13):** after the window maps (the §7.1 startup
+order), unless `--no-startup-hint`, the R30 overlay machinery shows `HINT_TEXT`
+once for the 1 s (the same label/timeout path — an early keypress's R30
+overlay replaces it, last wins); purely cosmetic.
+
+**Grid header (R10, rev 1.13):** the selection-change path (the cursor
+keys, the right-click retarget, `grid_reanchor`) and the tile-decode-arrival
+path update the header while the grid shows: the title is the selected
+tile's basename, the subtitle is `W×H · mtime · «dir»` from the tile
+cache's recorded pre-scale dimensions (the `W×H` omitted until the
+selected tile's decode reported them; no tiles → `no images · «dir»`); on
+grid leave the ordinary displayed-image header path takes over again. The
+**directory ladder** (the owner's rule, rev 1.13): the candidate forms come
+from the pure `grid_dir_forms(path, home)` (§12.3 — the full path; the
+`~/`-abbreviated form when the path lies under `$HOME`, expanduser
+semantics; `.../` + the base name), and `grid_header_subtitle(forms, dims, ts, fit)`
+(§12.3 — the pure ladder walk, `fit(s)` the injected width test,
+unit-testable headlessly) walks the matrix: the data suffixes richest →
+poorest form the outer walk, the directory forms best → worst the inner
+one — the first `(data level, form)` combination that fits wins, so a
+dropped timestamp or a dropped dimension can buy back a better path form
+(the owner's refinement). The fit is measured — the subtitle string's natural width via
+a Pango layout on the title widget's own font context
+(`create_pango_layout`, ellipsize off) against the title widget's allocated
+width (probe-verified: stable and content-independent at a given window
+size — 315 px at a 900 px window whether the natural subtitle measures
+362 px or 273 px), with an 8 px margin. *Implementation findings (rev
+1.13, probed on the real window):* the header's center Bin allocates the
+`Adw.WindowTitle` only its MINIMUM (~170 px at any window width,
+content-independent — the title stays centred and stable), which would
+force nearly every path to degrade — so `_grid_header_update` sets an
+explicit **width request of half the header bar** (floored at 240 px)
+before the ladder walks, making the allocation (and the budget) real;
+the width comes from `get_width()` (`get_allocated_width` is deprecated
+on this binding and warns, §13.2). The internal labels END-ellipsize
+and that is not configurable (probed), so an overflowing form would lose
+its informative tail — the app-side ladder is what keeps it. The ladder is
+re-evaluated on grid entry, on window resize, and on every header update
+(cheap — a few Pango measurements); the directory part is constant while
+the grid shows, so the choice is stable per window size (no flapping).
+Before the first allocation is known (the very first frame) the first form
+is assumed and the next update corrects. **Startup (`--grid`, R40/D26):** `grid_active = True` and the
 startup image pinned at process start; the image is decoded **before the
 window maps** (the ordinary §7.1 box), the ordinary `fit_window` result on
 its probed dimensions (§12.3) is applied as the **pre-map default size**
@@ -3226,6 +3766,25 @@ dgl_prompt(value) -> str | None:
     # two `"` → not found). `negative_prompt = "…"` does not match (it
     # starts with `negative_`); the `fn` bodies reference `prompt`
     # without `= "`. No matching line → None.
+
+extract_info(path) -> str | None:          # rev 1.13 (the owner's secret
+    # bonus: the EXTENDED information for Shift+i / Ctrl+Shift+C) — the
+    # same walk as extract_prompt, UNCUT:
+    #   the winning source-key chunk's WHOLE value (the A1111 text is
+    #   the prompt followed by the generator's parameter lines —
+    #   split_parameters cuts them for the plain prompt; the extended
+    #   view is the text as the generator wrote it),
+    #   else dgl_info(dgl_value),
+    #   else the EXIF UserComment as-is (the two views coincide when
+    #   the format carries nothing beyond the prompt).
+
+dgl_info(value) -> str | None:             # rev 1.13: the `dgl` var
+    # block's ASSIGNMENT lines — everything between the `var {` line
+    # and its closing `}`, one stripped `name = value` line per line;
+    # comment lines (`#`) and the `fn` bodies are EXCLUDED (the owner's
+    # ruling: no `fn` block). The assignments include `negative_prompt`
+    # and every sampler parameter — the lossless script's parameter
+    # surface. No assignments (or no var block) → None.
 ```
 
 **Source precedence (rev-1.11):** the source-key chunks keep the unchanged
