@@ -38,7 +38,7 @@ printf 'A\nB\nC\n' | ./rigen -m SD-1.5 --count 2 --out ./out
 
 The default lemond mode returns no per-image progress (a lemond limitation). The
 opt-in `--direct-sd` mode bypasses `lemond` for generation: `rigen` starts the
-**installed** `sd-server` itself (same binary, models and launch environment lemond
+**installed** `sd-server` itself (same binaries, models and launch environment lemond
 uses — no extra configuration), generates via the sd-cpp SDAPI, and shows per-image
 sampling progress on stderr:
 
@@ -56,7 +56,8 @@ Notes: `lemond` must be running for the read-only model lookup (its generation A
 not used); execution is model-major (one server instance per model); a first Ctrl+C
 still saves the in-flight image, a second aborts immediately and kills the server;
 the invoking user needs the `render` group (GPU device access — lemond mode has no such
-requirement); the preview file (`<image>.preview.jpg`) is rewritten in place about every
+requirement; since rev 1.7 no other lemonade access is needed — all metadata comes
+from the HTTP APIs); the preview file (`<image>.preview.jpg`) is rewritten in place about every
 3 s — riview displays it once it has been quiet for its settle window (80 % of
 `--stable-ms`, 1.6 s by default), and its live-mode hold keeps the last frame on canvas
 while each rewrite settles (riview rev 1.9 or newer). Since riview 1.11 the
@@ -66,6 +67,21 @@ main image only changes when the finished image is written;
 `riview --no-preview` restores the old behaviour of preview files appearing
 in the main window (see the riview section below). Everything else
 (`--start`, `--json`, `--exact`, seeds, `--fmt`) behaves as usual.
+
+**Per-model backend (rev 1.7).** Each model runs on the `sd-server` flavor lemond
+selected for it — the model's effective `sd-cpp_backend` recipe option (as set in the
+lemonade UI / `lemonade config`), read-only from lemond's options API; e.g. a model
+saved with `vulkan` runs on the vulkan build while the global default stays `rocm`.
+Unknown flavors and models without an entry fall back to the global preference
+(system-info). The chosen flavor and binary are printed per model on stderr:
+`[<model>] backend vulkan: /var/cache/lemonade/bin/sd-cpp/vulkan/sd-server`.
+
+**Extra sd-server flags (`--sd-args`, rev 1.7).** The launch argv ends with the
+`--sd-args` tokens, defaulting per flavor to lemond's own launch policy: empty for
+`rocm`/`cpu`, `--diffusion-fa --vae-tiling` for `vulkan` (lemond's Vulkan workaround
+pair). An explicit `--sd-args` value — including `''`, which disables even the vulkan
+default — replaces it for all models. Values beginning with `-` need the attached form:
+`--sd-args='--diffusion-fa'`.
 
 ### Filename patterns (`--fmt`)
 

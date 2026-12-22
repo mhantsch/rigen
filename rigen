@@ -22,12 +22,14 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
+from shlex import split as _shlex_split
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.6.0"
+VERSION = "1.7.0"
 PROG = "rigen"
 
 # Exit codes (spec §8)
@@ -66,9 +68,27 @@ PREVIEW_WRITE_INTERVAL_S = 3.0
 # builds without the hold; removed in rev 1.5.)
 SD_READY_TIMEOUT = 600.0     # sd-server readiness cap (spec §6.8)
 SD_STOP_GRACE = 5.0          # SIGTERM→SIGKILL grace when stopping sd-server
-LEMONADE_BIN_DIR = Path("/var/cache/lemonade/bin")
-LEMONADE_CONFIG = Path("/var/lib/lemonade/config.json")
+# Install path (overridable for the test suite, D22); the default matches
+# lemond's install layout. All other metadata comes from lemond's HTTP APIs
+# (models / per-model options / system-info) — no lemonade state is read from
+# the filesystem (spec §6.7, rev 1.7).
+LEMONADE_BIN_DIR = Path(os.environ.get("RIGEN_LEMONADE_BIN_DIR",
+                                       "/var/cache/lemonade/bin"))
 SD_FLAVOR_ORDER = ("rocm-stable", "vulkan", "cpu")
+# Per-model backend selection (spec §6.8, rev 1.7): a model's effective
+# `sd-cpp_backend` recipe option (lemond's `/v1/models/<id>/options`) names the
+# flavor family probed first; unknown or not-installed values fall back to the
+# global preference order (system-info `recipes.sd-cpp.default_backend`, then
+# SD_FLAVOR_ORDER).
+FLAVOR_ALIASES = {"rocm": ("rocm", "rocm-stable"), "vulkan": ("vulkan",),
+                  "cpu": ("cpu",)}
+# Flavor-specific default launch flags (D23, spec §6.8): mirrors lemond's own
+# launch policy — lemond appends this pair when it starts the vulkan flavor
+# (journal: "Applying Vulkan SD workaround: --vae-tiling --diffusion-fa").
+# Measured (design §12.8): --diffusion-fa timing-neutral, --vae-tiling ≤ 5 %
+# time for −20 % GTT peak at 1536². If lemond changes its workarounds, follow
+# here. `--sd-args` overrides (an explicit value, even empty, replaces this).
+FLAVOR_DEFAULT_ARGS = {"vulkan": "--diffusion-fa --vae-tiling"}
 
 # Unicode dashes mapped to ASCII '-' in filenames (design decision D2)
 UNICODE_DASHES = "\u2010\u2011\u2012\u2013\u2014\u2015\u2212"
@@ -217,8 +237,16 @@ def build_parser() -> argparse.ArgumentParser:
                          "into --out while a request is in flight; it is removed when the "
                          "request settles")
     p.add_argument("--sd-server", metavar="PATH", dest="sd_server",
-                   help="with --direct-sd: override the sd-server binary (default: discovered "
-                         "from Lemonade's backend cache); mainly for testing")
+                   help="with --direct-sd: override the sd-server binary for ALL models "
+                        "(default: discovered per model from Lemonade's backend cache and "
+                        "the model's flavor); mainly for testing")
+    p.add_argument("--sd-args", metavar="ARGS", dest="sd_args", default=None,
+                   help="with --direct-sd: extra sd-server flags, shell-style split, "
+                        "appended after the checkpoint flags. Default per flavor: none "
+                        "for rocm/cpu, '--diffusion-fa --vae-tiling' for vulkan "
+                        "(mirrors lemond's launch policy); an explicit value (even '') "
+                        "replaces the flavor default. Values starting with '-' need "
+                        "the attached form: --sd-args='--diffusion-fa'")
     # Private poller entry point (design §12.4) — hidden from --help on purpose.
     p.add_argument("--_sd-poll", nargs=3, action="store", dest="sd_poll",
                    metavar=("PORT", "PREVIEW", "LABEL"), help=argparse.SUPPRESS)
@@ -264,8 +292,9 @@ def validate_args(args: argparse.Namespace) -> None:
         raise UsageError("at least one --model is required")
     if args.start < 0:
         raise UsageError(f"--start must be >= 0 (got {args.start})")
-    if (args.preview or args.sd_server is not None) and not args.direct_sd:
-        raise UsageError("--preview and --sd-server require --direct-sd")
+    if (args.preview or args.sd_server is not None or args.sd_args is not None) \
+            and not args.direct_sd:
+        raise UsageError("--preview, --sd-server and --sd-args require --direct-sd")
 
 
 # ---------------------------------------------------------------------------
@@ -392,12 +421,13 @@ def cmd_list(args: argparse.Namespace) -> int:
         sys.stderr.write(f"{PROG}: cannot reach Lemonade backend at {args.base_url} — "
                          "is lemond running? Check --base-url.\n")
         return EXIT_UNREACHABLE
+    recipe = args.recipe if args.recipe is not None else "sd-cpp"
     models = []
     for rec in records:
         if isinstance(rec, dict) and isinstance(rec.get("id"), str):
             models.append({"name": rec["id"], "recipe": rec.get("recipe") or "-"})
-    if args.recipe is not None:
-        models = [m for m in models if m["recipe"] == args.recipe]
+    if recipe != "all":
+        models = [m for m in models if m["recipe"] == recipe]
     if args.json_out:
         sys.stdout.write(json.dumps({"models": models}, ensure_ascii=False) + "\n")
     else:
@@ -473,6 +503,64 @@ def post_generation(base_url: str, body: dict, timeout: float) -> list:
     if not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
         raise BackendError("backend response is missing the 'data' list")
     return doc["data"]
+
+
+def fetch_model_backend(base_url: str, model: str, timeout: float) -> str | None:
+    """GET /v1/models/<id>/options — the model's effective recipe options
+    (read-only; spec §6.7, rev 1.7).
+
+    Returns the effective `sd-cpp_backend` value, or None when the endpoint is
+    unavailable (HTTP 404 — older lemond) or the key is absent; the caller then
+    falls back to the global fallback flavor. Any other failure is
+    infrastructure-level (BackendUnreachable), like the models-metadata query.
+    """
+    url = (base_url + "/v1/models/"
+           + urllib.parse.quote(model, safe="") + "/options")
+    req = urllib.request.Request(url, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or None) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise BackendUnreachable(f"model options query failed: HTTP {e.code}")
+    except (urllib.error.URLError, OSError) as e:
+        raise BackendUnreachable(str(e))
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    eff = doc.get("effective") if isinstance(doc, dict) else None
+    val = eff.get("sd-cpp_backend") if isinstance(eff, dict) else None
+    return val if isinstance(val, str) and val else None
+
+
+def fetch_default_backend(base_url: str, timeout: float) -> str | None:
+    """GET /api/v1/system-info — the global fallback flavor (spec §6.7, rev 1.7).
+
+    Returns `recipes.sd-cpp.default_backend` (lemond's install-aware global
+    preference), or None when the endpoint is unavailable (HTTP 404) or the
+    field is absent — the caller then falls back to the static flavor order.
+    Any other failure is infrastructure-level (BackendUnreachable).
+    """
+    req = urllib.request.Request(base_url + "/api/v1/system-info", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout or None) as resp:
+            raw = resp.read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise BackendUnreachable(f"system-info query failed: HTTP {e.code}")
+    except (urllib.error.URLError, OSError) as e:
+        raise BackendUnreachable(str(e))
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    recipes = doc.get("recipes") if isinstance(doc, dict) else None
+    sd = recipes.get("sd-cpp") if isinstance(recipes, dict) else None
+    val = sd.get("default_backend") if isinstance(sd, dict) else None
+    return val if isinstance(val, str) and val else None
 
 
 def make_request_body(args: argparse.Namespace, model: str, prompt: str) -> dict:
@@ -655,8 +743,36 @@ def resolve_direct_models(args: argparse.Namespace, records: list) -> list:
     return outcomes
 
 
+def _server_binary_paths(flavor: str) -> tuple:
+    """Candidate sd-server paths for a flavor: lemond's per-flavor install
+    layouts (spec §6.8) — `build/bin/sd-server` (the ROCm build layout) and the
+    flat `<flavor>/sd-server` with the shared libraries alongside (the
+    Vulkan/CPU build layout)."""
+    base = LEMONADE_BIN_DIR / "sd-cpp" / flavor
+    return (base / "build" / "bin" / "sd-server", base / "sd-server")
+
+
+def _resolve_flavor(order: list) -> tuple:
+    """Probe the flavor order for an installed sd-server; returns
+    (path, flavor) or raises BackendUnreachable listing every path tried."""
+    tried = []
+    for flavor in order:
+        for p in _server_binary_paths(flavor):
+            tried.append(str(p))
+            if p.is_file():
+                return p.resolve(), flavor
+    raise BackendUnreachable(
+        "sd-server binary not found (tried: " + ", ".join(tried)
+        + ") — is Lemonade installed?")
+
+
 def discover_sd_server(explicit: str | None) -> tuple:
-    """Find the sd-server binary; returns (path, flavor) (spec §6.8)."""
+    """Find the sd-server binary; returns (path, flavor) (spec §6.8).
+
+    An explicit --sd-server path wins verbatim (flavor inferred from the name).
+    Otherwise the static preference order (rocm-stable/vulkan/cpu) is probed —
+    the per-model flavor selection of rev 1.7 happens per model in
+    run_direct/cmd_dry_run_direct on top of this fallback."""
     if explicit:
         p = Path(explicit).expanduser()
         if not p.is_file():
@@ -664,32 +780,7 @@ def discover_sd_server(explicit: str | None) -> tuple:
         s = str(p).lower()
         flavor = "rocm" if "rocm" in s else ("vulkan" if "vulkan" in s else "cpu")
         return p.resolve(), flavor
-    configured = None
-    try:
-        cfg = json.loads(LEMONADE_CONFIG.read_text(encoding="utf-8"))
-        backend = cfg.get("sdcpp")
-        if isinstance(backend, dict):
-            configured = backend.get("backend")
-    except (OSError, ValueError, AttributeError):
-        configured = None
-    order = []
-    if isinstance(configured, str) and configured:
-        order.append(configured)
-        if configured == "rocm":
-            order.append("rocm-stable")
-    order.extend(SD_FLAVOR_ORDER)
-    tried = []
-    for flavor in order:
-        if flavor in tried:
-            continue
-        tried.append(flavor)
-        p = LEMONADE_BIN_DIR / "sd-cpp" / flavor / "build" / "bin" / "sd-server"
-        if p.is_file():
-            return p, flavor
-    raise BackendUnreachable(
-        "sd-server binary not found (tried: "
-        + ", ".join(str(LEMONADE_BIN_DIR / "sd-cpp" / f / "build" / "bin" / "sd-server")
-                    for f in tried) + ") — is Lemonade installed?")
+    return _resolve_flavor(flavor_probe_order(None, None))
 
 
 def build_sd_env(flavor: str, binary: Path) -> dict:
@@ -739,7 +830,37 @@ def _sd_argv_tail(components: dict) -> list:
     return tail
 
 
-def start_sd_server(binary: Path, env: dict, components: dict, port: int) -> subprocess.Popen:
+def flavor_probe_order(backend: str | None, default_backend: str | None) -> list:
+    """sd-server flavor probe order for one model (spec §6.8, rev 1.7).
+
+    The model's own backend option comes first when it names a flavor family
+    (`rocm`/`vulkan`/`cpu` — aliases included); unknown values (`auto`, `cuda`,
+    `metal`, `system`, …) and None fall straight through. The global fallback
+    flavor (lemond's system-info `default_backend`, same vocabulary) follows,
+    then the static order. Deduplicated.
+    """
+    order = []
+    for source in (backend, default_backend):
+        for fl in FLAVOR_ALIASES.get(source or "", ()):
+            if fl not in order:
+                order.append(fl)
+    for fl in SD_FLAVOR_ORDER:
+        if fl not in order:
+            order.append(fl)
+    return order
+
+
+def sd_extra_args(sd_args_opt: str | None, flavor: str) -> list:
+    """The --sd-args tokens for one launch (D23, spec §6.8): the explicit
+    option verbatim (even empty) when given, else the flavor default —
+    empty for rocm/cpu, '--diffusion-fa --vae-tiling' for vulkan."""
+    raw = sd_args_opt if sd_args_opt is not None \
+        else FLAVOR_DEFAULT_ARGS.get(flavor, "")
+    return _shlex_split(raw) if raw.strip() else []
+
+
+def start_sd_server(binary: Path, env: dict, components: dict, port: int,
+                    extra_args: list | None = None) -> subprocess.Popen:
     """Start a dedicated sd-server instance (spec §6.8, D21).
 
     The launch argv mirrors lemond's own spawn: a single-file checkpoint (a
@@ -752,7 +873,8 @@ def start_sd_server(binary: Path, env: dict, components: dict, port: int) -> sub
     R14 graceful path can let the in-flight request complete; rigen stops it
     explicitly (stop_sd_server) whenever the run ends — gracefully or not.
     """
-    argv = [str(binary), "--listen-port", str(port)] + _sd_argv_tail(components)
+    argv = ([str(binary), "--listen-port", str(port)]
+            + _sd_argv_tail(components) + [str(a) for a in (extra_args or ())])
     try:
         return subprocess.Popen(argv, env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
@@ -1465,29 +1587,79 @@ def run_direct(args: argparse.Namespace, prompts: list, prog: Progress,
     out_dir, total, st, eta_fn, segs = (ctx["out_dir"], ctx["total"], ctx["st"],
                                         ctx["eta_fn"], ctx["segs"])
 
-    # Pre-flight: the models API is the only lemond contact (read-only metadata).
+    # Pre-flight: the models/options/system-info APIs are the only lemond
+    # contacts (all read-only metadata).
     try:
         records = fetch_model_records(args.base_url, args.timeout)
         outcomes = resolve_direct_models(args, records)
-        server_bin, flavor = discover_sd_server(args.sd_server)
-        env = build_sd_env(flavor, server_bin)
+        explicit_server = discover_sd_server(args.sd_server) if args.sd_server \
+            else None
     except (BackendUnreachable, BackendError) as e:
         prog.err(f"direct mode pre-flight failed: {e}")
         ctx["emit_summary"](EXIT_UNREACHABLE)
         return EXIT_UNREACHABLE
 
-    # Unresolvable models fail pre-flight (exit-4 semantics), before any server starts.
+    def _fail_pre(outcome: dict) -> None:
+        st["failed"] += args.count
+        st["processed"] += args.count
+        ctx["emit"](_image_record(outcome["model"], outcome["model_idx"],
+                                  None, None, None, None, None,
+                                  "error", outcome["error"], None))
+        prog.err(f"[{outcome['model']}] FAILED: {outcome['error']}")
+
+    # Per-model server resolution (spec §6.8, rev 1.7): the model's own backend
+    # option (lemond's effective recipe options) picks the flavor; unknown
+    # values and a missing/unavailable per-model answer fall back to the global
+    # fallback flavor (system-info, fetched lazily once per run). Unresolvable
+    # models fail pre-flight (exit-4 semantics) before any server starts.
+    default_backend = None
+    default_fetched = False
+    env_cache = {}
     resolved = []
     for outcome in outcomes:
         if outcome["error"] is not None:
-            st["failed"] += args.count
-            st["processed"] += args.count
-            ctx["emit"](_image_record(outcome["model"], outcome["model_idx"],
-                                      None, None, None, None, None,
-                                      "error", outcome["error"], None))
-            prog.err(f"[{outcome['model']}] FAILED: {outcome['error']}")
+            _fail_pre(outcome)
+            continue
+        if explicit_server is not None:
+            outcome["server"], outcome["flavor"] = explicit_server
         else:
-            resolved.append(outcome)
+            try:
+                backend = fetch_model_backend(args.base_url, outcome["model"],
+                                              args.timeout)
+            except BackendUnreachable as e:
+                prog.err(f"direct mode pre-flight failed: {e}")
+                ctx["emit_summary"](EXIT_UNREACHABLE)
+                return EXIT_UNREACHABLE
+            if not default_fetched:
+                try:
+                    default_backend = fetch_default_backend(
+                        args.base_url, args.timeout)
+                except BackendUnreachable as e:
+                    prog.err(f"direct mode pre-flight failed: {e}")
+                    ctx["emit_summary"](EXIT_UNREACHABLE)
+                    return EXIT_UNREACHABLE
+                default_fetched = True
+            try:
+                outcome["server"], outcome["flavor"] = _resolve_flavor(
+                    flavor_probe_order(backend, default_backend))
+            except BackendUnreachable as e:
+                outcome["error"] = str(e)
+                _fail_pre(outcome)
+                continue
+            if backend and backend != "auto" \
+                    and outcome["flavor"] not in FLAVOR_ALIASES.get(backend, ()):
+                prog.say(f"[{outcome['model']}] backend {backend!r} not "
+                         f"installed — using {outcome['flavor']}")
+        if outcome["flavor"] not in env_cache:
+            env_cache[outcome["flavor"]] = build_sd_env(
+                outcome["flavor"], outcome["server"])
+        outcome["env"] = env_cache[outcome["flavor"]]
+        outcome["extra_args"] = sd_extra_args(args.sd_args, outcome["flavor"])
+        note = (f" (extra flags: {' '.join(outcome['extra_args'])})"
+                if outcome["extra_args"] else "")
+        prog.say(f"[{outcome['model']}] backend {outcome['flavor']}: "
+                 f"{outcome['server']}{note}")
+        resolved.append(outcome)
     if not resolved:
         exit_code = EXIT_BACKEND_ERR
         ctx["emit_summary"](exit_code)
@@ -1509,7 +1681,9 @@ def run_direct(args: argparse.Namespace, prompts: list, prog: Progress,
             port = pick_free_port()
             try:
                 try:
-                    proc = start_sd_server(server_bin, env, outcome["components"], port)
+                    proc = start_sd_server(outcome["server"], outcome["env"],
+                                           outcome["components"], port,
+                                           outcome["extra_args"])
                     holder["proc"] = proc
                     wait_sd_ready(proc, port)
                 except BackendUnreachable as e:
@@ -1629,17 +1803,45 @@ def cmd_dry_run(args: argparse.Namespace, prompts: list, prog: Progress) -> int:
 
 
 def cmd_dry_run_direct(args: argparse.Namespace, prompts: list, prog: Progress) -> int:
-    """Dry-run in direct mode: resolves models (read-only metadata query — the
-    only lemond contact) and prints the per-model sd-server command line plus
-    the SDAPI request bodies. No server is started, nothing is generated."""
+    """Dry-run in direct mode: resolves models and per-model flavors (read-only
+    metadata queries — the only lemond contacts) and prints the per-model
+    sd-server command line plus the SDAPI request bodies. No server is started,
+    nothing is generated."""
     try:
         records = fetch_model_records(args.base_url, args.timeout)
         outcomes = resolve_direct_models(args, records)
-        server_bin, flavor = discover_sd_server(args.sd_server)
-        env = build_sd_env(flavor, server_bin)
+        explicit_server = discover_sd_server(args.sd_server) if args.sd_server \
+            else None
     except (BackendUnreachable, BackendError) as e:
         prog.err(f"direct mode pre-flight failed: {e}")
         return EXIT_UNREACHABLE
+    default_backend = None
+    default_fetched = False
+    for outcome in outcomes:
+        if outcome["error"] is not None:
+            continue
+        if explicit_server is not None:
+            outcome["server"], outcome["flavor"] = explicit_server
+            continue
+        try:
+            backend = fetch_model_backend(args.base_url, outcome["model"],
+                                          args.timeout)
+        except BackendUnreachable as e:
+            prog.err(f"direct mode pre-flight failed: {e}")
+            return EXIT_UNREACHABLE
+        if not default_fetched:
+            try:
+                default_backend = fetch_default_backend(args.base_url,
+                                                        args.timeout)
+            except BackendUnreachable as e:
+                prog.err(f"direct mode pre-flight failed: {e}")
+                return EXIT_UNREACHABLE
+            default_fetched = True
+        try:
+            outcome["server"], outcome["flavor"] = _resolve_flavor(
+                flavor_probe_order(backend, default_backend))
+        except BackendUnreachable as e:
+            outcome["error"] = str(e)
     resolved = [o for o in outcomes if o["error"] is None]
     n_requests = (len(prompts) - args.start) * len(resolved)
     total = n_requests * args.count
@@ -1652,8 +1854,9 @@ def cmd_dry_run_direct(args: argparse.Namespace, prompts: list, prog: Progress) 
             sys.stdout.write(f"## UNRESOLVED: {outcome['model']}: {outcome['error']}\n")
             continue
         entry = outcome["entry"]
-        tail = " ".join(_sd_argv_tail(outcome["components"]))
-        sys.stdout.write(f"## sd-server: {server_bin} --listen-port <auto> "
+        tail = " ".join(_sd_argv_tail(outcome["components"])
+                        + sd_extra_args(args.sd_args, outcome["flavor"]))
+        sys.stdout.write(f"## sd-server: {outcome['server']} --listen-port <auto> "
                          f"{tail}\n")
         for prompt_idx, prompt in enumerate(prompts):
             if prompt_idx < args.start:

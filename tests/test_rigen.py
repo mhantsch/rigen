@@ -148,13 +148,15 @@ class RigTestCase(unittest.TestCase):
         self.logfile = self.tmp / "requests.log"
         self.control = self.tmp / "mock-control"
         self.metadata = self.tmp / "metadata.json"
+        self.options = self.tmp / "options.json"
+        self.sysinfo = self.tmp / "sysinfo.json"
         self.checkpoint = self.tmp / "checkpoints" / "dummy.safetensors"
         self.checkpoint.parent.mkdir(parents=True, exist_ok=True)
         self.checkpoint.write_bytes(b"fake-weights")
         self._write_default_metadata()
         self.srv = subprocess.Popen(
             [sys.executable, str(MOCK), "0", str(self.logfile), str(self.control),
-             str(self.metadata)],
+             str(self.metadata), str(self.options), str(self.sysinfo)],
             stdout=subprocess.PIPE, text=True)
         self.port = int(self.srv.stdout.readline().strip())
         self.base = f"http://127.0.0.1:{self.port}"
@@ -295,6 +297,11 @@ class RigTestCase(unittest.TestCase):
         p = self.run_rigen("--list", "--base-url", self.base)
         self.assertIn("SD-1.5  (sd-cpp)", p.stdout)
         self.assertIn(f"{AMAZING_RENDER}  (sd-cpp)", p.stdout)  # verbatim name
+        self.assertNotIn("thenoise", p.stdout)  # default filter: sd-cpp only
+
+    def test_list_all_recipes(self):
+        p = self.run_rigen("--list", "--base-url", self.base, "--recipe", "all")
+        self.assertIn("SD-1.5  (sd-cpp)", p.stdout)
         self.assertIn("Qwen-Image-2.1-Turbo  (thenoise)", p.stdout)
 
     def test_list_recipe_filter(self):
@@ -577,7 +584,7 @@ class RigTestCase(unittest.TestCase):
 
     def test_version(self):
         p = self.run_rigen("--version")
-        self.assertIn("rigen 1.6.0", p.stdout)
+        self.assertIn("rigen 1.7.0", p.stdout)
 
     def test_quiet(self):
         p = self.run_rigen("-p", "A", "-m", "SD-1.5", "-o", "out",
@@ -1184,7 +1191,8 @@ class DirectModeTestCase(RigTestCase):
     def test_direct_preview_requires_direct(self):
         p = self.run_rigen("--preview", "-p", "A", "-m", "SD-1.5",
                            "--base-url", self.base, expect_exit=2)
-        self.assertIn("--preview and --sd-server require --direct-sd", p.stderr)
+        self.assertIn("--preview, --sd-server and --sd-args require --direct-sd",
+                      p.stderr)
 
     # -- ETA suffix (§6.10, D19) -------------------------------------------------
 
@@ -1447,6 +1455,146 @@ class DirectModeTestCase(RigTestCase):
         self.assertIn('"steps": 20', p.stdout)
         self.assertFalse(self.sdlog.exists(), "dry-run must not start a server")
         self.assertFalse(self.logfile.exists(), "dry-run must not touch the generation API")
+
+    # -- per-model backend flavor + --sd-args (rev 1.7, spec §11 cases 30–33) ----
+
+    def _make_flavor_fixtures(self, default_backend="rocm", options=None):
+        """Fixture sd-server install tree (flat vulkan + rocm-stable build/bin,
+        both the fake server), a system-info document and per-model options —
+        wired in via the RIGEN_LEMONADE_BIN_DIR hook (D22). Returns the resolved
+        (bin_dir, vulkan_bin, rocm_bin) paths."""
+        bin_dir = self.tmp / "lemonade-bin"
+        vulkan_bin = bin_dir / "sd-cpp" / "vulkan" / "sd-server"
+        rocm_bin = bin_dir / "sd-cpp" / "rocm-stable" / "build" / "bin" / "sd-server"
+        vulkan_bin.parent.mkdir(parents=True)
+        rocm_bin.parent.mkdir(parents=True)
+        shutil.copy2(FAKE_SD, vulkan_bin)
+        shutil.copy2(FAKE_SD, rocm_bin)
+        self.sysinfo.write_text(json.dumps(
+            {"recipes": {"sd-cpp": {"default_backend": default_backend}}}))
+        self.options.write_text(json.dumps(options or {}))
+        return bin_dir, vulkan_bin.resolve(), rocm_bin.resolve()
+
+    @staticmethod
+    def _flavor_env(bin_dir):
+        return {"RIGEN_LEMONADE_BIN_DIR": str(bin_dir)}
+
+    def test_direct_flavor_from_options(self):
+        """Case 30: the model's effective sd-cpp_backend picks the flavor and
+        the install layout; the global fallback (system-info) covers the rest."""
+        bin_dir, vulkan_bin, rocm_bin = self._make_flavor_fixtures(
+            options={AMAZING_RENDER: {"sd-cpp_backend": "vulkan"}})
+        p = self.run_rigen("--direct-sd", "-p", "A", "-m", AMAZING_RENDER,
+                           "-m", "SD-1.5", "-o", "out", "--base-url", self.base,
+                           env=self._flavor_env(bin_dir))
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(f"[{AMAZING_RENDER}] backend vulkan: {vulkan_bin}", p.stderr)
+        self.assertIn("(extra flags: --diffusion-fa --vae-tiling)", p.stderr)
+        self.assertIn(f"[SD-1.5] backend rocm-stable: {rocm_bin}", p.stderr)
+        starts = [l for l in self.sd_lifecycle() if l.startswith("START")]
+        self.assertTrue(any(str(vulkan_bin) in l for l in starts), starts)
+        self.assertTrue(any(str(rocm_bin) in l for l in starts), starts)
+        self.assertEqual(len(starts), 2)  # one server per model
+        self.assertEqual(len(self.sd_requests()), 2)
+        self.assert_no_orphans()
+
+    def test_direct_flavor_fallback_note(self):
+        """Case 30: an option naming an uninstalled flavor (cuda) falls back to
+        the global flavor with a stderr note."""
+        bin_dir, vulkan_bin, rocm_bin = self._make_flavor_fixtures(
+            options={AMAZING_RENDER: {"sd-cpp_backend": "cuda"}})
+        p = self.run_rigen("--direct-sd", "-p", "A", "-m", AMAZING_RENDER,
+                           "-o", "out", "--base-url", self.base,
+                           env=self._flavor_env(bin_dir))
+        self.assertEqual(p.returncode, 0)
+        self.assertIn("backend 'cuda' not installed — using rocm-stable", p.stderr)
+        self.assertIn(f"backend rocm-stable: {rocm_bin}", p.stderr)
+        self.assert_no_orphans()
+
+    def test_direct_flavor_missing_binary_fails_run(self):
+        """Case 31: no binary for any probe order → every model fails in
+        pre-flight (exit 4), each message listing the tried paths."""
+        bin_dir, vulkan_bin, _ = self._make_flavor_fixtures()
+        vulkan_bin.unlink()
+        rocm_bin = (bin_dir / "sd-cpp" / "rocm-stable" / "build" / "bin"
+                    / "sd-server").resolve()
+        rocm_bin.unlink()
+        p = self.run_rigen("--direct-sd", "-p", "A", "-m", "SD-1.5",
+                           "-m", AMAZING_RENDER, "-o", "out",
+                           "--base-url", self.base, env=self._flavor_env(bin_dir),
+                           expect_exit=4)
+        self.assertIn("sd-server binary not found (tried:", p.stderr)
+        self.assertIn("[SD-1.5] FAILED", p.stderr)
+        self.assertIn(f"[{AMAZING_RENDER}] FAILED", p.stderr)
+        self.assertEqual(self.sd_lifecycle(), [])
+
+    def test_direct_options_404_uses_global(self):
+        """Case 31: an options 404 (no entries) is not an error — the global
+        fallback flavor (system-info) applies."""
+        bin_dir, vulkan_bin, rocm_bin = self._make_flavor_fixtures(
+            default_backend="vulkan")
+        p = self.run_rigen("--direct-sd", "-p", "A", "-m", "SD-1.5", "-o", "out",
+                           "--base-url", self.base, env=self._flavor_env(bin_dir))
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(f"[SD-1.5] backend vulkan: {vulkan_bin}", p.stderr)
+        self.assert_no_orphans()
+
+    def test_direct_sd_args_defaults_and_override(self):
+        """Case 33: the flavor default (--diffusion-fa --vae-tiling on vulkan,
+        none on rocm) lands after the checkpoint flags; an explicit --sd-args
+        replaces it (both flavors); '' disables even the vulkan default."""
+        bin_dir, vulkan_bin, rocm_bin = self._make_flavor_fixtures(
+            options={AMAZING_RENDER: {"sd-cpp_backend": "vulkan"}})
+
+        def starts_for(extra_args_args):
+            p = self.run_rigen("--direct-sd", "-p", "A", "-m", AMAZING_RENDER,
+                               "-m", "SD-1.5", "-o", "out", "--base-url", self.base,
+                               *extra_args_args, env=self._flavor_env(bin_dir))
+            self.assertEqual(p.returncode, 0)
+            starts = [l for l in self.sd_lifecycle() if l.startswith("START")]
+            self.assertEqual(len(starts), 2)
+            v = next(l for l in starts if str(vulkan_bin) in l)
+            r = next(l for l in starts if str(rocm_bin) in l)
+            self.sdlog.unlink()  # reset for the next sub-run
+            return v, r
+
+        v, r = starts_for([])
+        self.assertIn("--diffusion-fa --vae-tiling", v)
+        self.assertLess(v.index("-m "), v.index(" --diffusion-fa"))  # flags last
+        self.assertNotIn("--diffusion-fa", r)
+        # an explicit value replaces the flavor default on BOTH flavors; values
+        # beginning with '-' need the attached form (--sd-args=VALUE), since
+        # argparse consumes unattached option-like tokens as options (D23)
+        v, r = starts_for(["--sd-args=--foo --bar"])
+        self.assertIn("--foo --bar", v)
+        self.assertNotIn("--vae-tiling", v)
+        self.assertIn("--foo --bar", r)
+        v, r = starts_for(["--sd-args="])
+        self.assertNotIn("--diffusion-fa", v)  # '' disables even the default
+        self.assertNotIn("--foo", v)
+        self.assert_no_orphans()
+
+    def test_direct_sd_args_requires_direct(self):
+        p = self.run_rigen("-p", "A", "-m", "SD-1.5", "--sd-args=--foo",
+                           "--base-url", self.base, expect_exit=2)
+        self.assertIn("--preview, --sd-server and --sd-args require --direct-sd",
+                      p.stderr)
+
+    def test_direct_dry_run_flavor_and_args(self):
+        """Case 32/33: dry-run prints each model's own binary and effective
+        extra flags, without starting anything."""
+        bin_dir, vulkan_bin, rocm_bin = self._make_flavor_fixtures(
+            options={AMAZING_RENDER: {"sd-cpp_backend": "vulkan"}})
+        p = self.run_rigen("--direct-sd", "--dry-run", "-p", "A",
+                           "-m", AMAZING_RENDER, "-m", "SD-1.5",
+                           "--base-url", self.base, env=self._flavor_env(bin_dir))
+        self.assertEqual(p.returncode, 0)
+        self.assertIn(f"## sd-server: {vulkan_bin} --listen-port <auto> "
+                      f"-m {self.checkpoint} --diffusion-fa --vae-tiling", p.stdout)
+        self.assertIn(f"## sd-server: {rocm_bin} --listen-port <auto> "
+                      f"-m {self.checkpoint}\n", p.stdout)
+        self.assertFalse(self.sdlog.exists())
+        self.assertFalse(self.logfile.exists())
 
 
 if __name__ == "__main__":

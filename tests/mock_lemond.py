@@ -4,6 +4,9 @@
 Usage: mock_lemond.py [port] [request_log_file] [control_file] [metadata_file]
   port 0 => bind an ephemeral port and print it on stdout (first line).
 
+  Optional args (after the four below): options file (per-model effective options,
+  keyed by model id) and system-info file (served verbatim by /api/v1/system-info).
+
 Behavior:
   GET  /v1/models -> 200 (reachable signal)
   GET  /api/v1/models -> 200 {"object": "list", "data": <metadata_file contents>}
@@ -34,6 +37,7 @@ import re
 import struct
 import sys
 import time
+import urllib.parse
 import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -117,6 +121,8 @@ class Handler(BaseHTTPRequestHandler):
     log_path = None
     control_path = None
     metadata_path = None
+    options_path = None
+    sysinfo_path = None
 
     def log_message(self, fmt, *args):  # silence request logging
         pass
@@ -129,7 +135,35 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _load_json(self, path):
+        if not path:
+            return None
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
     def do_GET(self):
+        # Per-model recipe options (rev 1.7): /v1/models/<id>/options — must be
+        # matched BEFORE the generic /v1/models reachability endpoint below.
+        if self.path.startswith("/v1/models/") and self.path.endswith("/options"):
+            model_id = urllib.parse.unquote(
+                self.path[len("/v1/models/"):-len("/options")])
+            opts = self._load_json(Handler.options_path)
+            entry = opts.get(model_id) if isinstance(opts, dict) else None
+            if isinstance(entry, dict) and entry:
+                self._send(200, {"model_name": model_id,
+                                 "effective": entry})
+            else:
+                self._send(404, {"error": {"message": f"no options for {model_id!r}",
+                                           "type": "invalid_request_error",
+                                           "code": "404"}})
+            return
+        if self.path.startswith("/api/v1/system-info"):
+            doc = self._load_json(Handler.sysinfo_path)
+            self._send(200, doc if isinstance(doc, dict) else {"recipes": {}})
+            return
         if self.path.startswith("/v1/models"):
             self._send(200, {"object": "list",
                              "data": [{"id": "mock", "object": "model"}]})
@@ -231,6 +265,10 @@ def main():
         Handler.control_path = sys.argv[3]
     if len(sys.argv) > 4:
         Handler.metadata_path = sys.argv[4]
+    if len(sys.argv) > 5:
+        Handler.options_path = sys.argv[5]
+    if len(sys.argv) > 6:
+        Handler.sysinfo_path = sys.argv[6]
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(srv.server_address[1], flush=True)
     try:

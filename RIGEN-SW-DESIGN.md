@@ -1,8 +1,8 @@
 # rigen — Software Design (v1)
 
-**Status:** rev 1.6 implemented (software `rigen` 1.6.0)
-**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.6)
-**Rev:** 1.6 (the poller is spawned in its own session like the server — new D20, §12.5 rewritten — so the R14 graceful wait keeps the sampling lines, the ETA suffix and the preview updates; and multi-component sd-cpp models are supported — new D21, §12.2/§12.3 amended — with role-mapped `checkpoints` records starting sd-server via the per-role flags lemond itself uses; tracks spec rev 1.6 §4.5/§6.7/§6.8/§6.10/R14/R16; version-agreement policy per the spec's revision-history note)
+**Status:** rev 1.7 implemented (software `rigen` 1.7.0)
+**Spec:** `RIGEN-SW-SPECIFICATION.md` (RIGEN-SW-SPEC, rev 1.7)
+**Rev:** 1.7 (direct mode resolves each model's `sd-server` flavor from lemond's per-model recipe options — the effective `sd-cpp_backend` of `GET /v1/models/<id>/options` — probing the model's flavor family first and both install layouts (`build/bin` and flat), falling back to the global system-info flavor; per-model probe failure is exit-4 semantics; new `--sd-args` with per-flavor defaults replicating lemond's Vulkan launch policy (D23); test hooks D22; D16 amended, §12.1/§12.2/§12.3/§12.8 amended; tracks spec rev 1.7 §4.1/§4.2/§4.6/§6.6–6.8/§7.3/§8/R16; version-agreement policy per the spec's revision-history note)
 **Companion:** single-file implementation `./rigen` (Python 3.10+, stdlib only), tests in `tests/`
 
 ---
@@ -33,13 +33,16 @@ Decisions confirmed with the spec owner (deltas vs. the draft spec, all applied)
 | D12 | `--direct-sd` submits via the **SDAPI** (`POST /sdapi/v1/txt2img`) and polls `GET /sdapi/v1/progress` from a **subprocess poller** (re-exec of rigen with a private flag), never a thread. | The A1111 progress state is fed only by SDAPI-family requests — verified live on the installed build (lemond's OpenAI route never populates it; the build's async-jobs API carries no progress). The long blocking POST stays on the main thread, so R14/PEP 475 semantics are untouched; the subprocess keeps the "threadless" invariant literally true and gives crash isolation (a wedged poller cannot hang rigen's exit). |
 | D13 | In direct mode execution is **model-major** (start server → all prompts → stop server, per model), unlike lemond mode's prompt-major loop. | `sd-server` loads its checkpoint at startup (`-m`); restarting per prompt would pay a full model load per prompt. Filenames/indices are positional and unaffected (spec §5.2). |
 | D14 | `--preview` writes **one preview file** per in-flight request — `<first-image-name>.preview.jpg` — **overwritten in place at most once per 3.0 s** (first frame immediate; temp file + `os.replace`), **skipped when the frame is identical to the last written one**, **removed when the request settles** (after the final image is written, and on failure/abort). | riview (rev 1.9) requirements make a single in-place file workable: its live-mode hold (R35 there) keeps the last decoded frame on canvas while each rewrite settles (settle window = 80 % of `--stable-ms`) and across the end-of-run boundary, so the display never regresses to older stable files or blanks; the 3.0 s cadence guarantees settle-ability while the settle window stays ≤ 3.0 s (`--stable-ms` ≤ 3.75 s). The dedup (patch 1.4.1) avoids no-op rewrites that would reset riview's settle clock. **History:** rev 1.4 used a two-buffer scheme as a compatibility measure for riview builds without the hold — a single overwritten file was then (a) never displayed and (b) absent from the candidate set during every settle window, making the display jump back to older stable files (both observed); removed in rev 1.5 once riview 1.9 was the deployment baseline. |
+| D15 | Direct mode resolves models read-only from **lemond's model records**: one `GET {base-url}/api/v1/models` metadata query covering lemonade-supplied models (builtin HF specs) and user-installed models (absolute paths) alike; builtin specs are located in the HuggingFace cache by mirroring lemond's own lookup (`models--<org>--<repo>`, `refs/main` snapshot, cache-root candidates `$HF_HUB_CACHE`/`$HF_HOME/hub`/platform default/lemond's service cache). No rigen-side model config exists. Parsing is defensive; an unresolvable model ⇒ that model fails pre-flight (exit-4 semantics); role-mapped `checkpoints` records (multi-component sd-cpp models) resolve per role (D21, rev 1.6). | User decision (no separate configuration). The models API is the one source that already knows both builtin and user models with their defaults — replicating lemond's builtin catalog in rigen would drift. lemond must be running for this metadata query (it normally is, as a service); generation still bypasses it entirely. |
+| D16 | The sd-server binary and its environment are **discovered from lemond's install**, replicating lemond's own launch recipe — with the flavor chosen **per model** (rev 1.7): each resolved model's effective `sd-cpp_backend` recipe option (read via `GET /v1/models/<id>/options`) names the flavor family probed first (`rocm` → `rocm`, `rocm-stable`; `vulkan`; `cpu`); unknown values (`auto`, `cuda`, `metal`, `system`, …) and an absent key or endpoint (HTTP 404) fall back to the global fallback flavor from lemond's system-info report (`GET /api/v1/system-info` → `recipes.sd-cpp.default_backend`, fetched once per run; install-aware per its documented semantics; absent/404 → the static `rocm-stable`/`vulkan`/`cpu` order). Per flavor, both install layouts are probed: `…/sd-cpp/<flavor>/build/bin/sd-server` and the flat `…/sd-cpp/<flavor>/sd-server`. `LD_LIBRARY_PATH` = dirs of `…/therock-wheels/*/runtime_paths.txt` + the binary dir (ROCm flavors only). Flags `--listen-port <port>` plus the checkpoint role mapping (D21: `-m` for a single-file checkpoint, `--diffusion-model`/`--llm`/`--t5xxl`/`--vae` per role for `checkpoints` records). `--sd-server PATH` overrides the binary for **all** models and skips the metadata queries (testing/escape hatch). A model with no binary in its probe order fails **that model** in pre-flight (exit-4 semantics); stderr reports the choice per model (`[<model>] backend <flavor>: <path>`, with a fallback note when the option's flavor lost the probe). `sdcpp_args`/`sd-cpp_device` are not read from the model record; the flavor-specific launch workarounds are replicated via the `--sd-args` flavor default (D23). | Verified live (2026-12-20/21): `GET /v1/models/<id>/options` returns `effective.sd-cpp_backend = "rocm"` (inherited from the global config; a separate `saved` layer is empty of backend keys); after `POST /v1/models/<id>/options {"sd-cpp_backend": "vulkan"}`, lemond's own load spawned the **flat** `/var/cache/lemonade/bin/sd-cpp/vulkan/sd-server` (journal: `Starting server on port 8001 (backend: vulkan)`, plus lemond's Vulkan workarounds `--vae-tiling --diffusion-fa`) — the flat layout is exactly why the old `build/bin`-only probe could never have found the vulkan binary; `rocm-stable` installs under `build/bin`. The global fallback flavor is likewise available over HTTP: `/api/v1/system-info` reports `recipes.sd-cpp.default_backend = "rocm"`, reflecting `config.json`'s `sdcpp.backend` (cross-check: `llamacpp` → `vulkan`) — so rigen reads no lemonade state from the filesystem at all (the former `config.json` read is gone; the `lemonade` group is no longer needed). Motivation measured: the same 10-model suite ran ~2.1–2.4× faster on ROCm for the Krea-2 FP8 family but ~1.8–2.2× faster on Vulkan for the Z-Image BF16/FP8 family (Q8_0 GGUF ≈ backend-neutral) — `/home/pi/lemonade-work/model-comparison.md`. With the ROCm env the installed binary comes up on the 890M (gfx1150) at ~1.6 s/step vs ~10 s/step CPU fallback; user models carry absolute `checkpoint` paths (builtins get the HF-spec resolution of D15), so no path translation is needed. |
+| D17 | Direct mode reuses the existing exit codes (no new ones): infrastructure failures to start the server ⇒ **5** (fatal), unresolvable models and SDAPI errors ⇒ **4** semantics, everything else as in lemond mode. | Keeps the exit-code contract (spec §8) stable for scripts. |
+| D18 | `--list` enumerates via the models API (`GET {base-url}/api/v1/models?show_all=false`) instead of the `lemonade list` CLI; `--lemonade-cmd` is removed. | The CLI's `list` command is itself an HTTP client to that endpoint (`LemonadeClient::get_models` → `/api/v1/models?show_all=`), and its text table is just `std::setw` rendering of the API JSON — the display-width padding that forced rigen's fragile whitespace parser disappears with the indirection. One enumeration source for `--list` and direct-mode pre-flight, so names match by construction; `show_all=false` keeps the old Local-section semantics (downloaded only). |
 | D19 | The direct-mode sampling line carries a **per-request ETA suffix** (`M:SS left`; `H:MM:SS` at or over an hour) computed by the poller as a **linear extrapolation of the polled progress**: `ETA = elapsed × (1 − frac) / frac` with `frac = (job_no + progress) / job_count`, anchored at the request's submission. The formula is re-evaluated **only when the sampling step advances** (unit counter `job_no × steps + step` changes — a batch job switch counts; flip time = midpoint of the bracketing polls). The displayed countdown is **re-timed, never teleported**: at each step event the poller forecasts the next flip (interval = exponential average of observed inter-step intervals, seeded from the average rate) and the new base's line value there (`base − interval`), then interpolates linearly from the currently displayed value to that forecast over the interval — ticking faster than 1 s/s while running high, slower (briefly **upward**, user-approved) while running low — and reverts to 1 s/s after the forecast flip; the displayed value is continuous across events and clamped at zero. Shown once ≥ 2 s have elapsed and ≥ 5 % of the request is done, suppressed from 100 % on (the post-sampling decode tail); the TTY line is rewritten only when its rendered text changes. | User request ("... sampling x/y (zz%) 3:21 left", then "adjust the clock speed to arrive at the most likely left time at the next poll"). The SDAPI ramp is verified linear in step cost, so the extrapolation is exact for uniform steps and self-correcting otherwise; anchoring at submission honestly includes the pre-sampling conditioning time (anchoring at the first nonzero poll would bias the rate high). The server's progress is **step-quantized** — recomputing per poll makes the countdown *rise* between steps (`elapsed` grows while `frac` is frozen; observed live): a sawtooth; and jumping to the re-derived base at each event would make it discontinuous. Interpolating from the displayed value to the forecast at the next flip removes both defects; with uniform steps the forecast is exact and the display simply ticks at 1 s/s. The upward glide is deliberate (user decision): a mid-generation slowdown must show as a slowly rising remaining time, not a frozen or snapping value. The 2 s / 5 % gate keeps the early estimate from being dominated by startup noise (it would otherwise visibly plummet on a TTY over the first seconds); the decode tail after 100 % has no progress signal to extrapolate. The suffix covers all batch images of the in-flight request (`frac` spans `job_count` jobs), staying consistent with the R9 prefix estimate; the line's own percentage stays per job. The server's `eta_relative` is ignored — always 0 on the installed build (verified live). |
 | D20 | The progress poller is spawned in its **own session** (`start_new_session=True`), like the `sd-server` instance: a terminal Ctrl+C (SIGINT to the whole foreground process group) kills neither helper. | With the poller in rigen's process group, the first Ctrl+C killed it instantly (Python's default SIGINT disposition), silencing the sampling lines and the ETA suffix and freezing the preview file for the remainder of the in‑flight request — §12.5 used to call that output best-effort, which stopped being acceptable once the riview preview workflow (riview rev 1.11's PiP) made the live preview the point of `--preview`. The poller needs no SIGINT semantics of its own: its lifetime is parent-managed — `stop_poller` (SIGTERM→kill) at settle and in the abort cleanup's `finally`, plus the orphan guard (`os.getppid` change) for a parent killed outright. `start_new_session` beats installing `SIG_IGN` in the child: setsid happens before exec (no interpreter-startup race window), and the terminal's group signal simply cannot reach the child. |
 | D21 | A `checkpoints` role record starts sd-server **the way lemond itself does**: `-m <file>` when the record is a plain single-file checkpoint (a `checkpoint` string, or a `checkpoints` mapping containing only `main`); otherwise `--diffusion-model <main>` plus one flag per component role — `text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae` (canonical role order); no architecture flags (sd-server detects the model family from the weights). Unknown roles or unresolvable component files fail that model in pre-flight (exit-4 semantics). | Both record shapes are real: 7 sd-cpp models carry a plain `checkpoint` (a full checkpoint with embedded text encoder + VAE), 6 carry `checkpoints` roles (Z-Image-Turbo, Flux-2-Klein-4B/9B-GGUF, Qwen-Image-GGUF/2512-GGUF, Wan2.1-T2V-1.3B) whose `main` file is a **standalone diffusion model** — starting it with `-m` fails at startup (332 × `Conditioner model tensor … not in model metadata`, exit 1; reproduced). Verified live: `POST /v1/load` for Z-Image-Turbo and SD-1.5 with `/proc/<pid>/cmdline` captured — Z-Image-Turbo = `--listen-port … --diffusion-model … --llm … --vae …`, SD-1.5 = `--listen-port … -m …`; the exact arg set boots standalone to "listening" with nothing else; lemond's binary strings contain exactly `--diffusion-model`/`--llm`/`--t5xxl`/`--vae`. `t5xxl` → `--t5xxl` is inferred from the role name (Wan2.1 is not downloaded — unverified live). The GGUF split variants receive the same mapping — untested on the installed build. The role names come from lemond's own model-record schema (stable). |
-| D15 | Direct mode resolves models read-only from **lemond's model records**: one `GET {base-url}/api/v1/models` metadata query covering lemonade-supplied models (builtin HF specs) and user-installed models (absolute paths) alike; builtin specs are located in the HuggingFace cache by mirroring lemond's own lookup (`models--<org>--<repo>`, `refs/main` snapshot, cache-root candidates `$HF_HUB_CACHE`/`$HF_HOME/hub`/platform default/lemond's service cache). No rigen-side model config exists. Parsing is defensive; an unresolvable model ⇒ that model fails pre-flight (exit-4 semantics); role-mapped `checkpoints` records (multi-component sd-cpp models) resolve per role (D21, rev 1.6). | User decision (no separate configuration). The models API is the one source that already knows both builtin and user models with their defaults — replicating lemond's builtin catalog in rigen would drift. lemond must be running for this metadata query (it normally is, as a service); generation still bypasses it entirely. |
-| D16 | The sd-server binary and its environment are **discovered from lemond's install**, replicating lemond's own launch recipe: flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` → `rocm-stable`), fallback probe `rocm-stable`/`vulkan`/`cpu`; `LD_LIBRARY_PATH` = dirs of `…/therock-wheels/*/runtime_paths.txt` + the binary dir; flags `--listen-port <port>` plus the checkpoint role mapping (D21: `-m` for a single-file checkpoint, `--diffusion-model`/`--llm`/`--t5xxl`/`--vae` per role for `checkpoints` records). `--sd-server PATH` overrides the binary (testing/escape hatch). | Verified live: with that env the installed binary comes up on the 890M (gfx1150) at ~1.6 s/step vs ~10 s/step CPU fallback; user models carry absolute `checkpoint` paths (builtins get the HF-spec resolution of D15), so no path translation is needed. |
-| D17 | Direct mode reuses the existing exit codes (no new ones): infrastructure failures to start the server ⇒ **5** (fatal), unresolvable models and SDAPI errors ⇒ **4** semantics, everything else as in lemond mode. | Keeps the exit-code contract (spec §8) stable for scripts. |
-| D18 | `--list` enumerates via the models API (`GET {base-url}/api/v1/models?show_all=false`) instead of the `lemonade list` CLI; `--lemonade-cmd` is removed. | The CLI's `list` command is itself an HTTP client to that endpoint (`LemonadeClient::get_models` → `/api/v1/models?show_all=`), and its text table is just `std::setw` rendering of the API JSON — the display-width padding that forced rigen's fragile whitespace parser disappears with the indirection. One enumeration source for `--list` and direct-mode pre-flight, so names match by construction; `show_all=false` keeps the old Local-section semantics (downloaded only). |
+| D22 | The lemond install-path constant (`LEMONADE_BIN_DIR`) is overridable via the environment (`RIGEN_LEMONADE_BIN_DIR`) purely as a **test hook** (rev 1.7); the global fallback flavor comes from the mock's `/api/v1/system-info` document, so no config fixture is needed. | The suite runs `rigen` as a subprocess, so module constants cannot be monkeypatched — and the per-model flavor tests need a fixture backend cache (a flat `vulkan/sd-server` plus a `rocm-stable/build/bin/sd-server`, both the fake server). The default is the production path; nothing outside the tests reads or writes the variable (no production config surface — spec §10). Mirrors the existing test-only env knobs consumed by the fakes (`RIGEN_FAKE_SD_LOG`, `RIGEN_FAKE_SD_CONTROL`). |
+| D23 | `--sd-args` (direct mode, rev 1.7): extra sd-server CLI flags, `shlex`-split and appended **last** in the launch argv, after the checkpoint role flags. Default **per resolved flavor**: empty for `rocm`/`cpu`, `--diffusion-fa --vae-tiling` for `vulkan` — replicating lemond's Vulkan launch policy by default; an explicit value (including `''`) replaces the default entirely, for all models; requires `--direct-sd`. Values beginning with `-` need the attached `--sd-args=VALUE` form (argparse constraint, documented in `--help`). | User decision (2026-12-21) on the §12.8 measurements: `--diffusion-fa` is timing-neutral and `--vae-tiling` costs ≤ 5 % time for −20 % GTT peak at 1536² — so defaulting the pair on vulkan makes direct-mode runs match lemond-driven ones at negligible cost, while the flag keeps full override control (`''` disables). Splitting with `shlex` (stdlib) keeps multi-token/quoted values usable; keying the default on the **resolved** flavor means a model that falls back from `cuda` to rocm gets the rocm (empty) default; appending last keeps the checkpoint role flags (D21) canonical. |
+| D24 | `--recipe` (with `--list`) defaults to **`sd-cpp`**; the special value `all` disables the filter; still a usage error without `--list` (rev 1.7). | Direct mode's eligibility is exactly `recipe: "sd-cpp"` (§6.7), so a bare `--list` then shows precisely the models `--direct-sd` can run — the enumeration matches the capability. `all` preserves the pre-1.7 full listing; no real recipe is named `all`. |
 
 ---
 
@@ -82,7 +85,12 @@ Single file, top to bottom:
 7. **HTTP layer** — `check_connectivity(base, timeout)`, `post_generation(base, body, timeout)`,
    exception types `BackendUnreachable`, `BackendError`.
 8. **Execution** — `progress_label(done, total, eta)`, `format_hms(seconds)`, `run_generation(...)` (orchestration, §9), `cmd_dry_run(...)`.
-9. **Direct mode** — `resolve_direct_models(...)`, `discover_sd_server(...)`, `build_sd_env(...)`, `start_sd_server(...)` / `stop_sd_server(...)`, `spawn_progress_poller(...)`, `settle_request(...)` (preview cleanup), and the private poller entry `poll_sdapi_progress(...)` reached via the hidden `--_sd-poll` flag (§12).
+9. **Direct mode** — `resolve_direct_models(...)`, `fetch_model_backend(...)`,
+   `_configured_backend(...)`, `flavor_probe_order(...)` / `_server_binary_paths(...)` /
+   `_resolve_flavor(...)` (per-model flavor resolution, §12.2), `discover_sd_server(...)`,
+   `build_sd_env(...)`, `start_sd_server(...)` / `stop_sd_server(...)`,
+   `spawn_progress_poller(...)`, `settle_request(...)` (preview cleanup), and the private
+   poller entry `poll_sdapi_progress(...)` reached via the hidden `--_sd-poll` flag (§12).
 10. **`main()`** — dispatch (`--version`/`--help` handled by argparse; then `--list`,
    validation, `--dry-run`, generation — with the poller-mode early dispatch of §12.4),
    top-level exception → exit-code mapping.
@@ -109,7 +117,7 @@ Single file, top to bottom:
 | `--base-url` | str | `http://127.0.0.1:13305` |
 | `--timeout` | float | `0.0` (0 ⇒ no timeout) |
 | `--list` | flag | off |
-| `--recipe` | str | `None` |
+| `--recipe` | str | `sd-cpp` (D24; `all` disables the filter) |
 | `--json` | flag | off |
 | `--quiet` | flag | off |
 | `--verbose` | flag | off |
@@ -354,7 +362,9 @@ bytes are decoded (before writing):
   by the CLI with `std::setw` — the display-width padding that made text parsing fragile
   disappears with the indirection).
 - Per record: `name` = `id`, `recipe` = the record's `recipe` field (`-` when absent).
-  `--recipe` filters on an exact match. No matches ⇒ empty list (text: no lines;
+  `--recipe` filters on an exact match; default `sd-cpp` (D24, rev 1.7 — a bare `--list`
+  shows exactly the models `--direct-sd` can run), `--recipe all` disables the filter.
+  No matches ⇒ empty list (text: no lines;
   JSON: `{"models": []}`), exit 0.
 - Unreachable service ⇒ exit **5** (same as generation mode). The `--lemonade-cmd` option
   is removed — the CLI binary itself was only an HTTP client to this same endpoint.
@@ -557,7 +567,8 @@ carries the run window instead of a bare base URL:
 3. batch: count 3 → exactly 3 files/model, distinct pixel content (no dupes/gaps)
 4. unknown model (alone and mixed) → exit 4, stderr message, partial success kept
 5. dead `--base-url` port → exit 5, message
-6. `--list` via fake lemonade (names+recipes, `--recipe` filter, `--json` shape)
+6. `--list` via fake lemonade (default: sd-cpp models only; `--recipe all` lists every
+   recipe; `--recipe` filter, `--json` shape)
 7. `--dry-run` → stdout contains request, no files, mock log empty, exit 0
 8. `--json` → every stdout line valid JSON; image records have `file`+`status`; summary last
 9. filename safety: U+2011 model → `AmazingRender-XL-v14_…png`; `bad/name` model → `bad_name_…`
@@ -618,6 +629,24 @@ overwrite-in-place and removal on settle/failure/abort; `--preview` without
 major ordering with unchanged filenames/indices; dry-run in direct mode shows the
 resolved `sd-server` command line and SDAPI request bodies without starting anything.
 
+Backend-flavor cases (spec §11 cases 30–32, rev 1.7): the mock gains
+`GET /v1/models/<id>/options` serving a per-model options document (absent entries ⇒
+404) and a `/api/v1/system-info` document for the global fallback flavor; a fixture
+install tree (flat `vulkan/sd-server` + `rocm-stable/build/bin/sd-server`,
+both the fake server) is wired in via the D22 env hook
+(`RIGEN_LEMONADE_BIN_DIR`). Assertions cover: the per-model
+binary choice (the fake server's START argv carries the winning binary path — flat vulkan
+for an overridden model, `rocm-stable/build/bin` for the rest), the stderr flavor lines
+(including the fallback note for an uninstalled flavor such as `cuda`), the exit-4
+pre-flight failure when no probe candidate exists (message lists the tried paths, other
+models still generated), 404 tolerance (global fallback, no error), and the dry-run
+per-model `## sd-server:` lines. An explicit `--sd-server` keeps precedence and skips the
+metadata queries (existing tests keep passing unchanged). `--sd-args` (spec case 33): the
+vulkan default pair appears in the fake server's START argv (after the checkpoint flags),
+the rocm one gets none; an explicit value replaces the flavor default on both; `''`
+disables the vulkan default; the stderr line shows the effective extra flags; dry-run
+reflects them; without `--direct-sd` → exit 2.
+
 Plus a live smoke test (manual): `./rigen --list` and one real 1-image generation against
 the running local `lemond` into a scratch dir — plus, once implemented, one real
 `--direct-sd --preview` generation against the installed `sd-server` (verified manually
@@ -658,10 +687,46 @@ gfx1150, 2026-12-03):
   (`models--<org>--<repo>`, active snapshot from `refs/main`) is small and documented
   (`hf_cache_util.h`), so mirroring it is low-risk.
 
-### 12.2 Pre-flight (model records + binary/env discovery)
+Verified live for rev 1.7 (2026-12-20/21, lemond on this install):
 
-1. Model records (D15): `GET {base-url}/api/v1/models` — the only lemond contact in
-   direct mode (read-only metadata). Resolve each requested model (exact id, then with
+- lemond exposes **per-model recipe options**: `GET /v1/models/<id>/options` (read-only)
+  returns `{defaults, effective, saved, model_name, recipe, resolved_ctx_size}`; the
+  `effective` layer carries `sd-cpp_backend` — the layered resolution lemond applies for
+  a load (request options → the model's saved `recipe_options.json` entry → registry
+  defaults → global `config.json` → builtin default), minus the request layer. `POST`/
+  `DELETE` on the same path manage the saved layer (rigen never writes). Verified:
+  `<id>` shows `effective.sd-cpp_backend = "rocm"` before the override
+  (inherited from the global config) and `vulkan` in `effective` and `saved` after
+  `POST {"sd-cpp_backend": "vulkan"}`.
+- The per-model backend changes **lemond's own launch**: with the override saved,
+  `POST /v1/load` for Z-Image-ZOMG-1.5 spawned `/var/cache/lemonade/bin/sd-cpp/vulkan/sd-server`
+  — the **flat** layout, shared libraries alongside — with the journal line
+  `Starting server on port 8001 (backend: vulkan)` and lemond's own Vulkan workarounds
+  (`--vae-tiling --diffusion-fa`). The model was unloaded again after the check. A ROCm
+  load the day before logged no workaround line — the pair is Vulkan-specific, lemond-
+  internal policy, and the ROCm sd.cpp build (master-1117) does not even list these flags
+  in that form; rigen therefore does not replicate them (§12.8, open measurement point).
+- Install layouts differ per flavor on this install: `rocm-stable` lives under
+  `build/bin/`; `vulkan` and `cpu` are flat (`…/sd-cpp/<flavor>/sd-server`). The old
+  single-layout probe could not have found the vulkan binary at all. `/api/v1/system-info`
+  reports `selectable_backend: true` for `sd-cpp` with backends
+  `cpu/cuda/metal/rocm/vulkan` (installed here: `rocm-stable`, `vulkan`, `cpu`).
+- Motivation (measured): the identical 10-model suite on both backends shows a strong
+  model-family × backend interaction — Krea-2 (Qwen-Image) FP8 ≈ 2.1–2.4× faster on ROCm;
+  Z-Image BF16/FP8 ≈ 1.8–2.2× faster on Vulkan; Q8_0 GGUF ≈ backend-neutral
+  (`/home/pi/lemonade-work/model-comparison.md`). A direct mode pinned to the global
+  flavor would therefore run several models on the wrong backend.
+- The **global fallback flavor is available over HTTP**: `/api/v1/system-info` reports
+  `recipes.sd-cpp.default_backend = "rocm"` — matching `config.json`'s `sdcpp.backend`
+  (cross-check: `llamacpp` → `vulkan`). Its documented semantics are install-aware ("the
+  one set in `config.json`, else the first in preference order that this system's devices
+  can run, favoring an installed one"), so rigen needs no filesystem read of lemonade
+  state at all; an absent field ⇒ the static probe order.
+
+### 12.2 Pre-flight (model records + per-model flavor/binary/env discovery)
+
+1. Model records (D15): `GET {base-url}/api/v1/models` — one of two read-only lemond
+   contacts in direct mode. Resolve each requested model (exact id, then with
    a leading `user.` stripped); require `recipe == "sd-cpp"`, `downloaded`, and an empty
    `components` list. A record's checkpoints are either a plain `checkpoint` (absolute
    path for user models — used verbatim; or an HF spec `org/repo:file` for builtins —
@@ -677,19 +742,43 @@ gfx1150, 2026-12-03):
    `/var/cache/huggingface/hub` (lemond's service cache on this install). No hit ⇒ that
    model fails with a "not found in the HuggingFace cache" message. (If lemond is
    configured with a custom models dir, the operator can point `HF_HUB_CACHE` at it.)
-3. Binary discovery (D16): flavor from lemond's `config.json` (`sdcpp.backend`, `rocm` →
-   `rocm-stable`), probe `…/bin/sd-cpp/<flavor>/build/bin/sd-server` in order
-   [configured, `rocm-stable`, `vulkan`, `cpu`]; `--sd-server` overrides. Not found ⇒
-   exit 5.
-4. Environment (D16): prepend every existing directory from
-   `…/bin/therock-wheels/*/runtime_paths.txt` (glob — arch/version-agnostic) plus the
-   binary's directory to `LD_LIBRARY_PATH`; nothing extra for `vulkan`/`cpu`.
-5. Port: bind `127.0.0.1:0`, read the assigned port, close the socket (small race
+3. Per-model backend option (D16, rev 1.7): for every resolved model,
+   `fetch_model_backend(base_url, model, timeout)` queries
+   `GET {base-url}/v1/models/<id>/options` (id URL-path-quoted) and returns the
+   **effective** `sd-cpp_backend` value; HTTP 404 or a missing/empty key returns `None`
+   (older lemond / no override — the global preference applies, silently); any other
+   non-200 or connection-level failure raises `BackendUnreachable` (fatal, exit 5) —
+   same infrastructure semantics as the models-metadata query. With an explicit
+   `--sd-server`, the options query is skipped entirely (the override wins for all
+   models).
+4. Binary discovery (D16, per model): `flavor_probe_order(backend, default_backend)` builds
+   the deduplicated probe order — the model's flavor family first (per the
+   `FLAVOR_ALIASES` map: `rocm` → `rocm`, `rocm-stable`; `vulkan` → `vulkan`;
+   `cpu` → `cpu`; anything else/`None` contributes nothing), then the global fallback
+   flavor (`fetch_default_backend(base_url, timeout)` — one `GET /api/v1/system-info` per
+   pre-flight, reading `recipes.sd-cpp.default_backend`; HTTP 404 or a missing value ⇒
+   `None`; transport-level failure ⇒ fatal, exit 5), then the static order
+   `rocm-stable`/`vulkan`/`cpu`. `_resolve_flavor` probes **both install layouts** per flavor —
+   `…/sd-cpp/<flavor>/build/bin/sd-server` and the flat `…/sd-cpp/<flavor>/sd-server` —
+   and returns the first existing `(path, flavor)`. No hit for a model ⇒ that model
+   fails in pre-flight (exit-4 semantics) with every tried path in the message;
+   `discover_sd_server(explicit)` keeps the global-order behavior for the `--sd-server`
+   override and for any non-per-model caller. The launch argv ends with the `--sd-args`
+   tokens (D23): `shlex.split(args.sd_args)` when the option is given (even empty), else
+   `shlex.split(FLAVOR_DEFAULT_ARGS.get(flavor, ""))` — empty for `rocm`/`cpu`,
+   `--diffusion-fa --vae-tiling` for `vulkan`.
+5. Environment (D16): per resolved flavor — for ROCm flavors, prepend every existing
+   directory from `…/bin/therock-wheels/*/runtime_paths.txt` (glob — arch/version-agnostic)
+   plus the binary's directory to `LD_LIBRARY_PATH`; nothing extra for `vulkan`/`cpu`.
+   The env is cached per flavor for the run (identical binaries share one env dict).
+6. Port: bind `127.0.0.1:0`, read the assigned port, close the socket (small race
    accepted).
 
 ### 12.3 Server lifecycle (model-major, D13)
 
-Per model, in `--model` order: `Popen([sd_server, "--listen-port", str(port), *argv_tail],
+Per model, in `--model` order, with the model's resolved binary, environment and extra
+args (D16/D23, rev 1.7): `Popen([sd_server, "--listen-port", str(port), *argv_tail,
+*extra_args],
 env=…, start_new_session=True)` where `argv_tail` is the checkpoint role mapping (D21):
 `["-m", file]` for a single-file checkpoint, else `["--diffusion-model", main]` plus one
 flag per component role (`text_encoder` → `--llm`, `t5xxl` → `--t5xxl`, `vae` → `--vae`,
@@ -698,9 +787,6 @@ group so a Ctrl+C cannot kill it out from under the R14 graceful path (§12.5); 
 it explicitly on every exit path. Readiness: poll `GET /` until any HTTP status, 600 s cap,
 checking child liveness; failure ⇒ exit 5 (SIGTERM best-effort). After the model's last
 prompt: `SIGTERM` → `wait(timeout)` → `SIGKILL` fallback → reap.
-`GET /` until any HTTP status, 600 s cap, checking child liveness; failure ⇒ exit 5
-(SIGTERM best-effort). After the model's last prompt: `SIGTERM` → `wait(timeout)` →
-`SIGKILL` fallback → reap.
 No idle handling: the instance lives exactly as long as its model's prompts (sequential
 execution, spec §3.1, makes this safe). `run_generation`'s existing `finally` sweeps up
 a still-running instance on error paths.
@@ -792,10 +878,53 @@ machine (`pi` ∈ `render` + `lemonade`):
   (`/var/cache/lemonade/bin` tree, `/var/cache/huggingface/hub`,
   `/var/cache/local-models`) — no extra group needed for binary, ROCm runtime, or
   checkpoint access.
-- **`lemonade` group: optional.** Only `/var/lib/lemonade/config.json` (the
-  `sdcpp.backend` flavor hint) lives behind a `0750 lemonade:lemonade` directory;
-  an unreadable config degrades gracefully to the §12.2 probe order.
-- The models API is plain localhost HTTP — no filesystem access involved.
+- **No lemonade-state filesystem access (rev 1.7).** All metadata comes over HTTP —
+  models, per-model options, system-info (`recipes.sd-cpp.default_backend`); the former
+  `config.json` read (rev ≤ 1.6) is gone, so the `lemonade` group is no longer needed for
+  direct mode at all.
+- The models/options/system-info APIs are plain localhost HTTP — no filesystem access involved.
+
+### 12.8 Open point: lemond's flavor-specific launch workarounds (not replicated)
+
+When lemond launches the **vulkan** sd-server flavor it appends its own workaround pair,
+`--vae-tiling --diffusion-fa` (journal: `Applying Vulkan SD workaround: …`; the ROCm
+flavor gets no such line). Per the sd-server `--help`: `--vae-tiling` = VAE encode/decode
+in spatial tiles (256×256 default) to reduce memory usage; `--diffusion-fa` = flash
+attention for the diffusion model only (`--flash-attn off,diffusion=on`). Direct mode
+deliberately does **not** replicate them: they are lemond-internal policy that may change
+per version, and the installed builds differ (the ROCm sd.cpp build, master-1117, does
+not list these flags in that form), so hardcoding per-flavor flags is brittle. The Vulkan
+direct path was verified working without them (all 10 benchmark models generated).
+
+**Open measurements** (GPU idle required; harness prepared at
+`/home/pi/lemonade-work/vulkan-workaround-test/`):
+
+1. **`--vae-tiling` memory effect** — peak RSS (`/proc/<pid>/status` VmHWM) and GTT/VRAM
+   usage sampled during generation, with and without the flag, at 1024×1024 and a larger
+   size (e.g. 1536×1536) where the VAE spike matters most.
+2. **`--diffusion-fa` timing effect** — per-request wall time with and without the flag
+   (fixed prompt/seed/steps), same models.
+
+**Measured (2026-12-21, harness run; full table in
+`/home/pi/lemonade-work/model-comparison.md`):** Z-Image-ZOMG-1.5 (BF16) and
+LexiVision-Z-v1-FP8, 1024×1024, 9 steps, n=2; ZOMG additionally at 1536×1536 (n=1).
+- `--diffusion-fa`: **timing-neutral** (ZOMG 250.5 s vs 251.0 s baseline — ±0 %;
+  LexiVision within its ±5 % run noise) and GTT-peak-neutral. No reason to avoid it,
+  none to expect speedups.
+- `--vae-tiling`: GTT peak −1.9 GiB at 1024² (27.2 → 25.3, ZOMG; ≈0 on LexiVision) and
+  **−6.5 GiB (−20 %) at 1536²** (32.7 → 26.3), for +4.8 % (1024²) / +1.5 % (1536²)
+  wall time — the VAE stage is a tiny fraction of the total, so the tiling overhead is
+  small while the memory saving scales with resolution.
+- Net: lemond's pair is cheap (fa free, tiling ≤ 5 %) and buys resolution-scaled memory
+  headroom.
+
+**Decision (user, 2026-12-21): replicate by default via `--sd-args` (D23) — the open point
+is closed.** The vulkan flavor default carries the pair (`--diffusion-fa --vae-tiling`);
+rocm/cpu default to none; an explicit `--sd-args` overrides (empty disables). Direct-mode
+vulkan runs therefore match lemond-driven runs by default, and the flag allows changing
+the workarounds from the command line. Residual note: the defaults mirror lemond's
+current policy; if lemond changes its workarounds, the rigen default may need to follow
+(the code comment and this section track that).
 
 ## 13. Out of scope (v1)
 
@@ -806,4 +935,8 @@ a cross-model `--concurrency` flag are natural v2 follow-ups.
 
 Direct mode additionally defers (§12.6): the jobs-API transport upgrade for newer
 sd-server builds, running-job cancellation, collection recipes (non-empty `components`), and model switching
-via `/sdapi/v1/options`.
+via `/sdapi/v1/options`. Also deferred (rev 1.7): lemond's `sd-cpp_device` (GPU
+selection) — direct mode runs on the default device; per-model extra flags are handled
+by `--sd-args` (D23) rather than the model record; lemond mode needs no change at all,
+since the per-model backend and its launch policy apply transparently there. The §12.8
+workaround question is closed by D23.

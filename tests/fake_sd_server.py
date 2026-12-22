@@ -257,7 +257,9 @@ def main():
     # Record the launch argv (checkpoint resolution + port assignment, case 23)
     # and the effective LD_LIBRARY_PATH (env replication), then log a STOP line
     # on SIGTERM/SIGINT so tests can assert the lifecycle.
-    argv_str = " ".join(sys.argv[1:])
+    argv_str = " ".join(sys.argv)
+    # (includes argv[0] — the executed binary — so tests can assert which flavor
+    # binary actually ran, spec §6.8 / §11 case 30)
     ld_path = os.environ.get("LD_LIBRARY_PATH", "")
     if log_path:
         with open(log_path, "a", encoding="utf-8") as f:
