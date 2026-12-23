@@ -67,6 +67,7 @@ display.
 import argparse
 import ctypes
 import os
+import random
 import queue
 import re
 import signal
@@ -78,7 +79,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.15.0"
+VERSION = "1.16.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -184,6 +185,14 @@ GRID_EMPTY_OUTLINE = "#3c3c3c"
 # combines well with the pale-yellow").
 GRID_BADGE_COLOR = "#ffd27f"
 BADGE_PX = 20             # the badge's overlay size (logical px)
+# The grid slideshow's constants (R60/R61, rev 1.16) — all tunable (the
+# owner: "I am sure that will be one single constant... adapted easily
+# once I try it out"):
+LATTICE_CYCLE_GRACE_S = 5   # the post-touch hold (the state image shows)
+LATTICE_CYCLE_MIN_S = 5     # the per-advance interval's uniform minimum
+LATTICE_CYCLE_MAX_S = 10    # … and maximum (re-rolled per advance)
+CYCLE_ON_TEXT = "cycle on"    # R60: no time information (the owner)
+CYCLE_PAUSE_TEXT = "pause"
 
 
 def lattice_badge_texture(count):
@@ -383,6 +392,8 @@ LATTICE_HELP_TEXT = (
     "  Home / End       start / end of the current row\n"
     "  Ctrl+Home / End  the very first / last cell\n"
     "  b / B            cycle the selected cell's stack\n"
+    "  c / space        start the grid slideshow\n"
+    "  p                pause the grid slideshow\n"
     "  n                this cell follows the newest image\n"
     "  Shift+N          every cell follows the newest image\n"
     "  x                transpose rows and columns\n"
@@ -2961,6 +2972,17 @@ def _gui_classes():
             self._lattice_leave_pending = False
             self._lattice_leave_id = None
             self._lattice_leave_fallback_id = None
+            # The grid slideshow (R60/R61, rev 1.16): the session-
+            # persisted master switch (default ON, reset on relaunch),
+            # the RENDER-ONLY cycle positions `{cell: (index, next_at)}`
+            # (disjoint from the shown-state — the purity, R61), the
+            # per-cell last-touch times (the grace/eligibility clock)
+            # and the sweep's source id.
+            self._lattice_slideshow = True
+            self._lattice_cycle = {}
+            self._lattice_touch = {}
+            self._lattice_enter_mono = 0.0
+            self._lattice_sweep_id = None
             # Keypress feedback (rev 1.7, R30): the pending
             # 1 s hide timeout (None when no overlay is up); the STICKY
             # flag (rev 1.14, R50) marks the persistent please-wait
@@ -4131,6 +4153,13 @@ def _gui_classes():
             self._lattice_active = True
             self._layer_push("grid")
             self._lattice_fixed.set_visible(True)
+            # The slideshow arms at entry (R60: "it would always start
+            # with cycling (after the initial 5s)") — the whole grid's
+            # grace clock starts here.
+            self._lattice_cycle = {}
+            self._lattice_touch = {}
+            self._lattice_enter_mono = time.monotonic()
+            self._lattice_arm_sweep()
             # The shown-state reset (R55): all cells follow newest; the
             # ENTRY cell (the displayed image's) is pinned to its image.
             self._lattice_shown = {}
@@ -4191,6 +4220,14 @@ def _gui_classes():
             self._lattice_info_label.set_visible(False)
             self._grid_hides_pip = False
             self._lattice_last_canvas = None
+            # The slideshow's per-visit state (the cycle positions and
+            # the touch times are EPHEMERAL — reset per entry, R61; the
+            # session-persisted SWITCH itself survives):
+            self._lattice_cycle = {}
+            self._lattice_touch = {}
+            if self._lattice_sweep_id is not None:
+                GLib.source_remove(self._lattice_sweep_id)
+                self._lattice_sweep_id = None
             # The deferred click-leave (the rev-1.15 click mechanism):
             self._lattice_leave_pending = False
             if self._lattice_leave_id is not None:
@@ -4232,6 +4269,78 @@ def _gui_classes():
                 self.set_title(name)
                 self._update_cycle_indicator()
             self.on_rescan()
+
+        # -- the grid slideshow (R60/R61, rev 1.16) --------------------------
+        def _lattice_touch_cell(self, cell, when=None):
+            """R61: a TOUCH on a cell (the selection arriving, `b`/`B`,
+            `i`, a right-click select, `n`/`Shift+N`) — the visual cycle
+            position is dropped (the tile renders its state image for
+            the grace) and the grace clock re-arms. `when` backdates
+            (the tests' clock seam)."""
+            if cell is None:
+                return
+            self._lattice_touch[cell] = (when if when is not None
+                                         else time.monotonic())
+            self._lattice_cycle.pop(cell, None)
+
+        def _lattice_arm_sweep(self):
+            """R61: the shared sweep timer (CYCLE_CHECK_MS, the §5.7
+            precedent) — armed while the grid view shows; the sweep
+            self-terminates when the view leaves."""
+            if self._lattice_sweep_id is None:
+                self._lattice_sweep_id = GLib.timeout_add(
+                    CYCLE_CHECK_MS, self._lattice_sweep)
+
+        def _lattice_sweep(self):
+            """R61 (§12.13): the slideshow's sweep — every stack whose
+            grace has elapsed (≥ LATTICE_CYCLE_GRACE_S since the last
+            touch) advances to the next mtime-list image (wrapping) and
+            re-rolls its interval at uniform(MIN_S, MAX_S). The
+            RENDER-ONLY cycle map is the only state touched (the purity:
+            the shown-state is never modified here). Zero-argument + a
+            True return keeps the source (§13.2); it self-terminates
+            when the view leaves. The FIRST advance after a touch is at
+            touch + GRACE (the state image holds for the grace — "start
+            cycling after 5 seconds"), the following at touch + GRACE +
+            uniform(MIN, MAX) each."""
+            if not self._lattice_active:
+                self._lattice_sweep_id = None
+                return False
+            if self._lattice_slideshow and self._mstate.matrix is not None:
+                now = time.monotonic()
+                cells = self._mstate.matrix[2]
+                advanced = False
+                for cell, lst in cells.items():
+                    if not lst or len(lst) < 2:
+                        continue
+                    touched = self._lattice_touch.get(
+                        cell, self._lattice_enter_mono)
+                    if now < touched + LATTICE_CYCLE_GRACE_S:
+                        continue                     # still in the grace
+                    entry = self._lattice_cycle.get(cell)
+                    if entry is None:
+                        # The grace elapsed: the first advance — the
+                        # state image's NEXT image (the rotation starts
+                        # from the state image).
+                        cur = lattice_shown_path(
+                            lst, self._lattice_shown.get(cell))
+                        idx = lst.index(cur) if cur in lst else 0
+                        self._lattice_cycle[cell] = (
+                            ((idx + 1) % len(lst),
+                             now + random.uniform(LATTICE_CYCLE_MIN_S,
+                                                  LATTICE_CYCLE_MAX_S)))
+                        advanced = True
+                    else:
+                        idx, next_at = entry
+                        if now >= next_at:
+                            self._lattice_cycle[cell] = (
+                                ((idx + 1) % len(lst),
+                                 now + random.uniform(LATTICE_CYCLE_MIN_S,
+                                                      LATTICE_CYCLE_MAX_S)))
+                            advanced = True
+                if advanced:
+                    self._lattice_refresh()
+            return True
 
         def _lattice_accept(self):
             """g / Enter / the click (R53/R55): display the selected
@@ -4355,9 +4464,16 @@ def _gui_classes():
                                            self._lattice_transposed,
                                            c, r)
                     lst = cells.get(cell) if cell else None
-                    path = (lattice_shown_path(
-                        lst, self._lattice_shown.get(cell))
-                        if lst else None)
+                    # The DISPLAY path: the slideshow's visual cycle
+                    # position overrides the state image (R61 — the
+                    # render-only layer; the shown-state is untouched).
+                    cyc = self._lattice_cycle.get(cell)
+                    if cyc is not None and lst and len(lst) > 1:
+                        path = lst[cyc[0] % len(lst)]
+                    else:
+                        path = (lattice_shown_path(
+                            lst, self._lattice_shown.get(cell))
+                            if lst else None)
                     obs = self.observer.get(path) if path else None
                     version = ((obs.mtime_ns, obs.size)
                                if obs else (-1, -1))
@@ -4489,7 +4605,13 @@ def _gui_classes():
             the bounded backlog shared with the thumbnail view (§12.5):
             at most GRID_DECODE_BACKLOG decodes queued or running,
             nearest the selection first; cached tiles repaint from the
-            cache; failed versions show the placeholder (R15)."""
+            cache; failed versions show the placeholder (R15). Rev 1.16
+            (the owner's find: the cycled-in images showed as the grey
+            pending placeholder): the demand covers the DISPLAYED image
+            — the slideshow's cycle override when the cell is cycling —
+            PLUS the rotation's next image (a one-image lookahead), so
+            an advance always lands on an already-decoded tile and the
+            slideshow never flashes grey."""
             if self._mstate.matrix is None:
                 return
             cols, rows, tile, w, h = self._lattice_geom
@@ -4508,21 +4630,40 @@ def _gui_classes():
                     lst = self._mstate.matrix[2].get(cell) if cell else None
                     if not lst:
                         continue
-                    path = lattice_shown_path(
-                        lst, self._lattice_shown.get(cell))
-                    obs = self.observer.get(path)
-                    mtime = obs.mtime_ns if obs else -1
-                    size = obs.size if obs else -1
-                    key = (path, mtime, size, tile)
-                    if key in self._grid_cache:
-                        continue
-                    if (path, mtime, size) in self.failed_versions:
-                        self._grid_cache[key] = _GRID_FAILED
-                        continue
-                    if path in self._grid_inflight:
-                        continue
+                    wanted = []
+                    if len(lst) > 1:
+                        # The slideshow's rotation (when cycling) — the
+                        # DISPLAYED image and its NEXT one (the
+                        # lookahead, so an advance never lands grey):
+                        cyc = self._lattice_cycle.get(cell)
+                        idx = cyc[0] if cyc else None
+                        cur = lattice_shown_path(
+                            lst, self._lattice_shown.get(cell))
+                        if idx is None and cur in lst:
+                            idx = lst.index(cur)
+                        if idx is not None:
+                            wanted.append(lst[idx % len(lst)])
+                            wanted.append(lst[(idx + 1) % len(lst)])
+                        else:
+                            wanted.append(lst[-1])
+                    else:
+                        wanted.append(lst[0] if lst else None)
                     dist = abs(c - sel[0]) + abs(r - sel[1])
-                    needed.append((dist, path))
+                    for path in wanted:
+                        if path is None:
+                            continue
+                        obs = self.observer.get(path)
+                        mtime = obs.mtime_ns if obs else -1
+                        size = obs.size if obs else -1
+                        key = (path, mtime, size, tile)
+                        if key in self._grid_cache:
+                            continue
+                        if (path, mtime, size) in self.failed_versions:
+                            self._grid_cache[key] = _GRID_FAILED
+                            continue
+                        if path in self._grid_inflight:
+                            continue
+                        needed.append((dist, path))
             budget = GRID_DECODE_BACKLOG - len(self._grid_inflight)
             needed.sort(key=lambda it: it[0])
             for _d, path in needed[:max(0, budget)]:
@@ -4534,11 +4675,16 @@ def _gui_classes():
             selection may rest on empty cells) or, with `skip` (the
             Shift+cursor form), to the nearest cell with an image in
             that direction. No R30 feedback — the selection moving IS
-            the feedback."""
+            the feedback. R61: the DEPARTED cell's grace clock starts
+            here (its slideshow resumes after the grace) and the
+            ARRIVED cell is touched (its cycle drops, the state image
+            shows for the grace)."""
             if self._mstate.matrix is None or self._lattice_sel is None:
                 return
             cols, rows, _t, _w, _h = self._lattice_geom
             c, r = self._lattice_sel
+            old = lattice_cell_at(self._mstate.matrix,
+                                  self._lattice_transposed, c, r)
             if skip:
                 def has_image(cc, rr):
                     cell = lattice_cell_at(self._mstate.matrix,
@@ -4552,35 +4698,55 @@ def _gui_classes():
             else:
                 self._lattice_sel = lattice_move(c, r, cols, rows,
                                                  dcol, drow)
+            new = lattice_cell_at(self._mstate.matrix,
+                                  self._lattice_transposed,
+                                  *self._lattice_sel)
+            self._lattice_touch_cell(old)    # the departure grace
+            self._lattice_touch_cell(new)    # the arrival grace
             self._lattice_refresh(ensure=True)
 
         def _lattice_home_end(self, to_end, ctrl=False):
             """R56: `Home`/`End` — the current VISUAL row's start/end;
             with Ctrl (R56): the lattice's corners (top-left /
-            bottom-right)."""
+            bottom-right). R61: the departure/arrival touch rules."""
             if self._mstate.matrix is None or self._lattice_sel is None:
                 return
             cols, rows, _t, _w, _h = self._lattice_geom
             c, r = self._lattice_sel
+            old = lattice_cell_at(self._mstate.matrix,
+                                  self._lattice_transposed, c, r)
             if ctrl:
                 self._lattice_sel = ((0, 0) if to_end < 0
                                      else (cols - 1, rows - 1))
             else:
                 self._lattice_sel = lattice_row_end(c, r, cols, to_end)
+            new = lattice_cell_at(self._mstate.matrix,
+                                  self._lattice_transposed,
+                                  *self._lattice_sel)
+            self._lattice_touch_cell(old)
+            self._lattice_touch_cell(new)
             self._lattice_refresh(ensure=True)
 
         def _lattice_page(self, drow):
             """R56: `PgUp`/`PgDn` — page visual rows (one row less than
-            the full view, the rev-1.13 precedent), column-keeping."""
+            the full view, the rev-1.13 precedent), column-keeping. R61:
+            the departure/arrival touch rules."""
             if self._mstate.matrix is None or self._lattice_sel is None:
                 return
             cols, rows, tile, w, h = self._lattice_geom
             vis_rows = max(1, h // (tile + GRID_GAP_PX))
             c, r = self._lattice_sel
+            old = lattice_cell_at(self._mstate.matrix,
+                                  self._lattice_transposed, c, r)
             self._lattice_sel = (c, lattice_page(r, rows, vis_rows, drow))
+            new = lattice_cell_at(self._mstate.matrix,
+                                  self._lattice_transposed,
+                                  *self._lattice_sel)
+            self._lattice_touch_cell(old)
+            self._lattice_touch_cell(new)
             self._lattice_refresh(ensure=True)
 
-        def _lattice_cycle(self, step):
+        def _lattice_cycle_step(self, step):
             """R55: `b`/`B` with the selection on a cell — cycle the
             shown image within the cell's mtime list (clamped at the
             cell's edges, silent no-ops there) and PIN the cell (the
@@ -4599,21 +4765,28 @@ def _gui_classes():
             if j == i:
                 return
             self._lattice_shown[cell] = lst[j]   # pin (even at the newest)
+            self._lattice_touch_cell(cell)       # R61: a touch on the cell
             self._lattice_refresh(ensure=True)
 
         def _lattice_follow(self, all_cells=False):
             """R55: `n` — the selected cell follows the newest image
-            again; `Shift+N` — every cell does."""
+            again; `Shift+N` — every cell does. R61: both are touches
+            (`Shift+N` touches EVERY cell — every grace re-arms)."""
             if self._mstate.matrix is None:
                 return
             if all_cells:
                 self._lattice_shown = {}
+                now = time.monotonic()
+                for cell in self._mstate.matrix[2]:
+                    self._lattice_touch[cell] = now
+                self._lattice_cycle.clear()
             else:
                 cell = lattice_cell_at(
                     self._mstate.matrix, self._lattice_transposed,
                     *self._lattice_sel) if self._lattice_sel else None
                 if cell:
                     self._lattice_shown.pop(cell, None)
+                    self._lattice_touch_cell(cell)
             self._lattice_refresh(ensure=True)
 
         def _lattice_transpose(self):
@@ -4636,6 +4809,7 @@ def _gui_classes():
                 pos = lattice_pos(matrix, self._lattice_transposed, cell)
                 if pos is not None:
                     self._lattice_sel = pos
+            self._lattice_touch_cell(cell)   # R61: a touch on the cell
             self._lattice_refresh(center=True)
 
         def _lattice_info_apply(self):
@@ -4727,6 +4901,10 @@ def _gui_classes():
             if self._mstate.matrix is None or self._lattice_sel is None:
                 return
             self._lattice_info_visible = True
+            self._lattice_touch_cell(
+                lattice_cell_at(self._mstate.matrix,
+                                self._lattice_transposed,
+                                *self._lattice_sel))   # R61: a touch
             self._lattice_info_apply()
             self._lattice_info_label.set_visible(True)
 
@@ -4864,6 +5042,7 @@ def _gui_classes():
                                    self._lattice_transposed, c, r)
             if cell is not None:
                 self._lattice_sel = (c, r)
+                self._lattice_touch_cell(cell)   # R61: a touch
                 self._lattice_refresh()
 
         def _lattice_sel_has_image(self):
@@ -6844,7 +7023,8 @@ def _gui_classes():
                     self._lattice_accept()   # the accept leave (R53)
                     return True
                 if keyval in (Gdk.KEY_b, Gdk.KEY_B):
-                    self._lattice_cycle(1 if keyval == Gdk.KEY_b else -1)
+                    self._lattice_cycle_step(
+                        1 if keyval == Gdk.KEY_b else -1)
                     return True
                 if keyval in (Gdk.KEY_n, Gdk.KEY_N):
                     # R55: n re-arms the selected cell, Shift+N every
@@ -6853,6 +7033,30 @@ def _gui_classes():
                     self._lattice_follow(
                         all_cells=bool(state_i
                                        & int(Gdk.ModifierType.SHIFT_MASK)))
+                    return True
+                if keyval in (Gdk.KEY_c, Gdk.KEY_C, Gdk.KEY_space):
+                    # R60 (rev 1.16): START the grid slideshow — session-
+                    # persisted; a silent no-op when already on (the
+                    # single-view mirror). Space: the R31 toggle form —
+                    # when ON it acts as `p` (stop).
+                    if keyval == Gdk.KEY_space and self._lattice_slideshow:
+                        self._lattice_slideshow = False
+                        self._lattice_cycle.clear()
+                        self._lattice_refresh()
+                        self._show_feedback(CYCLE_PAUSE_TEXT)
+                    elif not self._lattice_slideshow:
+                        self._lattice_slideshow = True
+                        self._show_feedback(CYCLE_ON_TEXT)
+                    return True
+                if keyval in (Gdk.KEY_p, Gdk.KEY_P):
+                    # R60: STOP the grid slideshow — every cell reverts
+                    # to its state image (nothing pinned); a silent
+                    # no-op when already off.
+                    if self._lattice_slideshow:
+                        self._lattice_slideshow = False
+                        self._lattice_cycle.clear()
+                        self._lattice_refresh()
+                        self._show_feedback(CYCLE_PAUSE_TEXT)
                     return True
                 if keyval in (Gdk.KEY_x, Gdk.KEY_X):
                     self._lattice_transpose()

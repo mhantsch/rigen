@@ -364,7 +364,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.15.0", r.stdout)
+        self.assertIn("riview 1.16.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -786,6 +786,12 @@ class TestInputShortcuts(unittest.TestCase):
         w._lattice_leave_pending = False
         w._lattice_leave_id = None
         w._lattice_leave_fallback_id = None
+        # The grid slideshow (rev 1.16):
+        w._lattice_slideshow = True
+        w._lattice_cycle = {}
+        w._lattice_touch = {}
+        w._lattice_enter_mono = 0.0
+        w._lattice_sweep_id = None
         return w
 
     def _key(self, w, keyval, *mods):
@@ -1151,6 +1157,12 @@ def make_fake_window(Window, **kw):
     w._lattice_leave_pending = False
     w._lattice_leave_id = None
     w._lattice_leave_fallback_id = None
+    # The grid slideshow (rev 1.16):
+    w._lattice_slideshow = True
+    w._lattice_cycle = {}
+    w._lattice_touch = {}
+    w._lattice_enter_mono = 0.0
+    w._lattice_sweep_id = None
     # The badge-texture seam (rev 1.15): the real Gdk.Texture needs the
     # GSK renderer (it SEGFAULTS headless — the _grid_texture finding);
     # the tests see None (a legal empty Gtk.Picture).
@@ -9896,5 +9908,250 @@ class TestLatticePip(unittest.TestCase):
         w._on_key(None, self.Gdk.KEY_Escape, 0, 0)
         self.assertEqual(w._pip_frame.calls[-1], ("set_visible", (True,)))  # restored unchanged
 
+
+class TestLatticeSlideshow(unittest.TestCase):
+    """R60/R61 (rev 1.16, §11 cases 86–89): the grid slideshow — the
+    session-persisted master switch, the per-cell grace and rotation,
+    the RENDER-ONLY purity, and the sweep."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-slide-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        return w
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def test_switch_session_persisted_and_feedback(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertTrue(w._lattice_slideshow)        # default ON
+        self._key(w, self.Gdk.KEY_p)
+        self.assertFalse(w._lattice_slideshow)
+        self.assertEqual(w._feedback_label.text, "pause")
+        # Session-persisted: a leave/re-enter KEEPS it paused:
+        self._key(w, self.Gdk.KEY_Escape)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertFalse(w._lattice_slideshow)
+        # c re-arms:
+        self._key(w, self.Gdk.KEY_c)
+        self.assertTrue(w._lattice_slideshow)
+        self.assertEqual(w._feedback_label.text, "cycle on")
+        # space toggles (the R31 form):
+        self._key(w, self.Gdk.KEY_space)
+        self.assertFalse(w._lattice_slideshow)
+        self._key(w, self.Gdk.KEY_space)
+        self.assertTrue(w._lattice_slideshow)
+        # The no-ops are silent: c when already on does nothing (the
+        # overlay text unchanged); the FIRST p is effective (off +
+        # `pause`); the second p is the silent no-op:
+        self._key(w, self.Gdk.KEY_c)                 # already on: silent
+        self.assertEqual(w._feedback_label.text, "cycle on")
+        self._key(w, self.Gdk.KEY_p)                 # off (+ `pause`)
+        self.assertFalse(w._lattice_slideshow)
+        self.assertEqual(w._feedback_label.text, "pause")
+        self._key(w, self.Gdk.KEY_p)                 # already off: silent
+        self.assertEqual(w._feedback_label.text, "pause")
+        self.assertFalse(w._lattice_slideshow)
+
+    def test_p_reverts_to_state_without_pinning(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m1_0_1.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 10)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, b)                 # the state image = b (the newest;
+        # the entry cell pins to it — the R55 re-entry rule)
+        self._key(w, self.Gdk.KEY_g)
+        cell = ("a fox", "m1.safetensors")
+        shown_before = dict(w._lattice_shown)
+        # Simulate a mid-cycle visual position (the render-only map):
+        w._lattice_cycle[cell] = (0, time.monotonic() + 999)
+        w._lattice_refresh()
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], a)                  # the cycle shows a
+        # p reverts: the cycle map clears and the STATE image returns
+        # (b — the newest); the shown-state is BYTE-IDENTICAL to before
+        # (the purity — pausing never mutates it; the entry-cell pin
+        # that was there before p is still there, untouched):
+        self._key(w, self.Gdk.KEY_p)
+        self.assertEqual(w._lattice_cycle, {})
+        self.assertEqual(w._lattice_shown, shown_before)
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], b)                  # the state (newest)
+
+    def test_cycle_after_grace_and_touch_resets(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m1_0_1.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 10)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        cell = ("a fox", "m1.safetensors")
+        # The grace: right after entry the cell does NOT cycle (the
+        # state image holds):
+        self._key(w, self.Gdk.KEY_Right)
+        self._key(w, self.Gdk.KEY_Left)              # arrive back at the cell
+        self.assertNotIn(cell, w._lattice_cycle)
+        # The touch clock backdated past the grace — the sweep advances:
+        w._lattice_touch[cell] = time.monotonic() \
+            - (riview.LATTICE_CYCLE_GRACE_S + 1)
+        w._lattice_sweep()
+        self.assertIn(cell, w._lattice_cycle)
+        idx, _next = w._lattice_cycle[cell]
+        self.assertEqual(idx, (0 + 1) % 2)           # advanced, wrapping
+        # A touch (b) DROPS the cycle position (the state image holds):
+        w._lattice_touch[cell] = time.monotonic()
+        w._lattice_cycle.pop(cell)
+        self._key(w, self.Gdk.KEY_b)
+        self.assertNotIn(cell, w._lattice_cycle)     # b is a touch
+
+    def test_rotation_wraps_and_joins_at_end(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m1_0_1.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 10)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        cell = ("a fox", "m1.safetensors")
+        lst = w._mstate.matrix[2][cell]
+        # The rotation wraps: force the cycle to the LAST image, sweep,
+        # and it wraps to index 0. The touch must be BACKDATED past the
+        # grace (the entry grace would otherwise skip the cell):
+        w._lattice_cycle[cell] = (len(lst) - 1, 0.0)   # due immediately
+        w._lattice_touch[cell] = time.monotonic() \
+            - (riview.LATTICE_CYCLE_GRACE_S + 1)
+        w._lattice_sweep()
+        idx, _next = w._lattice_cycle[cell]
+        self.assertEqual(idx, 0)                     # wrapped
+        # A new image JOINS AT THE END: the rotation reaches it after
+        # the wrap — the index space grows, the existing index stays:
+        c = self._png("m1_0_2.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 20)
+        w.on_rescan()
+        while w._mstate.pending:                 # the new version indexes
+            w._matrix_slice()
+        lst2 = w._mstate.matrix[2][cell]
+        self.assertEqual(len(lst2), 3)
+        idx2, _n = w._lattice_cycle[cell]
+        self.assertLess(idx2, len(lst2) - 1)         # not at the new end
+
+    def test_enter_opens_state_image_not_cycle_display(self):
+        # R61's purity: the cycle is RENDER-ONLY — Enter opens the
+        # STATE image (the shown-state), never the transient display.
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m1_0_1.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 10)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, b)                             # the state = b (newest)
+        self._key(w, self.Gdk.KEY_g)
+        cell = ("a fox", "m1.safetensors")
+        # The cycle displays a (the OLDEST — what Enter must NOT open):
+        w._lattice_cycle[cell] = (0, time.monotonic() + 999)
+        w._lattice_refresh()
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], a)                  # the display shows a
+        self._key(w, self.Gdk.KEY_Return)            # Enter
+        self.assertEqual(w.pinned_path, b)           # the STATE image
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestLatticeDemandCycle(unittest.TestCase):
+    """R61 (rev 1.16, the owner's find): the lattice's decode demand
+    covers the CYCLE display and its lookahead — an advance never lands
+    on an undecoded (grey) tile."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-demandc-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_demand_covers_cycle_and_lookahead(self):
+        a = os.path.join(self.dir, "m1_0_0.png")
+        b = os.path.join(self.dir, "m1_0_1.png")
+        c = os.path.join(self.dir, "m1_0_2.png")
+        for i, p in enumerate((a, b, c)):
+            write(p, _png_bytes(8, 8), mtime=self.old + i)
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        w.snapshot = riview.Snapshot(a, os.stat(a).st_mtime_ns,
+                                     os.path.getsize(a), 10, 10)
+        w._on_key(None, self.Gdk.KEY_g, 0, 0)
+        cell = ("a fox", "m1.safetensors")
+        # The cell is cycling, displaying a (index 0):
+        w._lattice_cycle[cell] = (0, time.monotonic() + 999)
+        w._lattice_refresh()
+        w._grid_cache.clear()
+        w._grid_inflight.clear()
+        w.decoder.requests.clear()
+        w._lattice_request_visible()
+        wanted = [os.path.basename(r[1]) for r in w.decoder.requests
+                  if r[0] == w.grid_gen]
+        # The DISPLAYED image (a) AND the lookahead (b — the rotation's
+        # next) are BOTH requested:
+        self.assertIn("m1_0_0.png", wanted)
+        self.assertIn("m1_0_1.png", wanted)
+        # The lookahead is the rotation's next, NOT the state's newest:
+        self.assertLess(wanted.index("m1_0_0.png"),
+                        wanted.index("m1_0_1.png"))
