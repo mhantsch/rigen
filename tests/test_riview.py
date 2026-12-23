@@ -364,7 +364,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.13.0", r.stdout)
+        self.assertIn("riview 1.14.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -760,6 +760,12 @@ class TestInputShortcuts(unittest.TestCase):
         w._info_label = _FakeInfoLabel()
         w.grid_active = False    # R39 (rev 1.12): the grid pre-dispatch
         w._layers = []           # the R18 layer stack (rev 1.12)
+        # Matrix navigation (rev 1.14): the cancel hook touches this on
+        # EVERY keypress / pointer interaction:
+        w._mstate = riview.MatrixState()
+        w._feedback_sticky = False
+        w._feedback_id = None
+        w._feedback_label = _FakeFeedbackLabel()
         return w
 
     def _key(self, w, keyval, *mods):
@@ -1089,6 +1095,13 @@ def make_fake_window(Window, **kw):
     # Key-press feedback (rev 1.7, R30): label + pending timer:
     w._feedback_label = _FakeFeedbackLabel()
     w._feedback_id = None
+    w._feedback_sticky = False  # the R50 sticky please-wait (rev 1.14)
+    # Matrix navigation (rev 1.14, R45–R51): state + seams:
+    w._mstate = riview.MatrixState()
+    w._matrix_idle_id = None
+    w._matrix_last_indicate = 0.0
+    w._matrix_line_shown = False
+    w._matrix_line = _FakeFeedbackLabel()
     # Keyboard help (rev 1.7.5, R32): label + visibility flag:
     w._help_label = _FakeFeedbackLabel()
     w._help_visible = False
@@ -1797,11 +1810,20 @@ class TestManualNavKeys(unittest.TestCase):
         self.assertTrue(
             self._key(w, Gdk.KEY_Left, Gdk.ModifierType.SHIFT_MASK))
         self.assertEqual(w.pinned_path, self._path("a.png"))
-        # Ctrl: not a shortcut (R18):
+        # Ctrl: not a shortcut for the flat-list keys (R18) — BUT the
+        # matrix chords are the rev-1.14 exception (R47): Ctrl+Left is
+        # now the previous-model chord. It must still NOT step the flat
+        # list, and while indexing it queues (R50):
         w2 = self._win(snapshot=snap(self._path("b.png"), 0))
-        self.assertFalse(
+        self.assertTrue(
             self._key(w2, Gdk.KEY_Left, Gdk.ModifierType.CONTROL_MASK))
-        self.assertEqual(w2.decoder.requests, [])
+        self.assertEqual(w2.decoder.requests, [])   # no flat-list step
+        self.assertEqual(w2._mstate.queue, ("model", -1))
+        self.assertTrue(w2._feedback_sticky)        # the please-wait
+        # ... and a non-chord Ctrl key stays rejected (End, R18):
+        w3 = self._win(snapshot=snap(self._path("b.png"), 0))
+        self.assertFalse(
+            self._key(w3, Gdk.KEY_End, Gdk.ModifierType.CONTROL_MASK))
 
     # -- Home/End jump (R25, §5.5; case 32) -----------------------------
 
@@ -3331,12 +3353,13 @@ class TestKeyboardHelp(unittest.TestCase):
                 if a[0] == "set_text"]
 
     def test_help_text_matches_spec(self):
-        # Normative strings (spec §5.9, rev 1.12): 17 lines — `Keys`
-        # header + 16 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines,
-        # R36/R37, the rev-1.11 experimental `v` line, and the rev-1.12
-        # `t` grid line after `v`). Exact frame.
+        # Normative strings (spec §5.9, rev 1.14): 20 lines — `Keys`
+        # header + 19 key lines (the rev-1.10 `Delete`/`Ctrl+Z` lines,
+        # R36/R37, the rev-1.11 experimental `v` line, the rev-1.12
+        # `t` grid line after `v`, and the rev-1.14 matrix lines).
+        # Exact frame.
         lines = riview.HELP_TEXT.split("\n")
-        self.assertEqual(len(lines), 17)
+        self.assertEqual(len(lines), 20)
         self.assertEqual(lines[0], "Keys")
         self.assertEqual(
             lines[1], "  Left / Right     display older / newer image")
@@ -3345,11 +3368,20 @@ class TestKeyboardHelp(unittest.TestCase):
         self.assertEqual(
             lines[8], "  Ctrl+Z           undo last delete")
         self.assertEqual(
-            lines[-4], "  i                show prompt information")
+            lines[-7], "  i                show prompt information")
         self.assertEqual(
-            lines[-3], "  v                preview on/off")
+            lines[-6], "  v                preview on/off")
         self.assertEqual(
-            lines[-2], "  t                thumbnail grid on/off")
+            lines[-5], "  t                thumbnail grid on/off")
+        self.assertEqual(
+            lines[-4],
+            "  m / Ctrl+Right   next model, same prompt (M / Ctrl+Left: previous)")
+        self.assertEqual(
+            lines[-3],
+            "  Ctrl+Down / Up   next / previous prompt, same model")
+        self.assertEqual(
+            lines[-2],
+            "  b / B            next / previous batch image, same model & prompt")
         self.assertEqual(lines[-1], "  q                quit")
 
     def test_h_shows_help_no_feedback(self):
@@ -5797,14 +5829,19 @@ class TestGridHelp(unittest.TestCase):
     def test_grid_help_text_normative(self):
         self.assertEqual(riview.GRID_HELP_TEXT, self.GRID_NORMATIVE)
 
-    def test_single_image_help_17_lines_with_t(self):
+    def test_single_image_help_20_lines_with_matrix(self):
         lines = riview.HELP_TEXT.splitlines()
-        self.assertEqual(len(lines), 17)
+        self.assertEqual(len(lines), 20)
         self.assertIn("  t                thumbnail grid on/off", lines)
-        # ... immediately before q (after v):
+        # ... immediately before q (after v and the matrix lines):
         self.assertEqual(lines[-1], "  q                quit")
-        self.assertEqual(lines[-3], "  v                preview on/off")
-        self.assertEqual(lines[-2], "  t                thumbnail grid on/off")
+        self.assertEqual(lines[-3],
+                         "  Ctrl+Down / Up   next / previous prompt, same model")
+        self.assertEqual(lines[-2],
+                         "  b / B            next / previous batch image, "
+                         "same model & prompt")
+        # No "matrix" reaches the user (the owner's R51 ruling):
+        self.assertNotIn("matrix", riview.HELP_TEXT.lower())
 
     def test_help_shows_grid_text_while_grid_active(self):
         for var in ("DISPLAY", "WAYLAND_DISPLAY"):
@@ -8319,6 +8356,608 @@ class TestExtendedInfoOverlay(unittest.TestCase):
                                        has_prompt=True)
         copies = [i for i in items if i[0] == "copy"]
         self.assertEqual(copies, [("copy", "copy prompt", "Ctrl+C")])
+
+
+class TestMatrixExtraction(unittest.TestCase):
+    """R45 (rev 1.14, §11 case 73): extract_cell — the matrix
+    coordinates from the PNG metadata (the verified stable-diffusion.cpp
+    conventions), the dgl fallback, and the non-member classes."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="riview-matrix-")
+
+    def tearDown(self):
+        shutil.rmtree(self.d, ignore_errors=True)
+
+    def _f(self, name, data):
+        p = os.path.join(self.d, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    def _png_text(self, name, value, typ=b"tEXt", key=b"parameters"):
+        if typ == b"tEXt":
+            body = key + b"\x00" + value
+        else:  # iTXt, the rev-1.11 layout (§12.11)
+            body = key + b"\x00\x00\x00en\x00Title\x00" + value
+        return self._f(name, _pc_png(_pc_ihdr(), _pc_chunk(typ, body)))
+
+    def test_text_model_line(self):
+        val = ("a fox in the rain\n"
+               "Steps: 8, Sampler: Euler, Model: krea2_turbo_fp8.safetensors,"
+               " Seed: 42")
+        p = self._png_text("a.png", val.encode())
+        self.assertEqual(riview.extract_cell(p),
+                         ("a fox in the rain", "krea2_turbo_fp8.safetensors"))
+
+    def test_itxt_model(self):
+        val = "a fox\nCFG scale: 1.0, Model: zomg_1_5_bf16.safetensors"
+        p = self._png_text("b.png", val.encode(), typ=b"iTXt")
+        self.assertEqual(riview.extract_cell(p),
+                         ("a fox", "zomg_1_5_bf16.safetensors"))
+
+    def test_prompt_model_text_does_not_answer(self):
+        # R45: the model assignment is searched in the PARAMETER section
+        # (after the first PROMPT_META_LEADS line) — a prompt that
+        # happens to contain the literal text `Model:` cannot answer.
+        val = ("a poster saying Model: fake\n"
+               "Steps: 4, Model: real.safetensors")
+        p = self._png_text("c.png", val.encode())
+        self.assertEqual(riview.extract_cell(p),
+                         ("a poster saying Model: fake", "real.safetensors"))
+
+    def test_dgl_fallback_basename(self):
+        # The real dgl chunk layout (iTXt: key \0 flag method lang \0
+        # translated \0 text — the rev-1.11 parser contract).
+        script = (b'# version: 0.0.0\n\nvar {\n'
+                  b'    prompt = "a fox"\n'
+                  b'    model_path = "/var/cache/sd/krea2.safetensors"\n}')
+        body = b"dgl\x00\x00\x00en\x00\x00" + script
+        p = self._f("d.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertEqual(riview.extract_cell(p), ("a fox", "krea2.safetensors"))
+
+    def test_dgl_without_model_path(self):
+        script = b'var {\n    prompt = "a fox"\n}'
+        body = b"dgl\x00\x00\x00en\x00\x00" + script
+        p = self._f("e.png", _pc_png(_pc_ihdr(), _pc_chunk(b"iTXt", body)))
+        self.assertIsNone(riview.extract_cell(p))
+
+    def test_degenerate_itxt_does_not_hang(self):
+        # The rev-1.14 parser fix: a malformed iTXt (no flag/method
+        # bytes after the key) used to loop the chunk walker forever —
+        # extraction runs in main-thread idle callbacks, so the hang
+        # would have frozen the GUI. Now: the chunk is skipped.
+        p = self._f("x.png", _pc_png(_pc_ihdr(),
+                                     _pc_chunk(b"iTXt", b"noseparator")))
+        self.assertIsNone(riview.extract_cell(p))
+        self.assertIsNone(riview.extract_prompt(p))   # the shared walker
+
+    def test_no_model_line(self):
+        val = "a fox\nSteps: 8, Sampler: Euler"
+        p = self._png_text("g.png", val.encode())
+        self.assertIsNone(riview.extract_cell(p))
+
+    def test_metadataless_png(self):
+        p = self._f("h.png", _png_bytes(4, 4))
+        self.assertIsNone(riview.extract_cell(p))
+
+    def test_jpeg_not_a_member(self):
+        p = self._f("i.jpg", b"\xff\xd8\xe0\x00whatever")
+        self.assertIsNone(riview.extract_cell(p))
+
+    def test_missing_file(self):
+        self.assertIsNone(riview.extract_cell(
+            os.path.join(self.d, "gone.png")))
+
+    def test_empty_prompt(self):
+        p = self._png_text("j.png", b"\nSteps: 4, Model: m.safetensors")
+        self.assertIsNone(riview.extract_cell(p))
+
+
+class TestMatrixBuild(unittest.TestCase):
+    """R46 (rev 1.14, §11 case 73): matrix_build — the first-appearance
+    axes, the mtime-ordered cells, the session merge."""
+
+    def test_axes_cells_and_merge(self):
+        versions = [
+            ("krea_fox_0", 10, 1), ("krea_fox_1", 11, 1),   # s1 batch
+            ("krea_cat_0", 12, 1), ("zomg_fox_0", 13, 1),
+            ("zomg_cat_0", 20, 1),                          # s2, later
+        ]
+        cache = {
+            ("krea_fox_0", 10, 1): ("fox", "krea"),
+            ("krea_fox_1", 11, 1): ("fox", "krea"),
+            ("krea_cat_0", 12, 1): ("cat", "krea"),
+            ("zomg_fox_0", 13, 1): ("fox", "zomg"),
+            ("zomg_cat_0", 20, 1): ("cat", "zomg"),
+        }
+        prompts, models, cells = riview.matrix_build(versions, cache)
+        self.assertEqual(prompts, ["fox", "cat"])
+        self.assertEqual(models, ["krea", "zomg"])
+        self.assertEqual(cells[("fox", "krea")], ["krea_fox_0", "krea_fox_1"])
+        self.assertEqual(cells[("cat", "krea")], ["krea_cat_0"])
+        self.assertEqual(cells[("fox", "zomg")], ["zomg_fox_0"])
+        self.assertEqual(cells[("cat", "zomg")], ["zomg_cat_0"])
+
+    def test_benchmark_shape(self):
+        # The owner's real directory: ten single-image runs of one
+        # prompt, ten different models → a coherent 1×10 matrix.
+        versions, cache = [], {}
+        for i, m in enumerate(f"m{i}" for i in range(10)):
+            versions.append((f"{m}_0_0", 10 + i, 1))
+            cache[(f"{m}_0_0", 10 + i, 1)] = ("fox", m)
+        prompts, models, cells = riview.matrix_build(versions, cache)
+        self.assertEqual(prompts, ["fox"])
+        self.assertEqual(len(models), 10)
+        self.assertEqual(len(cells), 10)
+
+    def test_metadataless_excluded(self):
+        versions = [("a", 1, 1), ("b", 2, 1)]
+        cache = {("a", 1, 1): None, ("b", 2, 1): ("fox", "krea")}
+        prompts, _m, cells = riview.matrix_build(versions, cache)
+        self.assertEqual(prompts, ["fox"])
+        self.assertEqual(list(cells), [("fox", "krea")])
+
+
+class TestMatrixStep(unittest.TestCase):
+    """R47 (rev 1.14, §11 case 74): matrix_step — index-keeping, clamp,
+    hole-skipping, the silent ends, the clamped batch step."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.matrix = (["fox", "cat", "dog"], ["krea", "zomg"], {
+            ("fox", "krea"): ["k0", "k1", "k2"],
+            ("fox", "zomg"): ["z0"],
+            ("cat", "zomg"): ["z1", "z2"],   # holes: (cat,krea), (dog,zomg)
+            ("dog", "krea"): ["d0"],
+        })
+
+    def test_model_keeps_index_and_clamps(self):
+        self.assertEqual(riview.matrix_step(self.matrix, ("fox", "krea"),
+                                            "model", 1, 1),
+                         (("fox", "zomg"), "z0"))   # index 1 → clamp 0
+
+    def test_model_end(self):
+        self.assertIsNone(riview.matrix_step(self.matrix, ("fox", "zomg"),
+                                             "model", 1, 0))
+
+    def test_model_back(self):
+        self.assertEqual(riview.matrix_step(self.matrix, ("fox", "zomg"),
+                                            "model", -1, 0),
+                         (("fox", "krea"), "k0"))
+
+    def test_prompt_skips_holes(self):
+        self.assertEqual(riview.matrix_step(self.matrix, ("fox", "krea"),
+                                            "prompt", 1, 2),
+                         (("dog", "krea"), "d0"))   # (cat,krea) is a hole
+
+    def test_prompt_end(self):
+        self.assertIsNone(riview.matrix_step(self.matrix, ("dog", "krea"),
+                                             "prompt", 1, 0))
+
+    def test_prompt_back_clamps(self):
+        self.assertEqual(riview.matrix_step(self.matrix, ("cat", "zomg"),
+                                            "prompt", -1, 1),
+                         (("fox", "zomg"), "z0"))
+
+    def test_batch_walks_and_clamps(self):
+        step = riview.matrix_step
+        self.assertEqual(step(self.matrix, ("fox", "krea"), "batch", 1, 1),
+                         (("fox", "krea"), "k2"))
+        self.assertIsNone(step(self.matrix, ("fox", "krea"), "batch", 1, 2))
+        self.assertIsNone(step(self.matrix, ("fox", "krea"), "batch", -1, 0))
+        self.assertIsNone(step(self.matrix, ("dog", "zomg"), "batch", 1, 0))
+
+
+class TestMatrixState(unittest.TestCase):
+    """R48/R50 (rev 1.14, §11 cases 77/78): the indexing state machine —
+    the incremental version cache, the slices, the completion, the
+    prune, the queue."""
+
+    def test_feed_slice_put_complete(self):
+        st = riview.MatrixState()
+        vs = [("a", 1, 0), ("b", 2, 0)]
+        self.assertFalse(st.feed(vs))
+        self.assertEqual(st.pending, [("a", 1, 0), ("b", 2, 0)])
+        self.assertEqual(st.progress(), (0, 2))
+        self.assertEqual(st.take_slice(1), [("a", 1, 0)])
+        self.assertFalse(st.put(("a", 1, 0), ("fox", "krea")))
+        self.assertEqual(st.progress(), (1, 2))
+        self.assertTrue(st.put(("b", 2, 0), ("fox", "zomg")))
+        self.assertTrue(st.ready)
+        self.assertEqual(st.matrix[0], ["fox"])
+        self.assertEqual(st.matrix[1], ["krea", "zomg"])
+
+    def test_queue_survives_to_completion(self):
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0)])
+        st.queue = ("model", 1)
+        st.put(("a", 1, 0), ("fox", "krea"))
+        self.assertTrue(st.ready)
+        self.assertEqual(st.queue, ("model", 1))   # the GUI applies it
+
+    def test_prune_and_stale_rebuild(self):
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0), ("b", 2, 0)])
+        st.put(("a", 1, 0), ("fox", "krea"))
+        st.put(("b", 2, 0), ("fox", "zomg"))
+        self.assertTrue(st.feed([("a", 1, 0)]))    # b deleted: no pending
+        self.assertTrue(st.ready)
+        self.assertNotIn(("b", 2, 0), st.cache)    # pruned
+        self.assertEqual(st.matrix[1], ["krea"])
+
+    def test_new_version_reindexes(self):
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0)])
+        st.put(("a", 1, 0), ("fox", "krea"))
+        self.assertFalse(st.feed([("a", 1, 0), ("b", 2, 0)]))
+        self.assertEqual(st.pending, [("b", 2, 0)])  # only the new one
+        st.put(("b", 2, 0), ("cat", "krea"))
+        self.assertTrue(st.ready)
+        self.assertEqual(st.matrix[0], ["fox", "cat"])  # axis appended
+
+    def test_changed_version_reextracts(self):
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0)])
+        st.put(("a", 1, 0), ("fox", "krea"))
+        self.assertFalse(st.feed([("a", 2, 0)]))    # rewritten
+        st.put(("a", 2, 0), ("fox", "zomg"))
+        self.assertEqual(st.matrix[1], ["zomg"])
+
+    def test_cancel_keeps_indexing(self):
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0)])
+        st.queue = ("batch", 1)
+        st.cancel()
+        self.assertIsNone(st.queue)
+        self.assertEqual(st.pending, [("a", 1, 0)])  # untouched
+
+    def test_empty_directory(self):
+        st = riview.MatrixState()
+        self.assertTrue(st.feed([]))
+        self.assertEqual(st.matrix, ([], [], {}))
+
+
+class TestMatrixKeys(unittest.TestCase):
+    """R47/R49/R50 (rev 1.14, §11 cases 75/76/77): the matrix dispatch —
+    the keys and chords, the queue + please-wait contract, the
+    cancel-then-perform rule, the indexing line's lifecycle."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-matrixkeys-")
+        self.old = time.time() - 10000  # pre-aged: settles at first sight
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model=None, mtime=None):
+        if model:
+            val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+                   f" Model: {model}, Seed: 42")
+        else:
+            val = prompt
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        return w
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w, files=None):
+        """Feed the given (path, mtime_ns, size) versions through the
+        state machine to completion — the headless substitute for the
+        idle primer (the slices are driven, not the GLib loop)."""
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _texts(self, w):
+        return [a[1][0] for a in w._feedback_label.calls if a[0] == "set_text"]
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def _main_reqs(self, w):
+        return [r for r in w.decoder.requests if r[0] > 0]
+
+    # -- the ready-state moves (R47/R51) ---------------------------------
+    def test_m_moves_model_with_coordinates(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w, [a, b])
+        self._snap(w, a)
+        n = len(self._main_reqs(w))
+        self._key(w, self.Gdk.KEY_m)
+        self.assertEqual(w.pinned_path, b)
+        self.assertEqual([r[1] for r in self._main_reqs(w)[n:]], [b])
+        self.assertEqual(self._texts(w), ["model 2/2 · prompt 1/1"])
+
+    def test_b_walks_cell_without_overlay(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("krea_0_1.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w, [a, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_b)
+        self.assertEqual(w.pinned_path, b)
+        self.assertEqual(self._texts(w), [])       # no overlay (R51)
+
+    def test_b_clamps_at_cell_edge(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w, [a])
+        self._snap(w, a)
+        n = len(self._main_reqs(w))
+        self._key(w, self.Gdk.KEY_b)
+        self.assertEqual(self._main_reqs(w)[n:], [])  # silent no-op
+        self.assertEqual(self._texts(w), [])
+
+    def test_shift_m_previous_and_chords(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w, [a, b])
+        self._snap(w, b)
+        self._key(w, self.Gdk.KEY_M)
+        self.assertEqual(w.pinned_path, a)
+        # Ctrl+Right is the chord form of m — and must NOT fall through
+        # to the plain Right (the flat-list step):
+        self._snap(w, a)
+        n = len(self._main_reqs(w))
+        self._key(w, self.Gdk.KEY_Right,
+                  state=int(self.Gdk.ModifierType.CONTROL_MASK))
+        self.assertEqual([r[1] for r in self._main_reqs(w)[n:]], [b])
+        # Ctrl+Down / Ctrl+Up walk the prompt axis:
+        c = self._png("krea_1_0.png", "a cat", "krea.safetensors")
+        self._ready(w, [a, b, c])
+        self._snap(w, a)
+        n = len(self._main_reqs(w))
+        self._key(w, self.Gdk.KEY_Down,
+                  state=int(self.Gdk.ModifierType.CONTROL_MASK))
+        self.assertEqual([r[1] for r in self._main_reqs(w)[n:]], [c])
+        self.assertEqual(self._texts(w)[-1], "model 1/2 · prompt 2/2")
+
+    def test_nonmember_message(self):
+        a = self._png("plain.png", "a fox")            # no model line
+        w = self._win()
+        self._ready(w, [a])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_m)
+        self.assertEqual(self._texts(w), [riview.NOMATRIX_TEXT])
+
+    def test_axis_end_silent(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w, [a])
+        self._snap(w, a)
+        n = len(self._main_reqs(w))
+        self._key(w, self.Gdk.KEY_m)
+        self.assertEqual(self._main_reqs(w)[n:], [])
+        self.assertEqual(self._texts(w), [])           # silent (R51)
+
+    def test_grid_view_noop(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w, [a, b])
+        self._snap(w, a)
+        n = len(self._main_reqs(w))
+        w.grid_active = True
+        self._key(w, self.Gdk.KEY_m)
+        self._key(w, self.Gdk.KEY_b)
+        self.assertEqual(self._main_reqs(w)[n:], [])
+        self.assertIsNone(w._mstate.queue)
+
+    def test_cycle_exits_first(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w, [a, b])
+        self._snap(w, a)
+        w.cycle_mode = True
+        self._key(w, self.Gdk.KEY_m)
+        self.assertFalse(w.cycle_mode)
+        self.assertEqual(w.pinned_path, b)
+
+    # -- the queue + please-wait contract (R50) --------------------------
+    def _indexing(self, w, files):
+        """Feed but do NOT extract — the pass is running."""
+        w.on_rescan()
+        self.assertTrue(w._mstate.pending)
+        self.assertFalse(w._mstate.ready)
+
+    def test_press_while_indexing_queues_with_overlay(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._indexing(w, [a, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_m)
+        self.assertEqual(w._mstate.queue, ("model", 1))
+        self.assertTrue(w._feedback_label.visible)
+        self.assertTrue(w._feedback_sticky)
+        self.assertEqual(self._texts(w),
+                         ["please wait, indexing in progress"])
+        # The completion applies the queued move and replaces the
+        # overlay with the coordinates:
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertEqual(w.pinned_path, b)
+        self.assertFalse(w._feedback_sticky)
+        self.assertEqual(self._texts(w)[-1], "model 2/2 · prompt 1/1")
+
+    def test_cancel_then_perform(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        older = self._png("old_0_0.png", "a cat", "krea.safetensors",
+                          mtime=self.old - 5000)
+        w = self._win()
+        self._indexing(w, [older, a, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_m)
+        self.assertEqual(w._mstate.queue, ("model", 1))
+        self._key(w, self.Gdk.KEY_Left)     # a navigation: cancel + act
+        self.assertIsNone(w._mstate.queue)
+        self.assertFalse(w._feedback_sticky)
+        self.assertFalse(w._feedback_label.visible)   # the overlay is gone
+
+    def test_m_m_requeues_once(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._indexing(w, [a, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_m)
+        self._key(w, self.Gdk.KEY_m)
+        self.assertEqual(w._mstate.queue, ("model", 1))   # latest-wins
+        self.assertTrue(w._feedback_label.visible)
+
+    def test_m_then_M_flips_the_queue(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._indexing(w, [a, b])
+        self._snap(w, b)
+        self._key(w, self.Gdk.KEY_m)
+        self._key(w, self.Gdk.KEY_M)
+        self.assertEqual(w._mstate.queue, ("model", -1))
+
+    def test_esc_cancels(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._indexing(w, [a, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_m)
+        self._key(w, self.Gdk.KEY_Escape)
+        self.assertIsNone(w._mstate.queue)
+        self.assertFalse(w._feedback_sticky)
+
+    def test_passive_rescan_keeps_queue(self):
+        # R50: a passive display drift (new files arriving, live
+        # following) is NOT an interaction — the queue survives.
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._indexing(w, [a, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_m)
+        w.on_rescan()                          # a rescan: not an interaction
+        self.assertEqual(w._mstate.queue, ("model", 1))
+        self.assertTrue(w._feedback_sticky)
+
+    # -- the indexing line (R49) -----------------------------------------
+    def test_line_lifecycle(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        w.on_rescan()
+        self.assertTrue(w._matrix_line.visible)          # appears
+        self.assertEqual(w._matrix_line.text, "indexing 0/2")
+        # One file by hand (a slice would take both at once):
+        v = w._mstate.take_slice(1)[0]
+        w._mstate.put(v, riview.extract_cell(v[0]))
+        w._matrix_last_indicate = 0.0   # backdate the throttle's clock
+        w._matrix_line_update()         # (the R41 animator-clock pattern)
+        self.assertEqual(w._matrix_line.text, "indexing 1/2")
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertFalse(w._matrix_line.visible)         # completion
+        self.assertNotIn("jump", w._matrix_line.text)    # no queue marker
+
+    def test_line_reappears_for_new_arrival(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w, [a])
+        self.assertFalse(w._matrix_line.visible)
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w.on_rescan()
+        self.assertTrue(w._matrix_line.visible)          # indexing again
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertFalse(w._matrix_line.visible)
+        self.assertEqual(w._mstate.matrix[1], ["krea.safetensors",
+                                               "zomg.safetensors"])
+
+    def test_small_directory_never_shows_line(self):
+        # No-visibility-threshold ruling's flip side: a directory that
+        # is fully cached shows no line at all.
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w, [a])
+        w.on_rescan()
+        self.assertFalse(w._matrix_line.visible)
+
+
+class TestMatrixHeaderLeave(unittest.TestCase):
+    """R10 fix (rev 1.14, the owner's find): leaving the grid for an
+    ALREADY displayed pin must re-assert the single-view header at once
+    — the grid's directory-laden subtitle used to linger until the next
+    move (no _on_load_ok fires for an instant re-appearance)."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-hdrleave-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_leave_reverts_subtitle_immediately(self):
+        a = os.path.join(self.dir, "a.png")
+        write(a, _png_bytes(4, 4), mtime=self.old)
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w._grid_enter()
+        w.on_rescan()
+        self.assertTrue(w.grid_active)
+        w._grid_header_update()               # the grid's ladder subtitle
+        subs = [c[1][0] for c in w.title_widget.calls
+                if c[0] == "set_subtitle"]
+        self.assertTrue(subs and self.dir in subs[-1])   # the grid form
+        # Leave — the pinned image is "already displayed" (the snapshot
+        # is the entry pin's; no decode fires):
+        w.snapshot = riview.Snapshot(a, os.stat(a).st_mtime_ns,
+                                     os.path.getsize(a), 10, 10)
+        w._dims = (10, 10)
+        w._grid_leave()
+        subs = [c[1][0] for c in w.title_widget.calls
+                if c[0] == "set_subtitle"]
+        titles = [c[1][0] for c in w.title_widget.calls
+                  if c[0] == "set_title"]
+        self.assertEqual(titles[-1], "a.png")            # the pin's name
+        self.assertTrue(subs[-1].startswith("10×10  ·  "))
+        self.assertNotIn(self.dir, subs[-1])             # no directory
 
 
 if __name__ == "__main__":

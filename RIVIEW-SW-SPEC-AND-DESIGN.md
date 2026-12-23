@@ -1,6 +1,9 @@
 # riview — Reloading Image Viewer — Software Specification & Design
 
-**Status:** rev 1.13 — **implemented** as `riview` 1.13.0 (497 headless
+**Status:** rev 1.14 — **implemented** as `riview` 1.14.0 (579 headless
+tests + a real-GUI Xvfb smoke): **matrix navigation** — new R45–R51, new
+§5.16 and §12.12; the rulings recorded in D33–D38. The previous
+status: rev 1.13 — **implemented** as `riview` 1.13.0 (497 headless
 tests + the real-widget layout probe): on top of the **thumbnail grid view**
 (`t` toggles a thumbnail grid over the directory's images, oldest → newest;
 cursor keys + `Home`/`End` move the selection, `Enter`/`t` display the
@@ -59,6 +62,7 @@ Revision history table is the complete record.
 | 1.12 | **Thumbnail grid view (new R39/R40 + new §5.14; §1, §2, §3.1, §4.1, §4.2, §4.3, §4.4, §5.5, §5.6, §5.9, §9, §10, §11, §12.3, §12.5, §12.7, §12.9, §13.2 amended; R16, R18, R24, R28, R30, R32, R33, R38 amended; D24/D25/D26 — *implemented as `riview` 1.12.0*):** `t` toggles a **thumbnail grid** over the directory's settled images (the navigation list, §5.5) — one tile per image, ordered **oldest → newest** (so `Right` keeps its single-image meaning: newer), row-major, as many tiles as fit; the cursor keys move a **selection** (clamped, no wrap), `Home`/`End` jump to the oldest/newest tile, `Enter` displays the selected image (manual mode, pinned), and `t`/`Esc` leave the grid — displaying the image that was pinned when the grid was entered (the **pin** model: `t` pins the displayed image, R23/R26 semantics; from cycle mode `t` exits cycle first, R27 pattern; re-entering the grid starts the selection on the displayed image's tile — the position the user left, not always the newest (the owner's amendment). Entering hides the PiP (R38) and the prompt info overlay (R33) — both restored unchanged on leave; live grid re-derived from the navigation list on every rescan (new images join at the newest end, deletions drop out, the selection follows its image). `z` rotates the tile size **64→128→192→256** px (default 128), `Shift+Z` backwards — session-persistent, reset on relaunch. `h`/`?` show the grid key list (§5.14); `q`/`f` work as usual; `n`/`c`/`space`/`p`/`i`/`v`/`r`/`Delete`/`Ctrl+C`/`Ctrl+Z` are no-ops in grid view; mouse in grid view (owner-confirmed during implementation): a **single click on a tile selects and opens it** (the instant-`Enter` semantics — the pin moves and the grid leaves at once), the **wheel scrolls the view freely** (tiles that scroll into view decode on demand; the keyboard re-syncs the view to the selection), and the R19 double-click toggle is **suspended** in grid view. The new flag **`--grid`** opens directly in grid view: the image a start without `--grid` would display (file target → itself, R21; else the newest settled candidate) is **pre-loaded before the window maps**, the ordinary R24 fit computation sizes the **pre-map default window**, the grid is laid out for that canvas, and that image **is pinned from startup** — every leave (`t`/`Esc`/`Enter`) displays a real image; empty dir → grid armed with the waiting message (the fourth R16 exception), unpinned. **Mutually exclusive with `--cycle`** (exit 2, §4.2). **No** new display state, no window-resize behaviour, no re-decode storm: tiles decode at the tile size on demand (as they become visible), cached while the grid shows, discarded on leave; a third decode-generation family routes the results (§12.5). The grid is an **opaque black surface** (R17 — it fully covers the canvas; the rev-1.12 manual-testing fix), and the decoder has a **priority lane** a display decode (Enter/click/leave) jumps the tile backlog with (§12.4), while the tile backlog itself is **bounded** (`GRID_DECODE_BACKLOG`) and **ordered nearest the selection's row first** — topped up as results arrive (§12.5; the manual-testing findings: a whole-viewport enqueue starved the display decode and made re-entry stare at a black screen). The grid content is a **windowed Gtk.Fixed** (only the visible rows realized; the original FlowBox/ScrolledWindow design overflowed the canvas — GTK propagates the full content size as the container minimum — and the layout churned; the probe-measured rev-1.12 findings), the layout derives from the canvas allocation only, and the scroll is a **row-snapped offset** (wheel + selection-keeping; a geometry change re-ensures the selection's window), so **only complete tiles are visible at rest** and the leftover space is **padded equally on both sides — the tiles are centred** (§5.14). **Selection indication (added after the initial draft, owner-confirmed):** the selected tile's cell is marked with a **2 px `#ffffb5` outline** — the R30/R32/R33 accent, drawn by explicit `riview-grid` CSS, not the theme's selection/focus ring; no pinned-image tile marker in v1 (§5.14/§12.7/D24). §11 cases 54–58; decisions D24 (grid mode & key set), D25 (tile sizes), D26 (`--grid` startup model). Behaviour change: rev 1.12 ↔ `riview` 1.12.0. |
 | 1.12.1 | **Grid scroll & selection refinements (§5.14, R39, D24, §12.3/§12.5/§12.7/§12.9 amended; §11 cases 54/61 amended, case 62 added — *implemented as `riview` 1.12.1*):** the rev-1.12 "only complete tiles are ever visible" rule is narrowed to the **horizontal** axis — a row of complete tiles is still centred horizontally exactly as before, but **partial tiles may now show at the viewport's top and bottom edges**: the standard "more content this way" affordance (the owner's rev-1.12.1 request — the vertical rule was over-broad collateral of the horizontal off-grid fix). The **wheel** therefore scrolls **pixel-granular** — a discrete notch scrolls **25 % of the viewport height** (the owner's rev-1.12.1 decision, replacing the implementer's tile-relative half-pitch proposal: a viewport-relative step scales with the grid's density, where a tile-relative step crawls on small thumbnails; the fraction is a single named constant — `GRID_WHEEL_FRACTION` 0.25, owner-confirmed by feel at the rev-1.12.1 testing; smooth deltas accumulate the same way), with **no snap-back**; the offset clamps at the content's ends (the first/last rows sit flush there — nothing beyond them to show). The **keyboard** rule becomes: a cursor key (and `Home`/`End`) scrolls the **minimum distance that makes the selected tile fully visible — including its selection outline** (the rev-1.12.1 follow-up: the outline paints OUTSIDE the cell's box, so a flush-placed cell clipped its outline line; the ensure and the entry centring now keep the outline-inflated cell inside the viewport, which at the list's ends overshoots the content by up to the outline width — a ≤4 px sliver of black beyond the first/last row, `GRID_OUTLINE_PX`) — a partially clipped selection is un-clipped, never re-centred (entry keeps its centring rule; the wheel may still leave the selection clipped — the next keyboard key un-clips it). **The outline overscroll band is the offset's PERMANENT legal range** (the owner's rev-1.12.1 follow-up: no corrective scroll when the selection leaves the end row — the sliver persists until the selection's visibility window, the wheel, or entry moves the view; the wheel clamps to the same band, so wheeling past an end already in the band never nudges the view the wrong way). **`Up`/`Down` refinement:** a **no-op when the column has no tile in the adjacent row** — the top row for `Up`; the bottom row, or a final row too short to contain the column, for `Down` — instead of the old index clamp that jumped to tile 0 / the very last tile, abandoning the column (the owner's rev-1.12.1 request; the short-final-row case found in the implementer's sweep). **Selection outline widened 2 px → 4 px** (the owner's rev-1.12.1 wish; §5.14/§12.7). **Implemented as `riview` 1.12.1** (449 headless tests + the real-widget layout probe): implementation notes — (1) the scroll offset became a PIXEL offset (`_grid_offset`, clamped to `[0, content height − viewport height]`), with two new pure helpers, `grid_ensure_visible` (the minimal un-clip) and `grid_center_on` (the tile-true entry centring), and the wheel accumulates `delta_y × GRID_WHEEL_FRACTION × viewport height` through a sub-pixel accumulator (tiny smooth deltas are not rounded away); (2) the free wheel offset can realize a PARTIAL bottom row whose extent pokes past the canvas — the Gtk.Fixed's own minimum tracks its children's extent (the rev-1.12 probe-measured behaviour), so the Fixed now over-allocates as an overlay child; it is **clipped to the canvas** (`set_clip_overlay`) — the canvas stays authoritative, the overlay children do not disturb the main child's layout, and the canvas edge cuts the partial row (the intended look; the probe verified the canvas stays 1590×944 with an 88-widget window over a 200-tile grid). Behaviour change: rev 1.12.1 ↔ `riview` 1.12.1. |
 | 1.13 | **Smooth scrolling, right-click menus, Ctrl+wheel zoom, startup hint; grid leave-model change (new R41–R44 + new §5.15; §1, §2, §4.1, §4.4, §4.5, §5.9, §5.14, §9, §10, §11, §12.1/§12.3/§12.5/§12.7/§12.9 amended; R30/R34/R39 amended; D27–D31 — *implemented as `riview` 1.13.0*):** **Grid leave model (the owner's 1.13 wish):** in grid view `t` acts exactly as `Enter` — it displays the **selected** image (ordinary load, manual pin) and leaves the grid; `Esc` is the only **revert** path (it displays the image pinned when the grid was entered). The entry pin stays (it is the revert target); a `t`/`Enter` leave overwrites it, so the revert target follows the **last** grid entry. `Enter`, the left-click open, and the single-image `t` (enter the grid) are unchanged. **Smooth grid scrolling (R41, the owner's C1–C5 answers):** the wheel's discrete notches and every selection-movement scroll (the cursor keys, `Home`/`End`, the right-click tile retarget) **animate** the pixel offset — an ease-out over **`GRID_SCROLL_MS` = 200 ms**, one duration, distance-independent (Home/End cover more ground in the same time); rapid input **retargets** (the animation continues toward the accumulated target; durations do not stack); touchpad continuous deltas keep applying **directly** (revisit after the first implementation — C4); the **entry centring** and the tile-size re-ensure stay **instant**; all geometry rules (the minimal un-clip, the centring, the outline band) hold at the animation's endpoints — only the trajectory changes. **Decode at the target (C3):** while an animation is in flight the tile-decode demand covers the animation's **target** window and is **re-aimed immediately** on every retarget (not the transient viewport — §12.5); a not-yet-decoded tile shows a **dark-grey placeholder** (`GRID_PENDING_COLOR`) — "an image will appear here" — instead of the canvas black (C5; a failed decode keeps the standard gray box, R15). **Right-click menus (R42, new §5.15):** right-click on the canvas (windowed and `--fullscreen` alike; the header excluded) opens a **command menu** for discoverability — every item is an existing key function shown with its key hint and dispatched through the **exact key path** (the same semantics, the same R30 overlays, the same mode rules); items whose action would currently be a no-op are **hidden** (A1); **no navigation items**. Main-view list (normative, in order): `enter fullscreen`/`exit fullscreen` (`f`), `follow newest image` (`n` — manual/cycle mode with candidates; hidden in live, where it would be a no-op), `pause` (`p` — live or cycle mode; hint `p` in both, A2), `start slide show` (`c`), `delete` (`Del`), `undo last delete` (`Ctrl+Z` — the slot non-empty), `show prompt information`/`hide prompt information` (`i` — the label flips with the overlay's state, A3), `copy prompt` (`Ctrl+C` — the displayed file carries a prompt; **the menu de-hides R34** — the §5.9 help list stays curated, A4), `show preview`/`hide preview` (`v` — flips like `i`), `show thumbnail grid` (`t`), `quit` (`q`). **No keyboard-shortcuts item** (A5) — discoverability at startup comes from the **startup hint** instead. Grid menu (normative, in order): `show this image` (`Enter` — acts on the selection), `enter fullscreen`/`exit fullscreen` (`f`), `leave thumbnail grid` (`Esc` — the revert leave; the hint is `Esc` because `t` now means accept — the owner), `quit` (`q`). No tile-size entry (Ctrl+wheel replaces it — the owner); **no grid delete/undo** (B1 — the §10 non-goal stays). In grid view a right-click **on a tile first selects that tile** (B2 — the outline moves; off any tile — the edges, past the last tile — the selection stays where it is). **Ctrl+wheel tile zoom (R43):** Ctrl+wheel in grid view steps the tile size up/down the D25 ladder (wheel up = larger), **clamped** at 64/512 (no wrap — unlike `z`/`Shift+Z`, which keep their wrapping rotation); the re-layout **CENTRES THE ZOOM ANCHOR** (the rev-1.13 addendum — see §5.14). **Startup hint (R44):** every GUI start (the idle state included) shows a **1 s overlay `press h for help`** in the R30 position after the window maps — the one startup exception to R30's nothing-at-startup rule; **`--no-startup-hint`** (§4.1) suppresses it; `--print` never shows it. **Grid header (the owner's addendum, R10 amended):** while the grid shows, the header sources from the **selection** — the title is the selected tile's basename (live on every selection change: keys, right-click retarget, rescan re-anchor), the subtitle degrades by the **owner's ladder** — the directory (the only grid-unique information) is protected longest: the data suffixes richest → poorest (`W×H · mtime`; `W×H`; nothing) form the outer walk and, at each level, the directory forms full path → `~/`-abbreviated (when under `$HOME`) → `.../basename` — the first combination that fits wins: the data degrades only after every form has failed at the current level, so a dropped timestamp can buy back a better path form (the owner's refinement; the fit is measured — the probe findings: the title widget's allocation is stable and content-independent at a given window size, and the internal labels END-ellipsize non-configurably, so an overflowing path would lose its informative tail); the `W×H` fill in when the selected tile's decode reports them; empty grid → `no images · «dir form»`) — fixing the stale entry-pin title the owner found in testing. §11 cases 63–71 new. Decisions D27 (leave model), D28 (smooth scrolling + placeholder), D29 (menus), D30 (Ctrl+wheel zoom), D31 (startup hint). Behaviour change: rev 1.13 ↔ `riview` 1.13.0. **Implemented as `riview` 1.13.0** (497 headless tests + the real-widget layout probe): implementation notes — (1) the animation frames are driven by the proven **16 ms GLib timeout** (`PUMP_MS`), NOT `add_tick_callback` (the rev-1.8.3 finding: this binding raises a TypeError on the first frame, §13.2); the headless tests drive the animator via a `_grid_anim_finish` determinism hook and by backdating the animation's clock; (2) the discrete-notch vs continuous-delta split is a **value heuristic** (`|delta| == 1.0` = a notch — this wheel controller delivers smooth events, so a mouse wheel's notch arrives as exactly ±1.0, probed; fractional deltas = a touchpad → direct, C4), to be revisited with the owner's real touchpad (C4's open question); (3) the grid header's budget needed an explicit **width request of half the header bar** — the header's center Bin otherwise allocates the `Adw.WindowTitle` only its ~170 px minimum (content-independent, probed), which would have forced nearly every path to degrade; the fit uses `get_width()` (the deprecated `get_allocated_width` warns, §13.2); (4) `_on_load_ok` no longer writes the header while the grid shows (a late `--grid` startup decode overwrote the selection-sourced header — the grid header re-asserts instead); (5) the ladder walk is data-major (each data level re-tries every path form — the owner's refinement), and the rung lengths make some middle combinations unreachable (e.g. the bare full path is always shadowed by `.../name` with the data) — a natural consequence of the order, not a defect. **Rev-1.13 addenda (the owner, post-implementation, same version):** the startup hint's lifetime is **5 s** (`HINT_MS`, replacing the original 1 s — the R30 keypress messages keep their 1 s and a keypress replacing the hint restarts at the standard 1 s); **`PgUp`/`PgDn` are grid navigation keys** — the selection moves one row less than the full view, column-keeping, clipped at the grid's ends (PgDn clips to the last row containing the column — a short final row ends the column early — and is a no-op when the column has nothing below), deliberately absent from the help overlay (the owner: a bonus extra for faster keyboard navigation in very large grids; the grid is usable without them); the **session tile cache** (D25 amended): the decoded tiles persist across grid leave/re-enter for the whole session, **all tile sizes kept** (wheeling back a zoom reuses them — the owner's ruling), LRU-evicted beyond `GRID_CACHE_BUDGET` = 64 MiB (touch-on-paint, oldest-first eviction; the R15 failure markers count no bytes), version-keyed self-invalidation, a rescan prunes vanished paths — a quick pop-in/pop-out re-decodes nothing; and the **tile ladder grew 384/512 rungs** (D25 amended: the owner's HiDPI display — a 512-px texture maps 1:1 to the physical pixels of a 256-logical cell at scale factor 2; everything downstream derives from the tuple, so the extension is one constant plus prose); and the **zoom anchor** (R43 amended): a tile-size change centres ONE focal tile — the pointer's tile at the zoom burst's first notch, else the selection — latched across the burst's notches (no re-hovering: the re-flow would otherwise whiplash the view, the owner's catch), ending at any other grid interaction, with **no timeout** (the owner's ruling: "so the user can take their time zooming in and out, even if several seconds pass"; the escape hatch is any interaction, most naturally a bare-wheel notch); the keyboard `z` centres the selection and ends the burst; the selection itself is untouched by the zoom; and the **click-leave defers to the release** (a rev-1.13 fix, the owner's long-session find): a tile click's leave fires on the click gesture's release (one idle tick after it) instead of mid-press, because tearing the tile tree down during the press breaks GTK's active-state accounting (the `Broken accounting of active state for widget GtkPicture` terminal warnings); a fast second press with the leave still pending is absorbed. Reproduced and verified gone with a real-input stress harness (XTEST-driven click/wheel/zoom/toggle cycles under Xvfb: 10/10 warnings from clicks alone before the fix, 0 after, across 37 cycles). **More rev-1.13 addenda (the owner):** the **EXTENDED information** (R33/R34 amended, D32): `Shift+i` shows the file's full metadata text (the model and the parameters beside the prompt — the winning source's value uncut; the dgl assignment lines without the `fn` bodies; the EXIF comment as-is) with an 80 % canvas height budget, and `Ctrl+Shift+C` copies it (`information copied`; the plain `Ctrl+C` stays the prompt-only copy) — hidden functionality, documented in the specification only; and the **pad-aware tile hit test** (a rev-1.13 fix, the owner's find with a few images in a fullscreen window): `grid_index_at` now subtracts the centring padding — a centred grid's clicks used to be computed from the canvas origin and landed on the wrong tiles or on nothing. Also fixed en route: the release handler's arity (`released` carries `gesture, n_presses, x, y` — the TypeError the owner caught in the terminal; it had silently disabled the release-driven leave, the 300 ms fallback covering every click). The real-input stress harness (XTEST under Xvfb) now exercises Shift+i too: a full stderr scan is clean. 533 headless tests. |
+| 1.14 | **Matrix navigation (new R45–R51 + new §5.16; §1, §2, §4.4, §5.9, §6.2, §9, §10, §11, §12.2/§12.3 amended; new §12.12; D33–D37 — *draft, not yet implemented*):** the spec owner's request: a `rigen` run over several models with a `vary`-expanded prompt list fills one flat directory with a **prompt × model grid** of images; the flat `Left`/`Right` walk loses that structure — riview should navigate "same prompt but next model" and "same model but next prompt" across the images of the rigen session(s). **The matrix** is derived entirely from the images' own embedded metadata — the prompt per the R33 sources (§5.10), the model from the same chunk family (the `Model:` assignment of the A1111-style parameter line, else the `dgl` `model_path` basename — verified against the owner's real images: all ten benchmark images yielded both keys; the lemonade backend is the same sd-server forwarding images, owner-confirmed) — **no rigen change, no `--fmt` requirement, nothing parsed from filenames, nothing written**. **Membership** = the whole directory's settled candidates with both coordinates extractable (the owner: "I think we would do directory, although one directory may hold images from several `rigen` sessions"); sessions are NOT identified — identical `(prompt, model)` pairs **merge into one cell** (mtime-ordered, so a session's batch stays contiguous); uneven cells (partially overlapping prompts/models, differing `--count`s, failed generations, deletions) are covered by the two structural rules: index-preserving movement with clamping, and hole-skipping. **Axes** are first-appearance order — the fed prompt order and the `--model` list order, independent of which backend loops prompts-first (direct sd-server) or models-first (lemond). **Keys**: `Ctrl+←/→` and `m`/`M` = previous/next **model** (same prompt), `Ctrl+↓/↑` = next/previous **prompt** (same model), `b`/`B` = next/previous **batch image** (the clamped within-cell step — the owner's addition) — clamped at the edges like `Left`/`Right` (the owner: "clamp at end, like `right`/`left` now do already"), **holes skipped**, **no wrap**. **Movement keeps the within-cell index** (clamped to the target cell's size) — "keep batch position" means the index into the cell's mtime list; no batch or session identification is needed (the implementer's answer to the owner's "how do you know which images belong to the same batch? Or session?"); within a cell, the owner added a dedicated key after the implementer's "no new key" answer: `b`/`B` walks the cell's images (clamped, never leaving the cell) while the plain `Left`/`Right` walk keeps crossing cell boundaries. **Background indexing**: the extraction runs on **idle-priority slices** (25 files each) after the first image is displayed — never blocking startup, never blocking a keypress (the owner's question: "When would `riview` scan all the files? At startup? At first press of `m`? In the background while the user already sees the first image?"); results are cached per file version `(path, mtime_ns, size)` — rescans only ever extract new or changed versions, so the matrix stays current during a live generation; ~1 MiB retained for 5,000 files, no LRU (the owner: "memory is not an issue, but I/O time"); extraction is bounded to the first 64 KiB (both backends write the text chunks at the file head, before the pixel data — verified offsets 33/2787 in a 1.87 MB image). **The indexing line** `indexing n/N` (bottom-right corner) shows while the pass runs — its purpose is that the user can decide whether to press `m` knowing the state (the owner) — and disappears only when the matrix completes; it never carries queue state (the owner rejected the `— jump queued` marker: "very technical, but not what the user needs to know or do"). **The queued jump**: a matrix keypress while indexing queues the move and shows a **persistent `please wait, indexing in progress` overlay** in the standard R30 position (the owner's wording and ruling — it stays until the jump fires or the queue is cancelled; a cancellation removes ONLY the overlay, the indexing line stays because background indexing continues) (the owner: "I would make the press always jump. If you press while indexing is happening, the jump just waits until indexing is complete, then jumps. You don't have to press the key again."); **every keypress or pointer interaction is cancel-then-perform** (the owner: "any keypress or mouse interaction with a pending jump cancels the jump. Clearly the user is not waiting and they want to do something else. I think that's the simplest way to keep this clear and defined."; refined: "Yes 'any keypress' means *cancel-the-pending-jump-then-perform-the-new-action*... mashing `m` multiple times just jumps once when the cache has been built"; mouse clicks count as interaction, pointer motion does not; bare `Esc` — otherwise inert in the plain single-image view — is the explicit cancel); passive display drift (new files arriving, live mode following the newest) keeps the queue. Feedback: the coordinate overlay `model 3/10 · prompt 2/21`; axis-end no-ops are SILENT — "We do not need `no further`.. messages, because we also do not display anything when navigating with `left`/`right` and reach the start of end of the list. It's just a no-op." (the owner) — and a non-member display answers `no other models/prompts` (the owner is "trying to avoid introducing the term 'matrix' to the user"). Grid view: the matrix keys are no-ops; the R42 menus gain nothing (the standing no-navigation-items rule); the §5.9 help list gains the two matrix lines (19 lines). §11 cases 73–78 new. Decisions D33 (concept & keys), D34 (index-preserving movement, clamp, no wrap), D35 (directory membership, sessions merge), D36 (background indexing, the line, the queue), D37 (extraction bound, cache, no LRU), D38 (the user-facing wording). Behaviour change: rev 1.14 ↔ `riview` 1.14.0. **Implemented as `riview` 1.14.0** (579 headless tests + a real-GUI Xvfb smoke — launch, decode, SIGTERM exit 0, full stderr scan clean): implementation notes — (1) the indexing state machine is a PURE class (`MatrixState`, §12.12 — cache/pending/ready/queue, no GTK), wired to one plain `GLib.idle_add(self._matrix_slice)` source: the binding's default idle priority IS `PRIORITY_DEFAULT_IDLE`, and the (priority, function) two-arg form RAISES on this PyGObject (the §13.2 convention family); the headless tests drive the slices directly (the fake-window harness gained the `_mstate`/`_matrix_line` seams and `_feedback_sticky`); (2) the within-cell index is STATELESS — derived from the displayed image's position in its cell at move time, so `b`/`B` and the axis keys can never desync; (3) `extract_cell` shares §12.11's parsers (one code path, two read bounds) and searches the `Model:` assignment ONLY in the parameter section (after the first PROMPT_META_LEADS line) so a prompt containing the literal text `Model:` cannot answer (the case-73 test); extraction is silent on every failure (a foreign file is a normal case — no stderr, contrast R15); (4) the FEED is the settled MAIN candidates (`on_rescan`'s `settled_main`, §6.2) — previews excluded (R38), a rescan prunes + enqueues, and the steady-state live tick enqueues nothing; (5) the please-wait overlay is the R30 label in a new STICKY mode (`_show_feedback(..., sticky=True)` — no hide timer; the cancel-then-perform rule guarantees the slot is free before any contending feedback shows); (6) the matrix keys match before the plain-arrow handlers (a Ctrl+Left must not step the flat list — the pre-gate chord pattern of Ctrl+C/Ctrl+Z, the `_CHORD_MODS` set) and the R50 cancel hook sits at the very TOP of `_on_key` plus the pointer press/scroll handlers (motion untouched); (7) **two fixes en route**: the owner's grid-leave header bug (a leave whose pinned image is already on canvas fires no `_on_load_ok` — the grid header's selection-sourced title and directory-laden subtitle lingered until the next move; `_grid_leave` now re-asserts the displayed image's single-view header, case TestMatrixHeaderLeave), and a LATENT `_png_text_chunks` infinite loop the matrix tests exposed: the degenerate-iTXt `continue` skipped the chunk-walker's offset advance, so any malformed iTXt chunk (no flag/method bytes after the key) looped the parser forever — and extraction runs in main-thread idle callbacks, so the hang would have frozen the GUI; the walker now advances before skipping (§12.11), regression-tested with `extract_prompt` too. |
 
 ---
 
@@ -137,6 +141,14 @@ and every start shows a five-second `press h for help` hint unless `--no-startup
 suppresses it (R44). In grid view `t` now shows the **selected** image (like
 `Enter`) and only `Esc` reverts to the image shown before entering.
 
+**Rev 1.14 (draft) adds matrix navigation** (R45–R51, §5.16): a `rigen` run over
+several models with a `vary`-expanded prompt list fills one flat directory with
+a **prompt × model grid** of images; riview derives that grid from the images'
+own embedded metadata (prompt + model per file — nothing else is needed) and
+navigates it: `Ctrl+Right`/`m` to the next model of the same prompt,
+`Ctrl+Down` to the next prompt of the same model, with the reverse directions —
+built quietly in the background and usable while a generation is still running.
+
 Design goals, in order:
 
 1. **Reactive** — the newest settled image is shown within one settle window of the file
@@ -192,6 +204,11 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | **right-click menu** | The canvas context menu (R42, §5.15): right-click opens a menu of the available functions, each entry with its key hint, dispatched through the exact key path; items whose action would be a no-op are hidden. A command menu — items act on the current state/selection; in grid view a right-click on a tile first selects that tile. |
 | **tile** | One thumbnail cell of the grid view: the image decoded at the current tile size (64/128/192/256/384/512 logical px on the longer side — the rev-1.13 addendum added the 384/512 rungs for HiDPI displays, where a 512-px texture maps 1:1 to the physical pixels of a 256-logical cell at scale factor 2; `z`/`Shift+Z`/Ctrl+wheel rotate; default 128), aspect-preserved inside the cell (cell = tile + 8 px gap). The tiles are the settled candidates in navigation order — oldest at the top left, newest at the end (§5.14). |
 | **grid selection** | The tile the cursor keys point at in grid view: one per grid (not a multi-select), clamped at both ends, re-anchored on rescan (new tiles join at the newest end, deletions drop out, the selection follows its image). `t`/`Enter` display it — the way a leave shows a different image than the entry pin (§5.14, rev 1.13); the grid menu's `show this image` acts on it (§5.15). Indicated by a 4 px pale-yellow (`#ffffb5`) outline on the selected cell (§5.14). |
+| **matrix** | The prompt × model grid (R45, §5.16) riview derives for the target directory: every settled candidate whose embedded metadata yields BOTH a prompt and a model becomes a member; members group into **cells** `(prompt, model)`; the prompt axis and the model axis are each ordered by first appearance (chronological). Derived in the background (R48), held for the directory context's lifetime (§12.12). |
+| **cell (matrix)** | One `(prompt, model)` pair of the matrix (§5.16): all of the directory's member images with that prompt and that model — one session's `--count` batch, the union of several sessions' images, or nothing (a **hole** — a coordinate position with no image: a failed generation, a deleted image, a session combination that never produced the pair). A cell's images are ordered by mtime; a matrix move keeps the within-cell index, clamped. |
+| **batch** | The images of one cell (§5.16) — the within-cell list that matrix moves preserve a position into and that `b`/`B` walks (clamped, never leaving the cell): one session's `--count` run in the pure case, several sessions' merged images in a mixed cell. |
+| **indexing line** | The persistent overlay line (R49) reporting background matrix extraction: `indexing 412/5000`, bottom-right corner, throttled to ~4 Hz; purely about the indexing — it never carries queue state and disappears only when the matrix completes (a queue cancellation leaves it running). |
+| **queued jump** | A matrix move registered while the matrix is still indexing (R50): applied automatically when the matrix completes, resolved against the image displayed at that moment; cancelled by any keypress or pointer interaction (cancel-then-perform — the interaction still happens); pointer motion does not cancel. Signalled by the persistent `please wait, indexing in progress` overlay (R30 position), which a cancellation removes — the indexing line is unaffected. |
 
 ---
 
@@ -243,6 +260,13 @@ renderer. The sole exception since rev 1.10 is the delete feature (R36/R37): the
 | R42 | **Right-click menus (rev 1.13):** a **right-click** (single press, button 3) on the canvas — the image/letterbox in the single-image view, anywhere on the grid surface in grid view; the header bar excluded; windowed and `--fullscreen` (R16) alike; every windowed state — opens a **command menu** of the available functions (§5.15): every entry is an existing §4.4 function shown with its **key hint** and dispatched through the **exact key path** (the same semantics, the same R30 overlays, the same mode rules); items whose action would currently be a **no-op are hidden**; **no navigation items**. In grid view a right-click **on a tile first selects that tile** (the outline moves — the same selection-change path as the keys); a right-click **off any tile leaves the selection** where it is. (§5.15) |
 | R43 | **Ctrl+wheel tile zoom (rev 1.13):** with Ctrl held, the wheel in **grid view** steps the tile size **up/down the D25 ladder** (64/128/192/256/384/512 px; wheel up = larger tiles), **clamped** at the ladder's ends (no wrap); `z`/`Shift+Z` keep their wrapping rotation unchanged. The re-layout re-derives the geometry and **re-ensures the selection's window instantly** (the existing geometry-change rule — no animation). Bare wheel scrolling is unaffected. Grid-only: no effect in the single-image view. (§5.14) |
 | R44 | **Startup hint (rev 1.13):** on every GUI start — the idle state (R22) included — after the window maps, a **5 s overlay `press h for help`** shows in the R30 position (the R30 visual family, the startup exception R30 now names; the **5 s lifetime is the rev-1.13 addendum** — `HINT_MS`, replacing the original 1 s: the hint is discoverability, not a keypress confirmation, and deserves the longer dwell; the R30 keypress messages keep their 1 s, and a keypress replacing the hint restarts at the standard 1 s); it is purely cosmetic and disappears after 5 s (an early keypress's R30 overlay replaces it in the slot, the last-wins rule). The flag **`--no-startup-hint`** suppresses it. `--print` (R12) never shows it (no window). |
+| R45 | **Matrix membership & coordinates (rev 1.14):** the target directory's **matrix** (§5.16) covers every settled MAIN candidate whose embedded metadata yields BOTH a **prompt** and a **model** (the preview files excluded, R38 — a transient in-flight buffer must not pollute the cells; the matrix feeds the settled main candidates, §6.2) — the prompt per the R33 sources (§5.10: the `parameters`/`prompt`/`Prompt`/`Comment` chunk's prompt part, else the `dgl` `prompt = "…"` assignment), the model from the SAME chunk family: the `Model:` assignment of the A1111-style parameter line (the verified stable-diffusion.cpp convention — `Model: <model file name>` after the prompt line), else the `dgl` var block's `model_path = "…"` (its basename), else the image is **not a member** — the same class as a file with no prompt: foreign images, screenshots, thumbnails simply stay outside the matrix (no error, no guesswork). Extraction reads at most the first **64 KiB** of the file (`MATRIX_READ_BOUND`) — both backends (the direct sd-server and the lemond-forwarded one, the owner-confirmed identity: "it literally just runs sd-server and forwards the produced images") write the text chunks at the file head, before the pixel data (verified: offsets 33/2787 in a 1.87 MB image) — a candidate whose metadata lies beyond the bound is treated as metadata-less (in practice unreachable; the info overlay keeps its own 8 MiB bound, §5.10). Filenames are NOT parsed (`--fmt` shapes are irrelevant); nothing is written. The model string is the model FILE name, not rigen's friendly model id — irrelevant for grouping (consistent per model within a run) and never displayed (the coordinate overlay shows positions, R51). |
+| R46 | **Matrix structure & order (rev 1.14):** a **cell** is the set of member images sharing one `(prompt, model)` pair — one session's `--count` batch, or the union of several sessions' images (the owner: one directory may hold several rigen sessions; identical pairs merge — **no session identity is tracked**, §10). Within a cell the images are ordered by **mtime** (the scan's `mtime_ns`, §5.1) — within one session that IS the batch order. The **prompt axis** and the **model axis** are each ordered by **first appearance** in the directory's chronology: the order the prompts were fed and the order the models were listed — independent of which backend loops prompts-first (direct sd-server) or models-first (lemond); a later session's new prompt or model appends to its axis. A cell with no member (a failed generation, a deleted image, a session combination that never produced that pair) is a **hole**: a coordinate position that exists in the system but has nothing to show. Uneven cells (differing `--count`s, partially overlapping model/prompt lists across sessions) are the normal case and are fully covered by the movement rules (R47). |
+| R47 | **Matrix keys & movement (rev 1.14):** in the single-image views (live / manual / cycle — NOT grid view, where they are no-ops, §4.4), the matrix keys are: `Ctrl+Right` and `m` = **next model, same prompt**; `Ctrl+Left` and `M` = **previous model, same prompt**; `Ctrl+Down` = **next prompt, same model**; `Ctrl+Up` = **previous prompt, same model**; `b`/`B` = **next/previous batch image** — the within-cell step (the next/previous entry of the SAME cell, the within-cell index ±1, clamped at the cell's edges: a silent no-op there — the `Left`/`Right` convention — and no overlay: the visible change is the feedback, the grid-keys/v pattern; the owner's addition: "`b`/`B` as in movement between *batches* (similar to `m`/`M`)"; the within-cell index is derived from the displayed image's position at move time — stateless). (Shift tolerated on all of them — the R18 convention.) From the displayed image's cell the move lands on the **neighbouring EXISTING cell** in that direction — **holes are skipped** (any number of empty coordinate positions) — **keeping the within-cell index** (the position in the cell's mtime list), **clamped** to the target cell's size — the same clamp discipline as `Left`/`Right` (the owner: "clamp at end, like `right`/`left` now do already"); an index beyond the target cell's last image shows that last image. At the axis end (no further existing cell that way) the key is a **silent no-op** — nothing is displayed, the `Left`/`Right` convention (R51) — and **no wrap-around**. A move is an ordinary display change: the target displays through the ordinary dual-buffer load (§5.4) and manual mode pins it; from cycle mode the key **exits cycle mode first** (the R27 pattern); from the waiting / idle / image-gone states (no displayed cell) it is a no-op. **The three movements are complementary**: the matrix axis keys move BETWEEN cells (holes skipped, index kept), `b`/`B` moves WITHIN the cell (clamped, never leaving it), and the plain `Left`/`Right` walk moves THROUGH the cells — it crosses their boundaries freely (a cell's images are contiguous runs of the flat navigation list, one run per contributing session). (The implementer's first within-cell answer was "no new key — `Left`/`Right` serves it"; the owner countered with `b`/`B` — D38.) |
+| R48 | **Background indexing (rev 1.14):** the matrix is derived **in the background while the user already sees the first image** (the owner's ruling — not at startup-blocking, not at first press): an **idle-priority pass** (GLib idle, below paint/input, §12.12) starts when the directory context opens and processes **`MATRIX_IDLE_SLICE` = 25 files per idle slice**, extracting each candidate's coordinates under the R45 bound; freshly written files are page-cache-warm and cost ~nothing. The pass is **incremental and self-healing**: results are cached per **file version** `(path, mtime_ns, size)` (the §2 triple), so a rescan only ever extracts genuinely new or changed versions (the live poll tick costs ~nothing, and images arriving mid-generation join the matrix as they land), vanished files drop out, a changed mtime re-extracts. Budget: ~320 MB of bounded head reads for 5,000 files cold (NVMe < 1 s; warm < 100 ms) and **~1 MiB retained** — interned text references and small integers, orders below the grid's decoded-tile cache: **no LRU, no eviction** (D37). |
+| R49 | **The indexing line (rev 1.14):** while a background indexing pass runs, a **persistent overlay line** in the R30 visual family shows in the **bottom-right corner** (its own spot — the PiP is top-right; transient 1 s R30 feedback cannot collide with it, since under the R50 rule any key that would raise one has already cancelled the queue and removed the `please wait` overlay): **`indexing 412/5000`** — files extracted so far over the current candidate count (new arrivals grow the denominator honestly). Updates are throttled to ~4 Hz (`MATRIX_INDICATE_MS` = 250 ms). The line is **purely about the indexing**: it appears when the pass starts, persists through pre-queue browsing AND through queue cancellations (the owner: "Cancel only removes the `please wait` message, the index line stays (because background indexing still continues)"), and disappears **only when the matrix completes**. It never carries queue state (the owner rejected the `— jump queued` marker as too technical — D38). No visibility threshold: a small or warm directory completes within the first slice or two and the line never becomes visible. |
+| R50 | **The queued jump (rev 1.14):** a matrix keypress while the matrix is still indexing **queues** the move and pops up a **persistent overlay in the standard R30 position** — **`please wait, indexing in progress`** (the owner's wording; NOT a 1 s message — it stays on screen) — instead of acting. The overlay remains until either the **jump happens** (the pass completes → the queued move is applied automatically, resolved against the image displayed at that moment, and the overlay is replaced by the ordinary R51 coordinate feedback) or the queue is **cancelled** — whereupon ONLY the `please wait` overlay is removed; the indexing line stays (background indexing continues, R49). **Cancellation — the owner's uniform rule: every keypress or pointer interaction is CANCEL-THEN-PERFORM.** With a queued jump, ANY keypress or pointer interaction first cancels the queue (the `please wait` overlay disappears — the whole of the cancel feedback) and then performs its own action as usual (including its own R30 feedback, if any — the slot is free again); a matrix keypress therefore re-queues (the overlay re-appears unchanged — latest-wins: `m` then `M` queues previous-model; mashing `m` yields exactly one jump at completion), and every other key — `Left`/`Right`/`Home`/`End`/`n`/`p`/`c`/`space`/`Delete`/`Ctrl+Z`/`i`/`v`/`t`/`f`/`h`/`q`/`Up`/`Down`/`Esc` — cancels and acts. Pointer **clicks and scroll events** cancel; **pointer motion does not** (hovering is not interacting). Bare `Esc` in the plain single-image view — otherwise inert there (§4.4, code-verified) — is thus the explicit cancel key. **Passive events do NOT cancel**: new files arriving and the display following the newest in live mode, the R28 clock, rescan-driven updates — the live-watching flow (queue "next model", keep watching previews land, the jump fires from wherever the display has drifted) depends on this. The queued move is a **relative step** (axis + direction), never a target — targets do not exist before the matrix does; if at completion the current image has no cell or the axis has no neighbour that way, the queued move resolves to a **silent** no-op (R51) — the overlay simply disappears. GTK serializes key events and idle callbacks: cancel-vs-completion has no race — either order terminates cleanly (jump-then-`Esc`: the jump fired, the overlay showed the coordinates, `Esc` is inert; `Esc`-then-completion: nothing queued, the completion just dismisses the line). |
+| R51 | **Matrix feedback & discoverability (rev 1.14):** every effective **axis** move — and every landed queued jump — shows the ordinary 1 s R30-family overlay with the **matrix coordinates**: **`model 3/10 · prompt 2/21`** (the cell's 1-based position on both axes, display order) — doubling as the "where am I" readout. The **`b`/`B` within-cell steps show NO overlay** — the visible change (the image swapping) is the feedback, the grid-keys/`v` pattern; the coordinates would be unchanged anyway. **Axis-end no-ops are SILENT** — nothing is displayed, exactly as `Left`/`Right` show nothing at the navigation list's ends (the owner's ruling); a `b`/`B` at a cell's edge is silent the same way. When the displayed image is **not a member** (or the directory offers no matrix at all), the move answers with the 1 s overlay **`no other models/prompts`** — the owner's wording, deliberately avoiding the term "matrix" in the user interface (the coordinate overlay, the `please wait` overlay, the indexing line and the help lines never use it either). The §5.9 help list carries the three matrix lines (20 lines total); the keys are **deliberately absent from the right-click menus** (R42's standing no-navigation-items rule) and are NOT hidden functionality (unlike R34/R32-addenda): navigation belongs in the help. |
 
 ### 3.1 Non-functional
 
@@ -346,7 +370,10 @@ it may be a `file://` URI (the desktop entry's `%U`, R20).
 ### 4.4 Keyboard shortcuts (R18)
 
 With the window focused, in windowed and full-screen mode alike (bare keys; Shift is
-tolerated, so `Q`/`F` work too; any other modifier leaves the key unhandled; a
+tolerated, so `Q`/`F` work too; any other modifier leaves the key unhandled — the
+chord families `Ctrl+C`/`Ctrl+Z` (R34/R37) and the matrix chords
+`Ctrl+←`/`→`/`↑`/`↓` (R47, rev 1.14; Shift additionally tolerated on those)
+excepted; a
 file target (R21) starts in manual mode pinned to the target file — this full
 table applies from there):
 
@@ -360,7 +387,8 @@ keys act as follows: `q`/`f`/`h`/`?`/`v` work as usual (`v` toggles the
 session grid preview status, rev 1.13); `Left`/`Right`/`Home`/
 `End`/`Up`/`Down`/`Enter` are re-purposed by the grid (§5.14); `n`/`c`/`space`/
 `p`/`i`/`r`/`Delete`/`Ctrl+Z` are **no-ops** (the single-image keys do not
-act on tiles); `Ctrl+C` has nothing to copy (the pinned image is not
+act on tiles); the matrix keys `m`/`M`/`b`/`B`/`Ctrl+←`/`→`/`↑`/`↓` are **no-ops**
+too (the matrix is a single-image-view feature, R47); `Ctrl+C` has nothing to copy (the pinned image is not
 displayed) — a silent no-op (R34). Mouse: a single click on a tile selects and
 opens it, the wheel scrolls the view freely (§5.14); the R19 double-click
 toggle is suspended while the grid shows (§4.5). The
@@ -399,6 +427,10 @@ changes immediately and the cycle clock restarts, R36); only a **failed** delete
 | `t` | **Toggle the thumbnail grid view** (R39, §5.14): entering pins the displayed image (from cycle mode it exits cycle mode first, R27) and shows the grid over the canvas; leaving with `t`/`Esc` restores the pinned image. `--grid` starts there (R40). The §5.14 grid key set governs while it shows; the single-image keys are no-ops (the grid-view note above). |
 | `Enter` | In **grid view**: display the **selected** image (ordinary load, manual pin) and leave the grid (R39, §5.14). Elsewhere: unbound (no effect). |
 | `z` / `Shift+Z` | In **grid view**: rotate the tile size — `z` ascending 64 → 128 → 192 → 256 → 384 → 512 px (the 384/512 rungs are the rev-1.13 addendum, D25), `Shift+Z` descending (wrapping); default 128, session-persistent, reset on relaunch (R39/D25, §5.14). Elsewhere: unbound (no effect). |
+| `m` / `M` | **Matrix (R47, rev 1.14):** next / previous **model**, same prompt — the letter form of `Ctrl+Right`/`Ctrl+Left`. An ordinary display change (dual-buffer load, manual pin); from cycle mode it exits cycle mode first (R27). No-op in grid view, in the waiting/idle/image-gone states, when the displayed image is not a matrix member (`no other models/prompts`, 1 s), and at the model axis's end (a **silent** no-op — the `Left`/`Right` convention, R51). While the matrix is indexing the `please wait, indexing in progress` overlay appears and the move is queued (R50). |
+| `b` / `B` | **Matrix (R47, rev 1.14):** next / previous **batch image** — the next/previous entry of the SAME cell (same model & prompt), the within-cell index ±1, clamped at the cell's edges (a silent no-op there — the `Left`/`Right` convention); no overlay (the visible change is the feedback). The within-cell walk the axis keys don't do. Same grid-view/state no-ops, cycle-exit and queue rules as the other matrix keys. |
+| `Ctrl+Right` / `Ctrl+Left` | **Matrix (R47, rev 1.14):** next / previous **model**, same prompt — the chord form of `m`/`M` (Shift additionally tolerated). Same movement, clamping, no-op and queue rules. |
+| `Ctrl+Down` / `Ctrl+Up` | **Matrix (R47, rev 1.14):** next / previous **prompt**, same model (Shift additionally tolerated). Same movement, clamping, no-op and queue rules; the axis end is a silent no-op (R51). |
 
 The **effective** keypresses `c`/`p`/`n`/`Up`/`Down`/`space` show a brief (1 s)
 on-canvas overlay message — `cycle on: {N}s` / `pause` / `newest live image` /
@@ -927,10 +959,13 @@ Keys
   i                show prompt information
   v                preview on/off
   t                thumbnail grid on/off
+  m / Ctrl+Right   next model, same prompt (M / Ctrl+Left: previous)
+  Ctrl+Down / Up   next / previous prompt, same model
+  b / B            next / previous batch image, same model & prompt
   q                quit
 ```
 
-The list has 17 lines; in grid view (R39) the **grid key list** (§5.14) is
+The list has 20 lines; in grid view (R39) the **grid key list** (§5.14) is
 shown instead — the R32 dismissal and exclusivity rules are identical.
 
 ### 5.10 Prompt information overlay (R33; rev 1.8)
@@ -1675,6 +1710,122 @@ delete/undo** (B1 — the §10 non-goal stands). **No keyboard-shortcuts item**
 in either menu (A5) — discoverability at startup comes from the R44 hint
 instead.
 
+### 5.16 Matrix navigation (R45–R51; rev 1.14 — draft)
+
+A `rigen` run over several models with a `vary`-expanded prompt list fills one flat
+directory with a **prompt × model grid** of images (the direct sd-server loops
+prompts-first, lemond models-first — the flat `Left`/`Right` walk loses the
+two-dimensional structure either way). Riview **derives the grid from the images'
+own embedded metadata** and navigates it with axis steps. No rigen change, no
+`--fmt` requirement, nothing parsed from filenames, nothing written.
+
+- **Membership & coordinates (R45):** a settled candidate is a **member** iff its
+  metadata yields both a prompt and a model:
+
+  | Source (first match wins, the §5.10 chunk order) | The prompt is | The model is |
+  |---|---|---|
+  | PNG `parameters` / `prompt` / `Prompt` / `Comment` chunk | the §5.10 prompt part (before the first `Steps:`-family line) | the `Model:` assignment of the parameter line (`Model: <model file name>` — the verified stable-diffusion.cpp convention) |
+  | else the `dgl` var block | the `prompt = "…"` assignment (§5.11 rule) | the basename of the `model_path = "…"` assignment |
+  | else (JPEG/WebP EXIF `UserComment` carries a prompt only, or nothing at all) | — | — → **not a member** |
+
+  The read is bounded to the first **64 KiB** (`MATRIX_READ_BOUND`): both backends write
+  the text chunks at the file head, before the pixel data (verified: offsets 33/2787 in a
+  1.87 MB image). The model string is the model FILE name, not rigen's friendly id —
+  consistent per model within a run, which is all grouping needs; it is never displayed
+  (the coordinate overlay shows positions, R51).
+- **Cells, axes, holes (R46):** a **cell** = one `(prompt, model)` pair; its images are
+  ordered by mtime (within one session that IS the batch order). The **prompt axis** and
+  the **model axis** are ordered by first appearance in the directory's chronology —
+  the fed prompt order and the `--model` list order, backend-loop independent. Sessions
+  are not identified: identical pairs merge into one cell. A cell with no members is a
+  **hole** (failed generation, deleted image, a pair some session never produced).
+- **Keys & movement (R47):** `Ctrl+←`/`→` and `m`/`M` = previous/next **model** (same
+  prompt); `Ctrl+↓`/`↑` = next/previous **prompt** (same model); `b`/`B` = next/previous
+  **batch image** — the within-cell step, clamped at the cell's edges, no overlay (the
+  visible change is the feedback). The axis moves land on the
+  neighbouring EXISTING cell (holes skipped), **keeps the within-cell index** (clamped to
+  the target cell's size — an overshooting index shows the target's last image), no wrap;
+  at an axis end: a SILENT no-op (the `Left`/`Right` convention). Ordinary
+  display change (dual-buffer, manual pin); cycle mode exits first (R27); grid view and
+  the waiting/idle/image-gone states: no-ops. The three movements are complementary:
+  axis keys BETWEEN cells, `b`/`B` WITHIN the cell (never leaving it), the plain
+  `Left`/`Right` walk THROUGH the cells (crossing their boundaries freely).
+- **Background indexing (R48):** an idle-priority pass extracts coordinates after the
+  first image is displayed (25 files per slice); cached per file version
+  `(path, mtime_ns, size)` — rescans only ever extract new/changed versions; the matrix
+  is current during a live generation. ~320 MB of bounded head reads for 5,000 files
+  cold; ~1 MiB retained; no LRU (§12.12).
+- **The indexing line (R49):** while the pass runs, a persistent **bottom-right-corner**
+  line `indexing 412/5000` (throttled to ~4 Hz; new arrivals grow the denominator
+  honestly); purely about the indexing — it never carries queue state and disappears
+  only when the matrix completes (a queue cancellation leaves it running). A small/warm
+  directory never shows it.
+- **The queued jump (R50):** a matrix keypress while indexing queues the move and shows
+  the **persistent `please wait, indexing in progress` overlay** in the standard R30
+  position; at completion it applies automatically (the overlay becomes the coordinate
+  feedback), resolved against the image displayed at that moment. **Every keypress or
+  pointer interaction is cancel-then-perform**: the queue dies first — only the
+  `please wait` overlay is removed, the indexing line stays — then the action performs;
+  a matrix keypress re-queues (latest-wins — mashing `m` yields exactly one jump);
+  pointer clicks and scroll events cancel, pointer motion does not; bare `Esc` is the
+  explicit cancel (it is otherwise inert in the plain single-image view); passive
+  display drift (new files arriving, live following) keeps the queue. A queued step that
+  resolves to nothing at completion is a silent no-op (the overlay just disappears). No
+  cancel-vs-completion race exists (GTK serializes key events and idles).
+- **Feedback (R51):** every effective move (and landed queue) shows the coordinate
+  overlay **`model 3/10 · prompt 2/21`** (1-based, display order); axis-end no-ops are
+  SILENT (the `Left`/`Right` convention); a non-member display answers
+  **`no other models/prompts`** — the user interface never says "matrix"; the §5.9 help
+  list carries the two matrix lines; the R42 menus gain nothing (no navigation items).
+
+**Worked examples** (the directory `m/`, default `--fmt` `{model}_{prompt}_{batch_idx}`):
+
+1. **One session, `--model krea zomg --count 3`, two prompts:** twelve images;
+   cell (fox, krea) = `[krea_0_0, krea_0_1, krea_0_2]`. On `krea_0_1` (index 1),
+   next model → `zomg_0_1` (index 1). The index IS the batch position.
+2. **Re-run into the same directory** (`--count 2`, a week later): cell (fox, krea) =
+   5 images, mtime-ordered `[s1#1, s1#2, s1#3, s2#1, s2#2]`; the index rule is
+   unchanged and deterministic — from index 4 a model step clamps to the other cell's
+   last image. "Batch position" degrades honestly to "position in the cell's
+   chronological list".
+3. **The benchmark directory** (ten single-prompt single-image runs, ten models):
+   a 1×10 matrix, one image per cell; `Ctrl+Down` is a silent no-op (the axis
+   end — the `Left`/`Right` convention).
+4. **Different prompts across sessions** (fox × {krea, zomg}, then cat × {krea, zomg}):
+   the axes union — a 2×2 matrix; disjoint-prompt sessions simply extend the prompt axis.
+
+**Movement pseudocode (indicative):**
+
+```python
+def matrix_build(cands, cache):
+    members = []
+    for path, mtime_ns, size in cands:            # the §5.1 scan list
+        key = (path, mtime_ns, size)
+        if key not in cache:
+            cache[key] = extract_cell(path)        # (prompt, model) | None — R45
+        if cache[key] is not None:
+            members.append((mtime_ns, path, *cache[key]))
+    members.sort()                                 # chronological
+    prompts, models, cells = [], [], {}
+    for mtime_ns, path, prompt, model in members:
+        if prompt not in prompts: prompts.append(prompt)   # first appearance
+        if model  not in models:  models.append(model)
+        cells.setdefault((prompt, model), []).append(path)
+    return prompts, models, cells
+
+def matrix_step(matrix, cell, axis, step, index):
+    prompts, models, cells = matrix
+    pi, mi = prompts.index(cell[0]), models.index(cell[1])
+    coords = range(pi + step, -1 if step < 0 else len(prompts), step) if axis == "prompt" \
+             else range(mi + step, -1 if step < 0 else len(models), step)
+    for i in coords:
+        target = (prompts[i], models[mi]) if axis == "prompt" else (prompts[pi], models[i])
+        if target in cells:                        # holes skipped
+            lst = cells[target]
+            return target, lst[min(index, len(lst) - 1)]   # keep index, clamp
+    return None                                    # axis end -> honest no-op
+```
+
 ## 6. Directory watching
 
 ### 6.1 Mechanisms (R2)
@@ -1703,7 +1854,10 @@ A rescan (always on the main thread) is: enumerate the directory (`os.scandir`) 
 entry → update observed state (§5.3) → pick the best settled candidate (§5.2) → issue a decode
 request if the display should change (§5.4). In preview mode (R38) the rescan additionally
 partitions out the preview files (§5.1) and issues a PiP decode request when the newest
-settled preview version changes (§5.13). For the expected workload (a few thousand files at
+settled preview version changes (§5.13). Since rev 1.14 the rescan also **feeds the
+matrix**: new or changed candidate versions are (re-)queued for background coordinate
+extraction and vanished versions are dropped from the cache (R48, §12.12) — the
+extraction itself runs on idle slices, never inside the rescan. For the expected workload (a few thousand files at
 most) this is a sub-millisecond operation and costs nothing on the main thread.
 
 The first rescan happens at startup, so pre-existing files are displayed without waiting for an
@@ -1803,6 +1957,14 @@ riview out --fit off       # pre-image 80 % window, no resize on load
 riview out            # then press t
 
 # Suppress the startup hint (R44).
+#   riview --no-startup-hint
+
+# Matrix navigation (rev 1.14): a rigen run over several models with a varied
+# prompt list (e.g. `rigen --direct-sd --model A B C -p "$(vary 'a {red|blue} fox')"`)
+# fills one directory with a prompt × model grid. In the viewer, Ctrl+Right/m
+# walk to the next model of the same prompt and Ctrl+Down to the next prompt of
+# the same model — the grid is derived from the images' own metadata and is
+# ready while the run is still going (the indexing line shows the progress).
 riview out --no-startup-hint
 
 # Start directly in grid view: the window opens at the size the newest image
@@ -1831,7 +1993,22 @@ riview --install-desktop
   the automatic slide show (R27): no jump to an arbitrary position, no reverse
   (older-end) cycling, no cycle-speed presets beyond ±1 s (R28), no mouse-based
   navigation — riview is a reload viewer with a step-back and a slide show,
-  not a browser.
+  not a browser. *(Amended rev 1.12 — the grid adds tile navigation (R39) — and
+  rev 1.14 — the matrix adds the structured movement families (R47): the two axis
+  steps and the within-cell batch step): both are structured
+  movement families, not arbitrary jumps; still no mouse navigation in the
+  single-image view.)*
+- **No session identification in the matrix** (R46, rev 1.14): rigen runs are not
+  distinguished — identical `(prompt, model)` pairs merge into one cell, mtime-ordered;
+  no run-id metadata, no filename parsing (the `{timestamp}`-in-fmt session refinement
+  is parked, §5.16). The user avoids concurrent runs as a matter of practice ("I
+  actually avoid simultaneous runs as the GPU load doesn't really like that"), so the
+  concurrent same-cell interleaving wrinkle is a documented limitation, not engineered
+  around.
+- **No matrix in grid view** (R47): the matrix keys are no-ops there; the grid's own
+  cursor model is unchanged.
+- **No visual matrix map** (no overview overlay showing the grid's cells) and **no
+  wrap-around** on the matrix axes (R47) — the edges clamp like `Left`/`Right`.
 - No delete beyond the single displayed image (R36): no multi-select, no delete of images
   that are not on screen.
 - No undo beyond the single in-memory slot (R37): one image, lost on quit — no persistent
@@ -2574,6 +2751,39 @@ authority, so these are manual/semi-automated):
     only when nothing appears; `preview off` only when nothing was shown);
     the grid menu carries `show preview`/`hide preview`; `--no-preview`
     keeps `v` a no-op.
+73. **Matrix build (rev 1.14, unit)** → synthetic PNGs with `parameters` tEXt and
+    iTXt chunks (prompt + a `Model:` line) and `dgl`-only variants: members extract
+    both coordinates; a metadata-less file is not a member (and stays cached as
+    `None` — never re-read); the axes follow first appearance; within-cell order is
+    mtime; identical `(prompt, model)` from two "sessions" merge into one cell of
+    three images; a 1×N benchmark-shape directory yields N cells.
+74. **Matrix movement (unit)** → index-preserving step (cells of 3/3: index 1 →
+    index 1), clamp (cells of 3/1: index 2 → index 0), hole-skipping (a missing
+    pair between two existing cells is passed over), the axis ends return `None`
+    (SILENT — the `Left`/`Right` convention), and a non-member display answers
+    `no other models/prompts`; the `b`/`B` batch step walks the cell's own list
+    (index ±1, clamped — never leaves the cell, no overlay) and is a silent no-op
+    at a one-image cell's edge.
+75. **Matrix keys (unit)** → `m`/`M`/`b`/`B`/`Ctrl+Left`/`Right`/`Up`/`Down` dispatch
+    with Shift tolerated; no-ops in grid view and in the waiting/idle/image-gone
+    states; from cycle mode the key exits cycle first (the R27 pattern); an effective
+    axis move shows `model 3/10 · prompt 2/21`, a `b`/`B` step shows no overlay.
+76. **Queued jump (unit, driven slices)** → a matrix keypress while indexing queues
+    and shows the persistent `please wait, indexing in progress` overlay; completion
+    applies the move and shows the coordinates (the overlay is replaced); `Left`, a
+    click and a scroll event cancel-then-perform (only the overlay is removed — the
+    indexing line stays); a second matrix key re-queues (latest-wins — `m` then `M`
+    queues previous-model; mashing `m` yields one jump); `Esc` cancels (inert
+    otherwise); pointer motion does not cancel; a passive new-file arrival keeps the
+    queue; a degenerate resolution is a silent no-op (the overlay disappears).
+77. **The indexing line (unit)** → appears when the pass starts, counts up
+    (`indexing n/N`, throttled), never carries queue state, disappears on completion
+    ONLY (a queue cancellation leaves it running); a directory whose pass completes
+    within the first slice never shows it.
+78. **Incremental extraction cache (unit)** → a rescan with new files extracts only
+    the new versions (cached `(path, mtime_ns, size)` hits are not re-read); a
+    vanished file is pruned; an mtime bump re-extracts; the axes and cells update
+    (a new model appends to the model axis).
 
 ---
 
@@ -2626,6 +2836,12 @@ persistence, and the `Ctrl+C` no-op in grid view).
 | D30 | **Ctrl+wheel tile zoom (rev 1.13, R43):** Ctrl+wheel in grid view steps the D25 tile ladder (wheel up = larger), clamped at 64/512 (no wrap); `z`/`Shift+Z` keep their wrapping rotation; the re-layout **centres the zoom anchor** (the rev-1.13 addendum: the pointer's tile at the burst's first notch, else the selection — latched across the burst, no timeout, ending at any other grid interaction; the selection untouched; `z` centres the selection). | Spec owner's B answer: "it would be better to make Ctrl+wheel zoom up/down the tile size, then we don't need that menu entry at all" — the wheel idiom beats a menu item for a repeated adjustment; clamping (not wrapping) because a wheel zoom bouncing 256→64 reads as a defect. **Rev-1.13 addendum (the owner):** "when I change zoom level, the grid shifts in a way that I lose track of where I was looking" — the owner proposed centring the selection, caught the whiplash flaw in the implementer's per-notch hover-select variant ("the pointer may be pointing to a different tile... a completely different image gets centered"), and approved the latched-burst anchor with the no-timeout ruling ("the user can take their time zooming in and out, even if several seconds pass"). |
 | D31 | **Startup hint (rev 1.13, R44):** every GUI start shows a `press h for help` overlay in the R30 position after the window maps (the one startup exception to R30's nothing-at-startup rule); `--no-startup-hint` suppresses it; `--print` never shows it. **Rev-1.13 addendum (the owner, post-implementation): the lifetime is 5 s** (`HINT_MS`) — "have the initial message stay for 5 seconds instead of 1s. Other messages stay at 1s timeout." | Spec owner's A5 answer: no keyboard-shortcuts menu item — "if the user uses the mouse, the discoverability is via menus. But what we can do is: on initial startup of riview, show a 1s overlay `press h for help`. Add a commandline option to suppress this message." |
 | D32 | **The extended information (rev 1.13 addendum, R33/R34 amended):** `Shift+i` shows the file's FULL metadata text in the info overlay — the winning source's value UNCUT (the A1111 `parameters` prompt + its parameter lines; the `dgl` var block's assignment lines without the `fn` bodies; the EXIF `UserComment` as-is) — with an **80 % canvas height** budget (the plain view keeps 50 %; the elision still applies), and `Ctrl+Shift+C` copies exactly that text (the R30 feedback `information copied`; the plain `Ctrl+C` stays the prompt-only copy). One overlay: `i` shows the plain view, and typing `i` while ANY state is visible CLOSES it (the owner's follow-up: extended → `i` → gone, not a step back down to plain); `Shift+i` shows the extended view, switches plain → extended in place, and toggles off from the extended view. Hidden functionality: not in the help overlay, not in the menus — "documented in the specification" only (the owner). The grid restores the overlay's MODE unchanged on leave. | The owner's request: "if the user presses `Shift+i` (so, uppercase `I` instead of just `i`), then the information overlay will not only show prompt but also model and parameters, and `Ctrl+Shift+C` will copy all that information." The harmonized format is the owner-approved "file's own metadata text, uncut" (the implementer's proposal — lossless, no invented schema; the data was already being read and cut away for the plain prompt). The dgl extended content excludes the `fn` bodies (the owner: "Yes, no `fn` block"); the feedback string `information copied` (the owner: "Good"); the secrets stay out of the menus (the owner: "Correct. It's hidden functionality only documented in the specification"); the extended overlay's 80 % height budget is the owner's add-on ("can we make the overlay larger, e.g. up to 80% canvas height? Elision still applies"). |
+| D33 | **The matrix concept & keys (rev 1.14, R45–R47):** the matrix is derived purely from the images' own metadata — prompt per the R33 sources, model from the `Model:` parameter line or the `dgl` `model_path` — because both backends embed it and the owner confirmed the lemonade identity ("it literally just runs sd-server and forwards the produced images. No need to test this; I've seen lemonade-generated images with prompt/model information"); the whole feature needs **no rigen change and no `--fmt` requirement** (the owner's `--fmt` habits vary: "I often run `rigen` with `--fmt '{timestamp:%Y%m%d%H%M%S}-{prompt_idx:04d}-{model_idx}-{image_idx}-{model}.{ext}'`, exactly to avoid overwriting files from previous runs"). The keys combine the implementer's spatial chord proposal with the owner's letter fallback: "I like the Ctrl+arrows suggestion, with one addition: make `m`/`M` also switch to next/prev model." The help-list inclusion (two §5.9 lines) is the implementer's default — navigation is not hidden functionality (R34's secrecy ruling was about the prompt-copy bonus) — flagged for the owner's review; the R42 menus stay navigation-free. | The owner's request: "in `riview` cycle through the images in prompt or in model order, or at least have one key to go to 'same prompt but next model' and another key to go to 'same model but next prompt' (both calculated across all the images from the same `rigen` session)." |
+| D34 | **Index-preserving movement, clamp, no wrap (rev 1.14, R46/R47):** a cell's images are an mtime-ordered list and "keep batch position" means keep the INDEX — the implementer's answer to the owner's "how do you know which images belong to the same batch? Or session?" is that **neither ever needs to be identified**: Q3 (within-cell behaviour) and Q4 (membership) have separate scopes, and the index rule is the only one that is session-free, deterministic, exactly right in the uniform case, and gracefully degraded in mixed cells (the owner: "I think your proposed rules work for pretty much all (or at least most) of the cases"). Clamp at the edges (the owner: "clamp at end, like `right`/`left` now do already") — no wrap; holes are skipped along the movement direction (the owner's own test case: "partially overlapping prompts, or partially overlapping models"). | The owner's Q3/Q4 confusion was resolved by example (the one-session batch; the re-run merged cell; the ten-run benchmark directory; the disjoint-prompt union) — the worked examples are normative in §5.16. |
+| D35 | **Directory membership, sessions merge (rev 1.14, R45/R46):** the matrix covers the whole directory (the owner: "I think we would do directory, although one directory may hold images from several `rigen` sessions, so that's also where cells with multiple images may result from") — no session clustering, no run-id metadata; identical `(prompt, model)` pairs merge mtime-ordered. The proven real-data case: the owner's benchmark directory held ten separate single-image runs of one prompt — ten different models — and formed a coherent 1×10 matrix, showing that even mixed-session directories aggregate usefully. | The owner's fmt keeps `{timestamp}` first precisely to avoid overwrites, so same-cell multi-session piles really do arise in their workflow; the timestamp-in-filename session refinement is parked (§10). The concurrent-run wrinkle is a documented limitation (the owner: "I actually avoid simultaneous runs as the GPU load doesn't really like that. It may have happened inadvertently, but not by plan. So not a normal use case."). |
+| D36 | **Background indexing, the indexing line, the queued jump (rev 1.14, R48–R50):** the owner asked "When would `riview` scan all the files? At startup? At first press of `m`? In the background while the user already sees the first image?" — the answer is **idle-priority priming after the first image** (never blocking startup, never blocking a keypress), because the owner values I/O time over memory ("memory is not an issue, but I/O time") and the pass must be visible: "I would like the user to understand that the background cache priming is happening, so they can choose whether they press that `m` key, knowing they may induce a short wait" — hence the indexing line. The press contract started as press-while-indexing-blocks-on-budget, became honest-wait, and landed on the owner's **always-jump**: "I would make the press always jump. If you press while indexing is happening, the jump just waits until indexing is complete, then jumps. You don't have to press the key again." The cancellation is the owner's uniform rule: "any keypress or mouse interaction with a pending jump cancels the jump. Clearly the user is not waiting and they want to do something else. I think that's the simplest way to keep this clear and defined." — refined to cancel-then-PERFORM ("Yes 'any keypress' means *cancel-the-pending-jump-then-perform-the-new-action*. So: `m` `m` ... The net result is that mashing `m` multiple times just jumps once when the cache has been built."), with clicks as interaction ("Mouse clicks are an interaction.") and the cancel feedback being the line's disappearance ("The feedback for cancel is that the `indexing... 412/5000` toast message will disappear."). The Esc cancel ("Same if they press `Esc` with a pending jump. The jump is cancelled. `Esc` doesn't do anything else in single image view anyway, so no adverse side-effects if just before they hit `Esc` the jump actually completes.") rests on the code-verified inertness of bare Esc in the plain single-image view (§4.4). **Amended pre-implementation (D38)**: the queue is signalled by the persistent `please wait, indexing in progress` overlay — the line never carries queue state; axis-end no-ops are silent; non-members answer `no other models/prompts`. | The passive-drift carve-out (new files arriving keep the queue) is the implementer's reading of "the user navigated anywhere else" — arriving files are not navigation — and is what makes the live-generation flow work; flagged for the owner's review. |
+| D37 | **Extraction bound, version cache, no LRU (rev 1.14, R45/R48):** the matrix extraction reads at most 64 KiB per file (`MATRIX_READ_BOUND`) — the text chunks sit at the file head by construction of both backends (verified offsets 33/2787 in a 1.87 MB image); the info overlay keeps its own 8 MiB bound (§5.10) — the theoretical divergence (metadata beyond 64 KiB → not a member) is stated in R45 and judged unreachable; flagged as an implementer default. Results are cached per file version `(path, mtime_ns, size)` — the §2 triple the scan already produces — so rescans extract only new/changed versions and the live poll tick is free. No LRU: ~1 MiB retained for 5,000 files (interned texts + small ints) against the grid's 64 MiB decoded-tile budget — the owner's framing ("memory is not an issue, but I/O time") settled the cache policy. The idle-slice size (25) and the ~4 Hz indicator throttle are implementer defaults, tunable constants (§12.3). | The owner's final check: "What do we expect for the cell data? Assume a few thousand files in a directory." — answered with the ~1 MiB estimate and the no-eviction ruling. |
+| D38 | **The user-facing wording (rev 1.14 pre-implementation addendum, R49/R50/R51 amended):** the owner reviewed the draft and stripped the technical vocabulary from the user interface. (1) The queue's signal is NOT a line-marker: "I don't like the 'jump queued' part. That's very technical, but not what the user needs to know or do. Let's say we have the indexing line down in the bottom right corner, and it is indexing. User presses `m` (or any other matrix navigation key). We should pop-up a new overlay (same position as all our 1s overlays) with text `please wait, indexing in progress`. This will stay on screen until either the jump happens (because indexing is complete) or another action cancels the pending jump. Cancel only removes the `please wait` message, the index line stays (because background indexing still continues)." — the line and the overlay now have separate jobs (progress vs pending move), which also removes the earlier asymmetry where a cancellation hid the still-running indexing. (2) The no-op feedback: "We do not need `no further`.. messages, because we also do not display anything when navigating with `left`/`right` and reach the start of end of the list. It's just a no-op. Instead of `no matrix here` the message should be `no other models/prompts`." — axis ends silent (the `Left`/`Right` convention), non-members answered. (3) The term itself stays out of the user interface: "(I'm trying to avoid introducing the term 'matrix' to the user.)" — the user-visible strings are `indexing n/N`, `please wait, indexing in progress`, `model 3/10 · prompt 2/21`, `no other models/prompts`; "matrix" appears only in this specification. | The owner's within-cell question ("within the matrix I can now move along models and along prompts. How do I move along all the entries within a cell (eg. along batches)?") got the implementer's first answer ("no new key — the plain `Left`/`Right` walk moves THROUGH the cells, since a cell's images are contiguous runs of the flat navigation list") and then the owner's counter-proposal, adopted: "I am exactly wondering whether a clamped-within-cell movement could be useful. `b`/`B` as in movement between *batches* (similar to `m`/`M`)." — R47 gains the third movement family: `b`/`B` walks the cell's own list, clamped, never leaving the cell, no overlay (the coordinates would be unchanged); `Left`/`Right` keep crossing cell boundaries; the three movements (BETWEEN / WITHIN / THROUGH) are complementary. |
 
 ### 12.2 Deliverables
 
@@ -2638,7 +2854,8 @@ rigen/
                               # fit geometry (fake clocks), trash naming, preview
                               # partition + PiP target, grid geometry/movement/
                               # re-anchor/click hit test (R39), --print mode,
-                              # CLI validation, desktop install, launch context
+                              # CLI validation, desktop install, launch context,
+                              # matrix build/move/queue/indexing line (R45–R51)
                               # (no display required)
 ```
 
@@ -2676,7 +2893,12 @@ and runs the app).
    `HINT_TEXT="press h for help"` / `HINT_MS=5000` (the R44 startup hint —
    shown once per GUI start for **5 s** (the rev-1.13 addendum; the R30
    keypress messages keep `FEEDBACK_MS` = 1 s), `--no-startup-hint`
-   suppresses)); desktop strings
+   suppresses), `MATRIX_READ_BOUND = 64 * 1024` (the R45 matrix extraction
+   bound — both backends write the text chunks at the file head, before the
+   pixel data; verified offsets 33/2787 in a 1.87 MB image) /
+   `MATRIX_IDLE_SLICE = 25` (files per idle slice, R48) /
+   `MATRIX_INDICATE_MS = 250` (the indexing line's update throttle, R49);
+   desktop strings
    (`APP_ID`, `ICON_SVG`, `DESKTOP_MIMETYPES`, `IDLE_TEXT`, `WAITING_TEXT`,
    `IMAGE_GONE_TEXT`).
 2. **Data** — `Observed` (per-path: `mtime_ns, size, last_change_mono`); `Snapshot`
@@ -2700,6 +2922,16 @@ and runs the app).
    `trash_dest(existing_names, name) -> str` (§5.12 the collision-free destination name
    inside `.trash` — `name` when free, else the first free `name.1.ext`, `name.2.ext`, …;
    the same helper serves the way back from `.trash`);
+   `extract_cell(path) -> (prompt, model) | None` (§5.16 R45: the matrix coordinates —
+   the prompt per §5.10, the model from the `Model:` parameter line or the `dgl`
+   `model_path` basename; bounded to `MATRIX_READ_BOUND`; `None` = not a member);
+   `matrix_build(cands, cache) -> (prompts, models, cells)` (§5.16 R46: the first-
+   appearance axes and the mtime-ordered cells from the cached extractions);
+   `matrix_step(matrix, cell, axis, step, index) -> (cell, path) | None` (§5.16 R47:
+   the neighbouring existing cell in the direction, holes skipped, the within-cell
+   index kept and clamped; `axis` ∈ `model`/`prompt`/`batch` — `batch` stays within
+   the cell and only steps the index, clamped at the cell's edges; `None` = axis or
+   cell edge);
    `delete_target(ordered, deleted_entry) -> path|None` (§5.12 the post-delete display
    target: the first candidate strictly newer than the deleted entry, else the first
    (newest) entry; `None` = clear the pin → waiting state);
@@ -3800,7 +4032,69 @@ new-format files both chunks are present and carry the same prompt;
 The source set in §5.10 remains the **change point** as other generators
 are used (e.g. ComfyUI's JSON `prompt` chunk, A1111 variants) — the
 `split_parameters` split keys, the chunk/key set, and the `dgl` rule are
-the knobs.
+the knobs. **Rev 1.14:** the chunk WALKER `_png_text_chunks` gained a
+correctness fix — the degenerate-iTXt branch's `continue` skipped the
+offset advance and looped forever on any malformed iTXt chunk (no
+flag/method bytes after the key); extraction runs in main-thread idle
+callbacks, so the hang would have frozen the GUI (the fix found by the
+rev-1.14 matrix tests; regression-tested via `extract_prompt` too —
+§12.12).
+
+### 12.12 Matrix navigation (R45–R51, rev 1.14)
+
+- **Data.** Two structures: (1) the **per-version extraction cache** — a dict
+  `(path, mtime_ns, size) -> (prompt, model) | None` (`None` = metadata-less, cached,
+  so a foreign file is never re-read); (2) the **matrix** — two axis lists (prompts,
+  models; first-appearance order) and `cells: {(prompt, model): [path, …]}` (mtime
+  order), rebuilt from the cache. The displayed image's cell and within-cell index are
+  looked up from its path.
+- **Extraction.** `extract_cell(path)` reads the first `MATRIX_READ_BOUND` bytes and
+  walks the PNG chunk list with the EXISTING `_png_text_chunks` machinery (§12.11);
+  the winning source-key chunk (the §5.10 first-match order) yields the prompt via the
+  existing `split_parameters` cut and the model via a `Model:\s*([^,\r\n]+)` search
+  over the parameter line; without a source-key chunk the `dgl` var block yields
+  `prompt = "…"` and the basename of `model_path = "…"`. A JPEG/WebP `UserComment`
+  carries a prompt but no model → not a member. Unreadable/truncated heads yield
+  `None` **silently** — foreign files are a normal case, not an error (no stderr
+  noise; contrast the info overlay's decode-failure line, R15).
+- **The idle primer.** One GLib idle source drives the extraction slices — the plain
+  `GLib.idle_add(self._matrix_slice)` form (whose default priority IS
+  `PRIORITY_DEFAULT_IDLE`, below paint/input; the two-arg (priority, function) form
+  raises on this PyGObject — the §13.2 convention family), armed when a directory
+  context opens and re-armed whenever the
+  candidate set changes; each invocation extracts up to `MATRIX_IDLE_SLICE` uncached
+  versions, then yields. Completion rebuilds the matrix from the cache, dismisses the
+  indexing line, and fires a queued jump if one is pending. A rescan enqueues only
+  uncached/changed versions — the steady-state live tick enqueues nothing.
+- **Rebuild policy.** Axes/cells are recomputed from the cache when (a) the pass
+  completes and (b) a rescan changed the member set while ready — a full rebuild is
+  O(N) dict work with zero I/O; incremental surgery would be faster in theory and
+  more bug surface in practice; simplicity wins.
+- **Movement & feedback.** `matrix_step` (pure, unit-tested) resolves the move — the
+  three axes (`model`/`prompt`/`batch`; `b`/`B` is the `batch` axis, clamped within
+  the cell); the GUI layer loads the target through the ordinary dual-buffer path
+  (§12.5), shows the coordinate overlay for axis moves and nothing for batch steps;
+  axis-end no-ops are silent, a non-member answers
+  `no other models/prompts`. The queue is one piece of state: `(axis, step)` or
+  nothing — set by matrix keys (including `b`/`B`) while indexing (raising the
+  persistent
+  `please wait, indexing in progress` overlay in the R30 slot), cleared by any other
+  keypress/pointer interaction (cancel-then-perform — only the overlay is removed, the
+  line stays), applied at completion against the then-current snapshot.
+- **The indexing line.** A dedicated persistent label in the bottom-RIGHT corner (own
+  spot — the PiP is top-right; transient R30 overlays never share it), text per R49,
+  updated at most every `MATRIX_INDICATE_MS` from the primer's counters; visible while
+  a pass runs; gone only at completion — queue state lives in the separate
+  `please wait` overlay, never in the line.
+- **Determinism hooks for the headless tests.** The idle loop is driven by calling
+  the slice function directly (no GLib loop needed); the queue/complete transitions
+  are pure state changes; the line's text is a pure function of
+  `(extracted, total, queued)`.
+- **Interaction with existing machinery.** Matrix keys reuse the R27 cycle-exit-first
+  pattern; grid view swallows them before dispatch; `--print` never builds a matrix;
+  the idle state has no directory; image-gone has no cell (no-ops); a deletion prunes
+  the file version through the rescan (§6.2); the extraction shares §12.11's parsers —
+  one code path, two read bounds.
 
 ## 13. Environment (verified on this machine, 2026-02)
 

@@ -78,7 +78,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.13.0"
+VERSION = "1.14.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -234,6 +234,16 @@ INFO_EXT_HEIGHT_FRAC = 0.80  # R33/rev-1.13: the EXTENDED info overlay's
                              # full metadata text is longer; elision still
                              # applies beyond)
 PROMPT_READ_BOUND = 8 * 1024 * 1024  # R33: extraction read bound (bytes)
+# Matrix navigation (R45–R51, rev 1.14):
+MATRIX_READ_BOUND = 64 * 1024   # R45: the extraction read bound — both
+                                # backends write the text chunks at the
+                                # file head, before the pixel data (verified
+                                # offsets 33/2787 in a 1.87 MB image)
+MATRIX_IDLE_SLICE = 25          # R48: files per idle slice
+MATRIX_INDICATE_MS = 250        # R49: the indexing line's update throttle (~4 Hz)
+MATRIX_LINE_MARGIN = 24         # the indexing line's bottom-right corner margin
+PW_TEXT = "please wait, indexing in progress"  # R50 (the owner's wording)
+NOMATRIX_TEXT = "no other models/prompts"      # R51 (the owner's wording)
 NO_INFO_TEXT = "no information"  # R33: the fallback overlay text
 # R33 (§12.11): the initial prompt source set — the change point as
 # other generators are used (spec §5.10).
@@ -259,6 +269,9 @@ HELP_TEXT = (
     "  i                show prompt information\n"
     "  v                preview on/off\n"
     "  t                thumbnail grid on/off\n"
+    "  m / Ctrl+Right   next model, same prompt (M / Ctrl+Left: previous)\n"
+    "  Ctrl+Down / Up   next / previous prompt, same model\n"
+    "  b / B            next / previous batch image, same model & prompt\n"
     "  q                quit")
 
 # R32 grid variant (§5.14, rev 1.12): the keyboard help overlay text
@@ -324,6 +337,14 @@ def _png_text_chunks(data):
             # older tEXt output kept working, which masked the defect).
             k, _, rest = body.partition(b"\x00")
             if len(rest) < 2:
+                # Degenerate iTXt payload (no flag/method bytes):
+                # skip the chunk — the offset MUST still advance (the
+                # pre-1.14 `continue` skipped it and looped forever on
+                # any malformed iTXt — a rev-1.14 fix, found by the
+                # matrix tests; the parser runs on the main thread's
+                # idle callbacks, so the hang would have frozen the
+                # GUI).
+                off += 12 + ln
                 continue
             cflag, cmethod = rest[0:1], rest[1:2]
             _lang, _, rest = rest[2:].partition(b"\x00")
@@ -728,6 +749,211 @@ def extension_of(name):
     if "." not in name:
         return None
     return name.rsplit(".", 1)[1].lower()
+
+
+# -- Matrix navigation (R45–R51, rev 1.14) ---------------------------------
+
+MATRIX_MODEL_RE = re.compile(r"Model:\s*([^,\r\n]+)")
+
+
+def _parameters_part(value):
+    """The parameter section of an A1111-style `parameters` text — every
+    line from the first PROMPT_META_LEADS line on (the split point of
+    split_parameters, §12.11); None when no such line exists. The model
+    assignment is searched here so a prompt that happens to contain the
+    literal text `Model:` cannot answer (R45: the assignment of the
+    parameter line)."""
+    lines = value.split("\n")
+    for i, line in enumerate(lines):
+        if any(line.strip().startswith(lead) for lead in PROMPT_META_LEADS):
+            return "\n".join(lines[i:])
+    return None
+
+
+def extract_cell(path, bound=MATRIX_READ_BOUND):
+    """R45 (§5.16): the image's matrix coordinates — (prompt, model), or
+    None (not a member: no metadata, an empty prompt, or a prompt
+    without a model — the JPEG/WebP UserComment case, which carries no
+    model). The prompt comes from the R33 source set (§5.10: the first
+    matching parameters/prompt/Prompt/Comment chunk, split_parameters-
+    cut; else the `dgl` var block's `prompt = "…"` assignment); the
+    model from the SAME chunk family: the `Model:` assignment of the
+    A1111-style parameter line (the verified stable-diffusion.cpp
+    convention — `Model: <model file name>`), else the `dgl` var block's
+    `model_path` basename. The read is bounded to MATRIX_READ_BOUND —
+    both backends write the text chunks at the file head, before the
+    pixel data (verified offsets 33/2787 in a 1.87 MB image); metadata
+    beyond the bound = metadata-less (unreachable in practice; the info
+    overlay keeps its own 8 MiB bound, §5.10). SILENT on every failure —
+    a foreign file is a normal case, not an error (R45; contrast the
+    decode-failure warning, R15)."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read(bound)
+    except OSError:
+        return None
+    prompt = model = None
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        return None  # only today's PNG metadata carries both coordinates
+    keys = tuple(k.encode() for k in PROMPT_TEXT_KEYS)
+    dgl_value = None
+    for key, val in _png_text_chunks(data):
+        if key in keys:
+            txt = val.decode("utf-8", "replace")
+            prompt = split_parameters(txt)
+            part = _parameters_part(txt)
+            m = MATRIX_MODEL_RE.search(part if part is not None else txt)
+            if m:
+                model = m.group(1).strip()
+            break
+        elif key == b"dgl" and dgl_value is None:
+            dgl_value = val
+    if prompt is None and dgl_value is not None:
+        txt = dgl_value.decode("utf-8", "replace")
+        prompt = dgl_prompt(txt)
+        m = re.search(r'model_path\s*=\s*"([^"]+)"', txt)
+        if m:
+            model = os.path.basename(m.group(1))
+    if not prompt or not model:
+        return None
+    return (prompt, model)
+
+
+def matrix_build(versions, cache):
+    """R46 (§5.16): the matrix from the cached extractions — versions:
+    the settled main candidates [(path, mtime_ns, size)] in scan order,
+    cache: version -> (prompt, model) | None. Returns
+    (prompts, models, cells): the two FIRST-APPEARANCE axes (the fed
+    prompt order and the --model list order, backend-loop independent)
+    and the mtime-ordered cells {(prompt, model): [path, …]} (within
+    one session that IS the batch order). The inputs are always fully
+    cached when this runs (the primer completes first — R48), so no
+    extraction happens here."""
+    members = []
+    for path, mtime_ns, size in versions:
+        cell = cache.get((path, mtime_ns, size))
+        if cell is not None:
+            members.append((mtime_ns, path, cell[0], cell[1]))
+    members.sort()  # chronological; byte-wise path tiebreak
+    prompts, models, cells = [], [], {}
+    for _m, path, prompt, model in members:
+        if prompt not in prompts:
+            prompts.append(prompt)
+        if model not in models:
+            models.append(model)
+        cells.setdefault((prompt, model), []).append(path)
+    return (prompts, models, cells)
+
+
+def matrix_step(matrix, cell, axis, step, index):
+    """R47 (§5.16): the matrix move. axis "model"/"prompt": walk the
+    axis in the direction from the current position, SKIP the holes,
+    land on the first existing cell KEEPING the within-cell index
+    (clamped to the target cell's size — an overshooting index shows
+    the target's last image). axis "batch": stay in the cell, index
+    ±1, clamped at the cell's edges (never leaves the cell — the
+    `b`/`B` step). None = axis end / cell edge (a silent no-op, R51 —
+    no wrap-around, ever)."""
+    prompts, models, cells = matrix
+    if axis == "batch":
+        lst = cells.get(cell)
+        if not lst:
+            return None
+        j = index + step
+        if j < 0 or j >= len(lst):
+            return None
+        return (cell, lst[j])
+    pi, mi = prompts.index(cell[0]), models.index(cell[1])
+    if axis == "prompt":
+        order = range(pi + step, len(prompts) if step > 0 else -1, step)
+        other = mi
+    else:
+        order = range(mi + step, len(models) if step > 0 else -1, step)
+        other = pi
+    for i in order:
+        target = ((prompts[i], models[other]) if axis == "prompt"
+                  else (prompts[other], models[i]))
+        lst = cells.get(target)
+        if lst:
+            return (target, lst[min(index, len(lst) - 1)])
+    return None
+
+
+class MatrixState:
+    """R48–R50 (§5.16/§12.12): the matrix's background-indexing state
+    machine — pure, no GTK (the GUI wires it to the idle source, the
+    indexing line and the please-wait overlay). The extraction cache is
+    keyed by file version (path, mtime_ns, size) — the §2 triple — so
+    rescans only ever enqueue new or changed versions (the live poll
+    tick enqueues nothing, R48), vanished versions are pruned (the
+    cache cannot grow past the directory), and a re-written file
+    re-extracts."""
+
+    def __init__(self):
+        self.cache = {}      # version -> (prompt, model) | None
+        self.pending = []    # versions awaiting extraction (scan order)
+        self.total = 0       # the current candidate-version count
+        self.ready = False   # the matrix is complete (nothing pending)
+        self.matrix = None   # (prompts, models, cells) — valid when ready
+        self.queue = None    # (axis, step) — the R50 queued jump
+        self._keys = []      # the ordered candidate versions (build order)
+        self._built_for = None  # the frozenset the matrix was built from
+
+    def feed(self, versions):
+        """A rescan's settled main candidates (§6.2): prune the vanished
+        versions, enqueue the uncached ones (indexing restarts), and —
+        when nothing is pending and the member set changed without new
+        work (a deletion) — rebuild immediately (zero I/O: everything
+        is cached). Returns True when the matrix is ready."""
+        keys = [tuple(v) for v in versions]
+        self.total = len(keys)
+        keyset = frozenset(keys)
+        if self.cache.keys() - keyset:
+            self.cache = {k: v for k, v in self.cache.items()
+                          if k in keyset}
+        self.pending = [k for k in keys if k not in self.cache]
+        self._keys = keys
+        if self.pending:
+            self.ready = False
+            return False
+        if not self.ready or self._built_for != keyset:
+            self.matrix = matrix_build(keys, self.cache)
+            self._built_for = keyset
+            self.ready = True
+        return self.ready
+
+    def take_slice(self, k=MATRIX_IDLE_SLICE):
+        """R48: the next up-to-k pending versions to extract (scan
+        order — freshly written files, being the newest, are last;
+        the page cache makes them cheap anyway)."""
+        out, self.pending = self.pending[:k], self.pending[k:]
+        return out
+
+    def put(self, version, cell):
+        """An extraction result (cell = (prompt, model) | None — a
+        foreign file is cached as None and never re-read). Returns True
+        when this put COMPLETED the pass (nothing pending any more):
+        the matrix rebuilds, ready flips on and the GUI applies
+        self.queue (the R50 deferred jump)."""
+        self.cache[version] = cell
+        if version in self.pending:
+            self.pending.remove(version)   # idempotent for direct callers
+        if self.pending:
+            return False
+        self.matrix = matrix_build(self._keys, self.cache)
+        self._built_for = frozenset(self._keys)
+        self.ready = True
+        return True
+
+    def progress(self):
+        """R49: (extracted, total) for the indexing line — new arrivals
+        grow the total honestly (they are candidate versions too)."""
+        return (self.total - len(self.pending), self.total)
+
+    def cancel(self):
+        """R50: any keypress / pointer interaction — the queued jump
+        dies; the indexing itself is untouched."""
+        self.queue = None
 
 
 def scan_candidates(dir_path, exts, target_file=None):
@@ -2303,6 +2529,16 @@ def _gui_classes():
         # The binding exposes no IS_* masks, so plain masks only (§13.2).
         _PERMITTED_MODS = (int(Gdk.ModifierType.SHIFT_MASK)
                            | int(Gdk.ModifierType.LOCK_MASK))
+        # R47 (rev 1.14): the modifier set of the matrix chords — Ctrl
+        # required, Shift + locks tolerated (Ctrl+Shift+Right alike);
+        # matched before the bare-keys gate like the copy/undo chords.
+        _CHORD_MODS = (int(Gdk.ModifierType.CONTROL_MASK)
+                       | int(Gdk.ModifierType.SHIFT_MASK)
+                       | int(Gdk.ModifierType.LOCK_MASK))
+        # R47: the chord → (axis, step) map — keyval_name based (Gdk
+        # constants are not importable at module level, §13.3).
+        _MATRIX_CHORDS = {"Right": ("model", 1), "Left": ("model", -1),
+                          "Down": ("prompt", 1), "Up": ("prompt", -1)}
         # R34 (rev 1.8.1): the modifier set of the Ctrl+C copy key —
         # the single exception to the bare-keys gate: Ctrl required,
         # Shift + locks tolerated (Ctrl+Shift+C alike).
@@ -2478,9 +2714,21 @@ def _gui_classes():
             self._grid_dims = {}     # R10/1.13: (path, mtime) -> (w, h) probes
             self._grid_header_key = None  # R10/1.13: the header's sel marker
             self._menu_popover = None     # R42: the open menu, when any
+            # Matrix navigation (R45–R51, rev 1.14): the state machine +
+            # the idle primer's source id; the line label is built with
+            # the other canvas overlays.
+            self._mstate = MatrixState()
+            self._matrix_idle_id = None
+            self._matrix_last_indicate = 0.0
+            self._matrix_line_shown = False
             # Keypress feedback (rev 1.7, R30): the pending
-            # 1 s hide timeout (None when no overlay is up).
+            # 1 s hide timeout (None when no overlay is up); the STICKY
+            # flag (rev 1.14, R50) marks the persistent please-wait
+            # overlay — no hide timer, dismissed by the next
+            # _show_feedback (the landed jump's coordinates) or by
+            # _feedback_hide (a queue cancellation).
             self._feedback_id = None
+            self._feedback_sticky = False
 
             # Window icon: the desktop icon when installed (R20), else a
             # generic fallback so the decoration still reads "image".
@@ -2642,6 +2890,23 @@ def _gui_classes():
             self._feedback_label.set_valign(Gtk.Align.END)
             self._feedback_label.set_visible(False)
             overlay.add_overlay(self._feedback_label)
+
+            # -- matrix indexing line (R49, rev 1.14) -----------------
+            # The background extraction's progress, bottom-RIGHT corner
+            # (the PiP is top-right; the R30 feedback is bottom-center):
+            # the R30 visual family, persistent while a pass runs,
+            # throttled to ~4 Hz; purely about the indexing — it never
+            # carries queue state (the pending jump has its own
+            # persistent please-wait overlay in the R30 position) and
+            # disappears only when the matrix completes.
+            self._matrix_line = Gtk.Label()
+            self._matrix_line.add_css_class("riview-feedback")
+            self._matrix_line.set_halign(Gtk.Align.END)
+            self._matrix_line.set_valign(Gtk.Align.END)
+            self._matrix_line.set_margin_end(MATRIX_LINE_MARGIN)
+            self._matrix_line.set_margin_bottom(MATRIX_LINE_MARGIN)
+            self._matrix_line.set_visible(False)
+            overlay.add_overlay(self._matrix_line)
 
             # -- keyboard help overlay (R32, §5.9) ----------------------
             # Centered on the canvas, normal font size (1× — not R30's
@@ -3526,6 +3791,19 @@ def _gui_classes():
                     self.show_image_gone()   # re-assert the message
                 else:
                     self.show_waiting(None)  # re-assert the waiting state
+            if self.snapshot is not None:
+                # R10 fix (rev 1.14, the owner's find): a leave whose
+                # pinned image is already on canvas fires NO _on_load_ok
+                # — the grid header's selection-sourced title and its
+                # directory-laden subtitle would linger until the next
+                # move. Re-assert the displayed image's single-view
+                # header here (the _on_load_ok forms; the title too —
+                # the grid sourced it from the SELECTION, which a
+                # revert-leave may not display).
+                name = os.path.basename(self.snapshot.path)
+                self.title_widget.set_title(name)
+                self.set_title(name)
+                self._update_cycle_indicator()
             self.on_rescan()
 
         def _grid_open(self):
@@ -3964,7 +4242,9 @@ def _gui_classes():
             deltas accumulate in _grid_wheel_acc so tiny touchpad events
             are not rounded away. The new window's tiles are realized
             and the decode requests follow (§12.5). Returns True
-            (consumed)."""
+            (consumed). R50 (rev 1.14): a pointer scroll —
+            cancel-then-perform; the queued matrix jump dies first."""
+            self._matrix_cancel()
             if not self.grid_active or self._grid_geom is None:
                 return True
             tiles = self._grid_tile_list()
@@ -4384,6 +4664,11 @@ def _gui_classes():
                             if is_settled(self.observer[c[0]], now_mono,
                                           now_wall, self.settle_s)]
             self._nav_ordered = order_cands(settled_main)
+            # Matrix navigation (R45–R51, rev 1.14): the settled MAIN
+            # candidates feed the background extraction (R48) — the
+            # rescan only prunes and enqueues; the extraction itself
+            # runs on idle slices, never inside the rescan (§6.2).
+            self._matrix_feed(settled_main)
             # The session cache prune (the rev-1.13 addendum): drop the
             # entries whose path vanished (rewrites self-invalidate via
             # the version key). Once per rescan — not per animation tick
@@ -4570,7 +4855,7 @@ def _gui_classes():
             self.cycle_deadline = now + self.cycle_s
             self._cycle_request(target)
 
-        def _show_feedback(self, text, ms=FEEDBACK_MS):
+        def _show_feedback(self, text, ms=FEEDBACK_MS, sticky=False):
             """R30 (§5.8): the on-canvas overlay — windowed and
             full-screen modes alike (in windowed mode the header keeps its
             persistent status; the overlay is the transient confirmation),
@@ -4583,7 +4868,13 @@ def _gui_classes():
             tracked — §12.7). ms: the overlay lifetime — FEEDBACK_MS (1 s)
             for the keypress messages, HINT_MS (5 s) for the R44 startup
             hint (the rev-1.13 addendum); a keypress replacing the hint
-            restarts at the standard 1 s."""
+            restarts at the standard 1 s. STICKY (rev 1.14, R50): no hide
+            timer — the message stays until _feedback_hide (a queue
+            cancellation) or the next _show_feedback replaces it (the
+            landed jump's coordinate overlay; the slot is only contested
+            because cancel-then-perform cleared the queue first). The
+            sticky user is the matrix's `please wait, indexing in
+            progress`."""
             if text is None:
                 return
             self._feedback_label.set_margin_bottom(
@@ -4593,15 +4884,19 @@ def _gui_classes():
             if self._feedback_id is not None:
                 GLib.source_remove(self._feedback_id)
                 self._feedback_id = None
-            self._feedback_id = GLib.timeout_add(ms, self._feedback_hide)
+            self._feedback_sticky = sticky
+            if not sticky:
+                self._feedback_id = GLib.timeout_add(ms, self._feedback_hide)
 
         def _feedback_hide(self):
             """R30: drop the overlay (the 1 s timer's callback, and the
-            immediate dismissal on a full-screen toggle / shutdown).
+            immediate dismissal on a full-screen toggle / shutdown; the
+            R50 cancellation path for the sticky please-wait).
             No-argument — the GLib timeout contract (§13.2)."""
             if self._feedback_id is not None:
                 GLib.source_remove(self._feedback_id)
                 self._feedback_id = None
+            self._feedback_sticky = False
             self._feedback_label.set_visible(False)
 
         def _show_help(self):
@@ -5243,14 +5538,21 @@ def _gui_classes():
             keeps its persistent status in windowed mode) (R30, §5.8).
 
             Bare keys only: any modifier beyond Shift/locks leaves the event
-            unhandled (Ctrl+q etc. are not shortcuts, §11 case 23) — with one
-            exception: Ctrl+C is the prompt-copy key (R34), matched before
-            the gate. Works in
+            unhandled (Ctrl+q etc. are not shortcuts, §11 case 23) — with three
+            exceptions: Ctrl+C is the prompt-copy key (R34), Ctrl+Z the undo key
+            (R37), and the matrix chords Ctrl+←/→/↑/↓ the matrix movement
+            (R47, rev 1.14) — all matched before the gate. Works in
             windowed and full-screen mode alike. In cycle mode (R27), every
             mode-selecting key — Left/Right/Home/End/p/n/space — stops the cycle
             first, then applies its normal semantics; f/Esc/r/double-click
             do not affect it; Up/Down adjust the cycle time.
             """
+            # R50 (rev 1.14): every keypress is cancel-then-perform — a
+            # queued matrix jump dies here, before this keypress's own
+            # dispatch (the matrix keys re-queue in their own branch
+            # below; the please-wait overlay leaves with the queue, the
+            # indexing line stays).
+            self._matrix_cancel()
             # R34 (rev 1.8.1): Ctrl+C (Shift tolerated) is the single
             # exception to the bare-keys modifier gate — the prompt-copy
             # key, matched before the gate. The terminal Ctrl+C (SIGINT)
@@ -5270,7 +5572,17 @@ def _gui_classes():
             is_undo = (keyval in (Gdk.KEY_z, Gdk.KEY_Z)
                        and state_i & int(Gdk.ModifierType.CONTROL_MASK)
                        and not state_i & ~self._COPY_MODS)
-            if not is_copy and not is_undo \
+            # R47 (rev 1.14): the matrix chords — Ctrl+←/→/↑/↓, Shift
+            # + locks tolerated (the _CHORD_MODS set). Matched before
+            # the bare-keys gate (the copy/undo pattern) and before the
+            # plain-arrow handlers (a Ctrl+Left must not step the flat
+            # list). keyval_name based: the Gdk constants are not
+            # importable at module level (§13.3).
+            is_mat_chord = (
+                Gdk.keyval_name(keyval) in self._MATRIX_CHORDS
+                and state_i & int(Gdk.ModifierType.CONTROL_MASK)
+                and not state_i & ~self._CHORD_MODS)
+            if not is_copy and not is_undo and not is_mat_chord \
                     and state_i & ~self._PERMITTED_MODS:
                 return False
             # Keyboard help (R32, §5.9): h / ? show the help overlay —
@@ -5364,6 +5676,23 @@ def _gui_classes():
                     self._set_fullscreen(not self.fullscreen_mode)
                     return True
                 return True  # every other key: a no-op in grid view (R39)
+            # Matrix navigation (R47, rev 1.14): the chords (matched in
+            # the pre-gate above) and the letter keys — a mode-selecting
+            # family: cycle mode exits first (the R27 pattern), then the
+            # move (or its queue, R50). The batch step `b`/`B` walks the
+            # cell's own list (clamped, no overlay — R51).
+            if is_mat_chord:
+                self._cycle_stop()
+                self._matrix_move(*self._MATRIX_CHORDS[Gdk.keyval_name(keyval)])
+                return True
+            if keyval in (Gdk.KEY_m, Gdk.KEY_M):
+                self._cycle_stop()
+                self._matrix_move("model", 1 if keyval == Gdk.KEY_m else -1)
+                return True
+            if keyval in (Gdk.KEY_b, Gdk.KEY_B):
+                self._cycle_stop()
+                self._matrix_move("batch", 1 if keyval == Gdk.KEY_b else -1)
+                return True
             if is_copy:
                 self._copy_prompt(is_copy_ext)  # R34; rev 1.13: Shift = extended
                 return True
@@ -5511,6 +5840,135 @@ def _gui_classes():
             started = self._cycle_start()  # no-op while already cycling
             self._show_feedback(
                 feedback_message("c", started, self.cycle_s))  # R30
+
+        # -- matrix navigation (R45–R51, rev 1.14) ---------------------------
+        def _matrix_feed(self, settled_main):
+            """R48 (§6.2): the rescan's settled main candidates feed the
+            matrix state — prune the vanished versions, enqueue the
+            uncached ones, rebuild-when-ready-deleted (zero I/O). A new
+            pending re-shows the indexing line (it only ever disappeared
+            at completion) and arms the idle primer."""
+            self._mstate.feed(settled_main)
+            if self._mstate.pending:
+                self._matrix_line_update()
+                self._matrix_arm()
+            elif self._mstate.ready and self._matrix_line_shown:
+                # The pass ended here (everything cached, or the
+                # directory emptied mid-pass): the completion duties —
+                # the slice's completion path is the other one.
+                self._matrix_finish()
+
+        def _matrix_arm(self):
+            """R48: one idle-priority source drives the extraction
+            slices — GLib.idle_add's default priority IS
+            PRIORITY_DEFAULT_IDLE (below paint/input), so the user sees
+            the first image immediately and the pass trickles through
+            idle time (§12.12; the plain 1-arg form is the binding's
+            proven convention — the (priority, function) form raises on
+            this PyGObject)."""
+            if self._matrix_idle_id is None:
+                self._matrix_idle_id = GLib.idle_add(self._matrix_slice)
+
+        def _matrix_slice(self):
+            """One idle slice: extract up to MATRIX_IDLE_SLICE versions,
+            then yield. Completion (nothing pending any more) hides the
+            line and applies a queued jump (R50). No-argument — the GLib
+            idle contract (§13.2). Re-arms itself while pending remains;
+            a rescan feeds new versions concurrently (the same source
+            serves them)."""
+            self._matrix_idle_id = None
+            for version in self._mstate.take_slice():
+                self._mstate.put(version, extract_cell(version[0]))
+            if self._mstate.pending:
+                self._matrix_line_update()
+                self._matrix_arm()
+                return False
+            self._matrix_finish()
+            return False
+
+        def _matrix_finish(self):
+            """The pass's completion (both paths — the slice's and the
+            rescan-feed's): the line hides and a queued jump applies
+            (R50) — resolved against the image displayed at this
+            moment; a degenerate resolution is the silent no-op (the
+            please-wait overlay simply leaves)."""
+            self._matrix_line_hide()
+            self._matrix_last_indicate = 0.0
+            q = self._mstate.queue
+            self._mstate.queue = None
+            if q is not None:
+                self._feedback_hide()   # the please-wait leaves first
+                self._matrix_move(*q)
+
+        def _matrix_line_update(self):
+            """R49: the indexing line's text — `indexing 412/5000` —
+            throttled to ~4 Hz (a 5,000-file pass must not redraw per
+            slice); new arrivals grow the denominator honestly."""
+            now = time.monotonic()
+            if now - self._matrix_last_indicate < MATRIX_INDICATE_MS / 1000:
+                return
+            self._matrix_last_indicate = now
+            done, total = self._mstate.progress()
+            self._matrix_line.set_text(f"indexing {done}/{total}")
+            self._matrix_line.set_visible(True)
+            self._matrix_line_shown = True
+
+        def _matrix_line_hide(self):
+            self._matrix_line.set_visible(False)
+            self._matrix_line_shown = False
+
+        def _matrix_cancel(self):
+            """R50: any keypress / pointer interaction is
+            cancel-then-perform — the queued jump dies here (the
+            please-wait overlay with it; the indexing line stays),
+            before this interaction's own dispatch. A no-op without a
+            queue (pre-queue browsing keeps the ambient line)."""
+            if self._mstate.queue is not None:
+                self._mstate.cancel()
+                if self._feedback_sticky:
+                    self._feedback_hide()
+
+        def _matrix_move(self, axis, step):
+            """R47/R50 (§5.16): a matrix keypress. While indexing: queue
+            the move (a relative step — never a target) and show the
+            sticky `please wait, indexing in progress` overlay. When
+            ready: resolve from the displayed image's cell — a
+            non-member answers `no other models/prompts`, an axis end /
+            cell edge is a SILENT no-op, a hit performs the ordinary
+            dual-buffer load with a manual pin (the _nav pattern) and
+            the axis moves confirm with the coordinate overlay (the
+            batch steps show none — the visible change is the
+            feedback, R51)."""
+            if self.mode == "none" or self.decoder is None:
+                return  # the idle state (R22) / --print
+            if not self._mstate.ready:
+                self._mstate.queue = (axis, step)
+                self._show_feedback(PW_TEXT, sticky=True)
+                return
+            if self.snapshot is None:
+                return  # waiting / image-gone: nothing displayed (R47)
+            cell = self._mstate.cache.get(
+                (self.snapshot.path, self.snapshot.mtime_ns,
+                 self.snapshot.size))
+            lst = (self._mstate.matrix[2].get(cell)
+                   if cell is not None and self._mstate.matrix else None)
+            if cell is None or not lst or self.snapshot.path not in lst:
+                self._show_feedback(NOMATRIX_TEXT)
+                return
+            index = lst.index(self.snapshot.path)
+            res = matrix_step(self._mstate.matrix, cell, axis, step, index)
+            if res is None:
+                return  # axis end / cell edge: silent (R51)
+            (p2, m2), target = res
+            self.pinned_path = target
+            self.current_gen += 1
+            self.decoder.request(self.current_gen, target,
+                                 *self.decode_target())
+            if axis != "batch":
+                prompts, models = self._mstate.matrix[0], self._mstate.matrix[1]
+                self._show_feedback(
+                    f"model {models.index(m2) + 1}/{len(models)}"
+                    f" · prompt {prompts.index(p2) + 1}/{len(prompts)}")
 
         def _nav(self, direction):
             """Left/Right: two-phase movement (rev 1.5, R23, §5.5).
@@ -5871,6 +6329,8 @@ def _gui_classes():
             its key hint, dispatched through the exact key path; items
             whose action would currently be a no-op are hidden; the menu
             snapshots at open (a rescan behind it does not rewrite it).
+            R50 (rev 1.14): a pointer interaction — cancel-then-perform;
+            the queued matrix jump dies here first.
             In grid view a right-click ON a tile first selects that tile
             (the same selection-change path as the keys, the animated
             ensure included); off any tile the selection stays (the
@@ -6130,12 +6590,16 @@ def _gui_classes():
             EventControllerPointer (§13.2), so the double-click is detected
             manually: two left presses within DOUBLE_CLICK_S.
 
+            R50 (rev 1.14): a pointer interaction — cancel-then-perform;
+            the queued matrix jump dies here first.
+
             R39 (rev 1.12): a press while the grid shows dispatches the
             GRID click instead (§5.14) — the tile under the press is
             selected and opened, the grid leaves at once — and the
             double-click detector is reset: the fast second press of a
             double-click lands in single-image view (the grid already
             left) and must not toggle full screen."""
+            self._matrix_cancel()
             if self.grid_active:
                 if self._grid_leave_pending or self._grid_leave_id is not None:
                     # A click whose leave is still pending (a fast second
