@@ -78,7 +78,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.14.0"
+VERSION = "1.15.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -171,6 +171,65 @@ GRID_SCROLL_MS = 200
 # rev 1.13 (R41, §5.14): the undecoded tile's placeholder colour — the
 # "an image will appear here" affordance (the black gaps stay black).
 GRID_PENDING_COLOR = "#303030"
+# rev 1.15 (R54, §5.17): the grid view's EMPTY cell — a coordinate with no
+# image is DARKER and FAINTER than the still-loading placeholder ("this is
+# a space on the grid that currently does not have an image... maybe it
+# will never be filled" — the owner), with a faint DASHED outline (the
+# shape distinction from the solid-looking pending tile — colour-blind-safe).
+GRID_EMPTY_COLOR = "#1a1a1a"
+GRID_EMPTY_OUTLINE = "#3c3c3c"
+# rev 1.15 (R55, §5.17): the stack count badge's accent — a warm amber that
+# combines with the pale-yellow family (#ffffb5); the implementer's default,
+# judged on screen (the owner: "try a different accent colour that visually
+# combines well with the pale-yellow").
+GRID_BADGE_COLOR = "#ffd27f"
+BADGE_PX = 20             # the badge's overlay size (logical px)
+
+
+def lattice_badge_texture(count):
+    """R55 (§5.17): the stack count badge's texture — a filled amber
+    circle (GRID_BADGE_COLOR) with the dark count digit, rendered with
+    PangoCairo ONCE per count and cached (module-level — the badges are
+    identical across cells). The rendering is display-independent (a
+    cairo image surface → GdkPixbuf → Gdk.Texture); the Gtk.Picture
+    showing it is in the headless-safe Box/Picture construction family
+    (the rev-1.15 finding: Gtk.Label/DrawingArea SEGFAULT without a
+    display in this build — the badge must not be a label)."""
+    tex = _LATTICE_BADGES.get(count)
+    if tex is not None:
+        return tex
+    import gi as _gi
+    _gi.require_version("GdkPixbuf", "2.0")
+    _gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, GdkPixbuf
+    import cairo as _cairo_mod
+    s = BADGE_PX * 2                     # 2× for HiDPI crispness
+    surf = _cairo_mod.ImageSurface(_cairo_mod.FORMAT_ARGB32, s, s)
+    cr = _cairo_mod.Context(surf)
+    cr.set_source_rgba(0.0, 0.0, 0.0, 0.0)
+    cr.set_operator(_cairo_mod.Operator.SOURCE)
+    cr.paint()
+    cr.set_source_rgba(1.0, 0.824, 0.498, 1.0)   # #ffd27f
+    cr.arc(s / 2, s / 2, s / 2 - 2, 0, 2 * 3.141592653589793)
+    cr.fill()
+    cr.set_source_rgba(0.125, 0.125, 0.125, 1.0)
+    cr.select_font_face("sans", 0, 1)   # bold
+    cr.set_font_size(s * 0.52)
+    text = str(count)
+    ext = cr.text_extents(text)
+    cr.move_to(s / 2 - ext.width / 2, s / 2 + ext.height / 2.4)
+    cr.show_text(text)
+    surf.flush()
+    n = len(surf.get_data())
+    pixbuf = GdkPixbuf.Pixbuf.new_from_data(
+        bytes(surf.get_data()), GdkPixbuf.Colorspace.RGB, True, 8,
+        s, s, surf.get_stride(), None, None)
+    tex = Gdk.Texture.new_for_pixbuf(pixbuf)
+    _LATTICE_BADGES[count] = tex
+    return tex
+
+
+_LATTICE_BADGES = {}
 # rev 1.13 (R44, §5.15): the startup hint — shown once per GUI start in
 # the R30 slot; --no-startup-hint suppresses it. The LIFETIME is the
 # owner's rev-1.13 addendum: 5 s (the R30 keypress messages keep their
@@ -195,7 +254,26 @@ _GRID_CSS = (
     "rgba(70, 70, 70, 0.65); }\n"
     f".riview-grid-pending {{ background-color: "
     f"{GRID_PENDING_COLOR}; }}\n"
-    ".riview-grid { background-color: #000000; }")
+    ".riview-grid { background-color: #000000; }\n"
+    # rev 1.15 (R54, §5.17): the grid view's EMPTY cell — darker and
+    # fainter than the pending placeholder, with a faint dashed outline
+    # (the shape distinction; colour-blind-safe).
+    f".riview-lattice-empty {{ background-color: {GRID_EMPTY_COLOR}; "
+    "border: 1px dashed "
+    f"{GRID_EMPTY_OUTLINE}; }}\n"
+    # rev 1.15 (R55): the stack count badge — a small circular overlay,
+    # the warm-amber accent with dark text.
+    f".riview-lattice-badge {{ margin: 0; background-color: "
+    f"{GRID_BADGE_COLOR}; border-radius: 10px; }}\n"
+    # rev 1.15 (R57): the grid view's `i` overlay — the position
+    # overlay's OWN styling (NOT a cascade on .riview-info — the font
+    # is TWICE the first draft's 0.8 em, the owner: "maybe start with
+    # twice of what you have now"); the label narrows to its content
+    # and word-wraps (set_max_width_chars at 60 % of the canvas, the
+    # owner: "the i overlay should narrow to something that fits").
+    ".riview-lattice-info { color: #ffffb5; font-size: 1.6em; "
+    "background-color: rgba(70, 70, 70, 0.65); "
+    "padding: 12px 20px; border-radius: 8px; }")
 # The bounded tile-decode backlog (§5.14/§12.5, the rev-1.12 manual-testing
 # finding): at most this many tile decodes queued or running, ordered nearest
 # the selection's row first, topped up as results arrive — a huge viewport
@@ -268,24 +346,53 @@ HELP_TEXT = (
     "  h / ?            show this help\n"
     "  i                show prompt information\n"
     "  v                preview on/off\n"
-    "  t                thumbnail grid on/off\n"
+    "  t                thumbnail view on/off\n"
+    "  g                grid view on/off\n"
     "  m / Ctrl+Right   next model, same prompt (M / Ctrl+Left: previous)\n"
     "  Ctrl+Down / Up   next / previous prompt, same model\n"
     "  b / B            next / previous batch image, same model & prompt\n"
     "  q                quit")
 
-# R32 grid variant (§5.14, rev 1.12): the keyboard help overlay text
-# while the grid view is displayed — normative (spec §5.14).
+# R32 grid variant (§5.14, rev 1.12; renamed rev 1.15, R52): the keyboard
+# help overlay text while the THUMBNAIL view is displayed — normative
+# (spec §5.14). The Home/End lines are the rev-1.15 row semantics (R58).
 GRID_HELP_TEXT = (
     "Keys\n"
     "  Right / Left     select newer / older tile\n"
     "  Up / Down        select one row up / down\n"
-    "  Home / End       select oldest / newest tile\n"
+    "  Home / End       start / end of the current row\n"
+    "  Ctrl+Home / End  the very first / last tile\n"
     "  Enter / t        display the selected image\n"
-    "  Esc              leave the grid (back to the pinned image)\n"
+    "  g                switch to the grid view\n"
+    "  Esc              leave the thumbnail view (pinned image)\n"
     "  z / Shift+Z      tile size up / down (64–512 px)\n"
     "  Ctrl+wheel       tile size up / down (64–512 px, clamped)\n"
-    "  v                preview on/off (session grid status)\n"
+    "  v                preview on/off (session status)\n"
+    "  f                toggle full screen\n"
+    "  h / ?            show this help\n"
+    "  q                quit")
+
+# R32 grid-view variant (§5.17, rev 1.15): the keyboard help overlay text
+# while the GRID VIEW (the prompt × model lattice) is displayed —
+# normative (spec §5.17).
+LATTICE_HELP_TEXT = (
+    "Keys\n"
+    "  Right / Left     select next / previous column\n"
+    "  Up / Down        select next / previous row\n"
+    "  Shift+cursor     nearest cell with an image\n"
+    "  Home / End       start / end of the current row\n"
+    "  Ctrl+Home / End  the very first / last cell\n"
+    "  b / B            cycle the selected cell's stack\n"
+    "  n                this cell follows the newest image\n"
+    "  Shift+N          every cell follows the newest image\n"
+    "  x                transpose rows and columns\n"
+    "  i                show this cell's prompt and model\n"
+    "  Enter / g        display the shown image\n"
+    "  t                switch to the thumbnail view\n"
+    "  Esc              leave the grid view (pinned image)\n"
+    "  z / Shift+Z      tile size up / down (64–512 px)\n"
+    "  Ctrl+wheel       tile size up / down (64–512 px, clamped)\n"
+    "  v                preview on/off (session status)\n"
     "  f                toggle full screen\n"
     "  h / ?            show this help\n"
     "  q                quit")
@@ -954,6 +1061,85 @@ class MatrixState:
         """R50: any keypress / pointer interaction — the queued jump
         dies; the indexing itself is untouched."""
         self.queue = None
+
+
+# -- Grid view: the lattice (R52–R59, rev 1.15) -----------------------------
+
+def lattice_axes(matrix, transpose=False):
+    """R54 (§5.17): the lattice's visual axes from the matrix —
+    (x_axis, y_axis): rows = prompts and columns = models by default
+    (the spatial match with the single-view chords: Ctrl+Down = next
+    prompt = downward); `x` transposes (the axes exchange)."""
+    prompts, models = matrix[0], matrix[1]
+    return (prompts, models) if transpose else (models, prompts)
+
+
+def lattice_pos(matrix, transpose, cell):
+    """The (col, row) of a cell — None when the cell is not in the
+    matrix (an empty-matrix guard for the callers)."""
+    prompts, models = matrix[0], matrix[1]
+    try:
+        pi, mi = prompts.index(cell[0]), models.index(cell[1])
+    except ValueError:
+        return None
+    return (pi, mi) if transpose else (mi, pi)
+
+
+def lattice_cell_at(matrix, transpose, col, row):
+    """The cell at a lattice position — None out of range. The cell is
+    always the (prompt, model) pair: transposed, the column indexes the
+    prompt axis and the row the model axis (the axes exchange)."""
+    x_axis, y_axis = lattice_axes(matrix, transpose)
+    if not (0 <= col < len(x_axis) and 0 <= row < len(y_axis)):
+        return None
+    if transpose:
+        return (x_axis[col], y_axis[row])
+    return (y_axis[row], x_axis[col])
+
+
+def lattice_move(col, row, cols, rows, dcol, drow):
+    """R56 (§5.17): cell-by-cell movement along the visual geometry,
+    clamped at the lattice's edges, no wrap; the selection may rest on
+    EMPTY cells (the fixed lattice's spatial mapping requires it).
+    Returns the new (col, row) — the same position when clamped."""
+    return (max(0, min(cols - 1, col + dcol)),
+            max(0, min(rows - 1, row + drow)))
+
+
+def lattice_skip(col, row, cols, rows, dcol, drow, has_image):
+    """R56: `Shift+cursor` — the nearest cell in the direction that
+    actually has an image (the owner: jump over long stretches of
+    missing images). has_image(col, row) -> bool. None when no member
+    exists that way (a silent no-op, R51's convention)."""
+    c, r = col + dcol, row + drow
+    while 0 <= c < cols and 0 <= r < rows:
+        if has_image(c, r):
+            return (c, r)
+        c, r = c + dcol, r + drow
+    return None
+
+
+def lattice_row_end(col, row, cols, to_end):
+    """R56/R58: `Home`/`End` — the start/end of the current VISUAL row
+    (the word-processor convention; the owner)."""
+    return (0 if to_end < 0 else cols - 1, row)
+
+
+def lattice_page(row, rows, vis_rows, drow):
+    """R56: `PgUp`/`PgDn` — page visual rows (one row less than the
+    full view, the rev-1.13 precedent), clamped, column-keeping."""
+    step = max(1, vis_rows - 1) * drow
+    return max(0, min(rows - 1, row + step))
+
+
+def lattice_shown_path(cell_list, pinned):
+    """R55 (§5.17): the image a cell shows — the PINNED path when it is
+    still a member of the cell (version drift shows the current
+    version — matching is by path), else the NEWEST member (the cell's
+    mtime-last entry — follow-newest, the default state)."""
+    if pinned is not None and pinned in cell_list:
+        return pinned
+    return cell_list[-1] if cell_list else None
 
 
 def scan_candidates(dir_path, exts, target_file=None):
@@ -1652,26 +1838,59 @@ def menu_items_main(*, fullscreen=False, live=False, cycle=False,
                       "hide preview" if pip_visible else "show preview",
                       "v"))
     if not grid_active:
-        items.append(("grid", "show thumbnail grid", "t"))
+        items.append(("grid", "show thumbnail view", "t"))
+        items.append(("lattice", "show grid view", "g"))
     items.append(("quit", "quit", "q"))
     return items
 
 
 def menu_items_grid(*, fullscreen=False, preview_mode=False,
                     pip_visible=False):
-    """R42 (rev 1.13, §5.15): the grid right-click menu as pure data —
-    the closed grid key set's discoverable actions (no navigation, no
-    delete/undo); `preview` joined at rev 1.13 (v is active in grid
-    view). The hint for `leave` is Esc because t now means accept."""
+    """R42 (rev 1.13, §5.15): the THUMBNAIL view's right-click menu as
+    pure data — the closed view key set's discoverable actions (no
+    navigation, no delete/undo); `preview` joined at rev 1.13 (v is
+    active in the view). The hint for `leave` is Esc because t now
+    means accept. Renamed rev 1.15 (R52)."""
     return [
         ("open", "show this image", "Enter"),
         ("fullscreen",
          "exit fullscreen" if fullscreen else "enter fullscreen", "f"),
         ("preview",
          "hide preview" if pip_visible else "show preview", "v"),
-        ("leave", "leave thumbnail grid", "Esc"),
+        ("lattice", "switch to the grid view", "g"),
+        ("leave", "leave thumbnail view", "Esc"),
         ("quit", "quit", "q"),
     ]
+
+
+def menu_items_lattice(*, fullscreen=False, info_visible=False,
+                       has_cells=False, sel_has_image=False,
+                       preview_mode=False, pip_visible=False):
+    """R52–R59 (rev 1.15, §5.15): the GRID VIEW's right-click menu as
+    pure data — no navigation (the standing rule: no b/B cycling, no
+    n/Shift+N), no delete/undo; the transpose joins (the owner's menu
+    entry); `show this image` hides on an empty cell (A1); `preview`
+    joined with the PiP-consistency fix (the shared session status,
+    rev 1.15)."""
+    items = []
+    if sel_has_image:
+        items.append(("open", "show this image", "Enter"))
+    if has_cells:
+        items.append(("transpose", "transpose rows and columns", "x"))
+    items.append(("cellinfo",
+                  "hide cell information" if info_visible
+                  else "show cell information", "i"))
+    if preview_mode:
+        items.append(("preview",
+                      "hide preview" if pip_visible else "show preview",
+                      "v"))
+    items.append(("fullscreen",
+                  "exit fullscreen" if fullscreen else "enter fullscreen",
+                  "f"))
+    items.append(("thumb", "switch to the thumbnail view", "t"))
+    items.append(("leave", "leave grid view", "Esc"))
+    items.append(("quit", "quit", "q"))
+    return items
 
 
 def feedback_message(key, effective, cycle_s):
@@ -2721,6 +2940,27 @@ def _gui_classes():
             self._matrix_idle_id = None
             self._matrix_last_indicate = 0.0
             self._matrix_line_shown = False
+            # Grid view (R52–R59, rev 1.15): the lattice state — the
+            # shown-image map (cell -> pinned path; ABSENT = follow
+            # newest), the transpose flag, the two-axis pixel offset,
+            # and the selection (col, row). The tile size, the session
+            # tile cache, the decode generation family and the canvas
+            # poll are SHARED with the thumbnail view (mutually
+            # exclusive display faces).
+            self._lattice_active = False
+            self._lattice_transposed = False
+            self._lattice_shown = {}
+            self._lattice_sel = None
+            self._lattice_geom = None
+            self._lattice_off = (0, 0)
+            self._lattice_children = []
+            self._lattice_sel_child = None
+            self._lattice_info_visible = False
+            self._lattice_last_canvas = None
+            # The deferred click-leave state (rev 1.15):
+            self._lattice_leave_pending = False
+            self._lattice_leave_id = None
+            self._lattice_leave_fallback_id = None
             # Keypress feedback (rev 1.7, R30): the pending
             # 1 s hide timeout (None when no overlay is up); the STICKY
             # flag (rev 1.14, R50) marks the persistent please-wait
@@ -2852,6 +3092,29 @@ def _gui_classes():
 
             overlay.add_overlay(wrap)
 
+            # -- grid view lattice (R52–R59, rev 1.15) -----------------
+            # The prompt × model thumbnail lattice: a second windowed
+            # Gtk.Fixed (the thumbnail view's proven container — the
+            # minimum is bounded by the window, clipped to the canvas);
+            # the two views are mutually exclusive display faces sharing
+            # the tile size, the session tile cache, the decode
+            # generation family and the canvas poll. Added BEFORE the
+            # PiP frame (the thumbnail container's own layer position):
+            # the lattice is an OPAQUE surface — added after the PiP it
+            # would render ON TOP of it and hide it (the rev-1.15
+            # owner's find: the PiP showed in the thumbnail view but
+            # not in the grid view).
+            self._lattice_fixed = Gtk.Fixed()
+            self._lattice_fixed.add_css_class("riview-grid")
+            self._lattice_fixed.set_visible(False)
+            overlay.add_overlay(self._lattice_fixed)
+            overlay.set_clip_overlay(self._lattice_fixed, True)
+            lw = Gtk.EventControllerScroll.new(
+                Gtk.EventControllerScrollFlags.VERTICAL
+                | Gtk.EventControllerScrollFlags.HORIZONTAL)
+            lw.connect("scroll", self._lattice_wheel)
+            self._lattice_fixed.add_controller(lw)
+
             # -- preview PiP overlay (R38, rev 1.11, §5.13) -----------------
             # The newest settled preview file as a thumbnail in the
             # canvas's top-right corner (24 logical px margins); hidden
@@ -2907,6 +3170,22 @@ def _gui_classes():
             self._matrix_line.set_margin_bottom(MATRIX_LINE_MARGIN)
             self._matrix_line.set_visible(False)
             overlay.add_overlay(self._matrix_line)
+
+            # -- grid view `i` overlay (R57, rev 1.15) ------------------
+            # The position overlay: the coordinate line, the model file
+            # name and the row's prompt text — its OWN styling (1.6 em,
+            # twice the first draft — the owner), word-wrapping and
+            # narrowing to its content (set_max_width_chars at 60 % of
+            # the canvas, applied per text update).
+            self._lattice_info_label = Gtk.Label()
+            self._lattice_info_label.add_css_class("riview-lattice-info")
+            self._lattice_info_label.set_wrap(True)
+            self._lattice_info_label.set_wrap_mode(Pango.WrapMode.WORD)
+            self._lattice_info_label.set_justify(Gtk.Justification.CENTER)
+            self._lattice_info_label.set_halign(Gtk.Align.CENTER)
+            self._lattice_info_label.set_valign(Gtk.Align.END)
+            self._lattice_info_label.set_visible(False)
+            overlay.add_overlay(self._lattice_info_label)
 
             # -- keyboard help overlay (R32, §5.9) ----------------------
             # Centered on the canvas, normal font size (1× — not R30's
@@ -3503,13 +3782,16 @@ def _gui_classes():
             main display either way."""
             if not self.preview_mode:
                 return
-            if self.grid_active:
-                # rev 1.13 (R38/§5.14): v is ACTIVE in grid view — it
-                # toggles the SESSION-PERSISTENT grid preview status
-                # (the D25 model: remembered across leave/re-enter,
-                # reset on relaunch). The main view's pip_enabled /
-                # _pip_visible are untouched; the entry snapshot
-                # restores them on leave. The state-change-only
+            if self.grid_active or self._lattice_active:
+                # rev 1.13 (R38/§5.14): v is ACTIVE in the thumbnail view
+                # — it toggles the SESSION-PERSISTENT grid preview status
+                # (remembered across leave/re-enter, reset on relaunch).
+                # Rev 1.15: the GRID VIEW shares the same status (the
+                # owner's consistency find: "the preview PiP does not
+                # show on the grid. But it exists in thumbnail view") —
+                # one status, both display faces. The main view's
+                # pip_enabled / _pip_visible are untouched; the entry
+                # snapshot restores them on leave. The state-change-only
                 # feedback rule applies as in the single view.
                 self._grid_pip_visible = not self._grid_pip_visible
                 if self._grid_pip_visible:
@@ -3806,6 +4088,845 @@ def _gui_classes():
                 self._update_cycle_indicator()
             self.on_rescan()
 
+        # -- grid view: the lattice (R52–R59, rev 1.15) ----------------------
+        def _lattice_enter(self):
+            """g (R53, §5.17): enter the grid view — the D27 leave model
+            verbatim (the pin is the revert target; from cycle mode g
+            exits cycle first; the waiting state pins nothing — the pin
+            is kept as-is). The selection starts on the DISPLAYED
+            image's cell (the non-member/no-display fallback: the newest
+            member's cell). The shown-state map RESETS: every cell
+            follows the newest EXCEPT the entry cell, which is pinned to
+            the entry image when that is a member (R55 — the owner's
+            a)/b) combination). P6: the PiP and the info overlays hide
+            on entry and restore unchanged on leave. No R30 feedback —
+            the view appearing is the visible change."""
+            if self.mode == "none" or self.decoder is None:
+                return
+            if not self._mstate.ready:
+                # R53: while indexing — pin + queue the entry (the R50
+                # contract; the completion path enters the grid).
+                if self.snapshot is not None:
+                    self.pinned_path = self.snapshot.path
+                self._mstate.queue = ("gview",)
+                self._show_feedback(PW_TEXT, sticky=True)
+                return
+            if self.cycle_mode:
+                self._cycle_stop()
+            if self.snapshot is not None:
+                self.pinned_path = self.snapshot.path
+            self._pip_restore = self._pip_visible
+            if self._pip_visible:
+                self._pip_disable()
+            if self._grid_pip_visible:
+                self._pip_ensure_visible()
+            self._grid_hides_pip = True
+            self._info_restore = self._info_visible
+            self._info_restore_mode = self._info_extended
+            if self._info_visible:
+                self._hide_info()
+            self._lattice_info_visible = False
+            self._lattice_info_label.set_visible(False)
+            self._grid_gen_advance()
+            self._lattice_active = True
+            self._layer_push("grid")
+            self._lattice_fixed.set_visible(True)
+            # The shown-state reset (R55): all cells follow newest; the
+            # ENTRY cell (the displayed image's) is pinned to its image.
+            self._lattice_shown = {}
+            sel = None
+            snap = self.snapshot
+            if snap is not None:
+                cell = self._mstate.cache.get(
+                    (snap.path, snap.mtime_ns, snap.size))
+                if cell is not None:
+                    self._lattice_shown[cell] = snap.path
+                    sel = lattice_pos(self._mstate.matrix,
+                                      self._lattice_transposed, cell)
+            if sel is None:
+                # The fallback: the newest member's cell — the cell of
+                # the member image with the greatest (mtime, path).
+                newest = None
+                best = None
+                for cellk, lst in self._mstate.matrix[2].items():
+                    p = lst[-1] if lst else None
+                    if p is None:
+                        continue
+                    k = self._obs_key(p)
+                    if best is None or k > best:
+                        best, newest = k, cellk
+                sel = (lattice_pos(self._mstate.matrix,
+                                   self._lattice_transposed, newest)
+                       if newest else (0, 0))
+            self._lattice_sel = sel or (0, 0)
+            self.on_rescan()
+            self._lattice_refresh(center=True)
+            self._grid_start_poll()
+
+        def _obs_key(self, path):
+            obs = self.observer.get(path)
+            return (obs.mtime_ns if obs else 0, path)
+
+        def _lattice_teardown(self):
+            """The mechanical half of leaving the grid view (also the
+            switch-to-thumbnail path): hide it, stop the poll, supersede
+            the tile-decode batch, drop the per-visit state (the shown
+            map RESETS — the next entry starts fresh, R55; the session
+            tile cache persists)."""
+            self._lattice_active = False
+            if "grid" in self._layers:
+                self._layers.remove("grid")
+            self._lattice_fixed.set_visible(False)
+            self._grid_stop_poll()
+            self._grid_gen_advance()
+            for child in self._lattice_children:
+                self._lattice_fixed.remove(child)
+            self._lattice_children = []
+            self._lattice_sel = None
+            self._lattice_geom = None
+            self._lattice_off = (0, 0)
+            self._lattice_sel_child = None
+            self._lattice_shown = {}
+            self._lattice_info_visible = False
+            self._lattice_info_label.set_visible(False)
+            self._grid_hides_pip = False
+            self._lattice_last_canvas = None
+            # The deferred click-leave (the rev-1.15 click mechanism):
+            self._lattice_leave_pending = False
+            if self._lattice_leave_id is not None:
+                GLib.source_remove(self._lattice_leave_id)
+                self._lattice_leave_id = None
+            if self._lattice_leave_fallback_id is not None:
+                GLib.source_remove(self._lattice_leave_fallback_id)
+                self._lattice_leave_fallback_id = None
+
+        def _lattice_leave(self):
+            """Esc / a successful Enter/g (R53): the D27 leave model —
+            display the pinned image (the snapshot was never replaced by
+            lattice traffic), restore the hidden PiP/info overlays
+            unchanged (P6), re-assert the display state, and rescan. The
+            single-view header is re-asserted here too (the rev-1.14
+            leave fix — no _on_load_ok fires for an instant
+            re-appearance)."""
+            if not self._lattice_active:
+                return
+            self._pin_priority = True
+            self._lattice_teardown()
+            if self._pip_restore:
+                self._pip_ensure_visible()
+            elif self._pip_visible:
+                self._pip_disable()
+            self._pip_restore = False
+            if self._info_restore:
+                self._show_info(self._info_restore_mode)
+            self._info_restore = False
+            self._info_restore_mode = False
+            if self.snapshot is None and self.mode != "none":
+                if self.image_gone:
+                    self.show_image_gone()
+                else:
+                    self.show_waiting(None)
+            if self.snapshot is not None:
+                name = os.path.basename(self.snapshot.path)
+                self.title_widget.set_title(name)
+                self.set_title(name)
+                self._update_cycle_indicator()
+            self.on_rescan()
+
+        def _lattice_accept(self):
+            """g / Enter / the click (R53/R55): display the selected
+            cell's SHOWN image (ordinary load, manual pin) and leave —
+            the D27 accept; a no-op on an empty cell."""
+            matrix = self._mstate.matrix
+            if matrix is None or self._lattice_sel is None:
+                return
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel)
+            lst = matrix[2].get(cell) if cell else None
+            if not lst:
+                return
+            path = lattice_shown_path(lst, self._lattice_shown.get(cell))
+            if path is None:
+                return
+            self.pinned_path = path
+            self.current_gen += 1
+            self.decoder.request(self.current_gen, path,
+                                 *self.decode_target())
+            self._lattice_leave()
+
+        def _lattice_layout(self):
+            """R54: the lattice's geometry from the CANVAS allocation —
+            cols/rows from the axes, the fixed pitch positions, the
+            content bounds for the clamped two-axis scroll. NO centring
+            (the explicit exclusion of the thumbnail view's rule):
+            column k sits at x = k × pitch."""
+            w = self._canvas.get_width()
+            h = self._canvas.get_height()
+            if not w or not h:
+                w = self._init_w
+                h = max(1, self._init_h - 47)
+            w, h = int(w), int(h)
+            matrix = self._mstate.matrix
+            x_axis, y_axis = lattice_axes(matrix, self._lattice_transposed)
+            cols, rows = max(1, len(x_axis)), max(1, len(y_axis))
+            tile = self._grid_tile
+            self._lattice_geom = (cols, rows, tile, w, h)
+            return cols, rows, tile + GRID_GAP_PX, w, h
+
+        def _lattice_refresh(self, ensure=False, center=False):
+            """Re-derive the lattice from the ready matrix (every rescan:
+            the axes append, existing cells never move — R54), realize
+            the visible cells' widgets, move the outline, assert the
+            all-empty message, request the visible decodes, and update
+            the header. ensure: the offset may move to keep the
+            selection visible (movement/x); center: the ENTRY rule."""
+            if not self._lattice_active or self._mstate.matrix is None:
+                return
+            cols, rows, pitch, w, h = self._lattice_layout()
+            tile = self._grid_tile
+            content_w = max(0, cols * pitch - GRID_GAP_PX)
+            content_h = max(0, rows * pitch - GRID_GAP_PX)
+            # The whole-lattice centring (rev 1.15, the owner's
+            # refinement: "If the window is larger than what is required
+            # for the grid, wouldn't it be nicer to centre the grid?") —
+            # the leftover space pads EQUALLY on both sides per axis, so
+            # a small lattice sits centred in a fullscreen window
+            # instead of sticking to the top-left corner. The INTERNAL
+            # structure stays fixed (the columns never reflow — the
+            # original R54 requirement); only the BLOCK's placement is
+            # padded. A scrolling axis pads zero automatically (the
+            # max(0, …) floor).
+            pad_x = max(0, (w - content_w) // 2)
+            pad_y = max(0, (h - content_h) // 2)
+            self._lattice_pad = (pad_x, pad_y)
+            total_w = content_w + 2 * pad_x
+            total_h = content_h + 2 * pad_y
+            ox, oy = self._lattice_off
+            # The outline OVERSCROLL band (rev 1.15, the owner's find —
+            # the thumbnail view's rev-1.12.1 rule mirrored): the offset
+            # may reach GRID_OUTLINE_PX beyond the content on every side,
+            # so the 4 px selection outline of a leftmost/topmost cell is
+            # never cropped (the PERMANENT legal range; the wheel clamps
+            # to the same band).
+            ox = max(-GRID_OUTLINE_PX,
+                     min(ox, max(0, total_w - w) + GRID_OUTLINE_PX))
+            oy = max(-GRID_OUTLINE_PX,
+                     min(oy, max(0, total_h - h) + GRID_OUTLINE_PX))
+            sel = self._lattice_sel
+            if ensure and sel is not None:
+                sc, sr = sel
+                x0, x1 = pad_x + sc * pitch, pad_x + sc * pitch + tile
+                y0, y1 = pad_y + sr * pitch, pad_y + sr * pitch + tile
+                if x0 - GRID_OUTLINE_PX < ox:
+                    ox = max(-GRID_OUTLINE_PX, x0 - GRID_OUTLINE_PX)
+                elif x1 + GRID_OUTLINE_PX > ox + w:
+                    ox = min(max(0, total_w - w) + GRID_OUTLINE_PX,
+                             x1 + GRID_OUTLINE_PX - w)
+                if y0 - GRID_OUTLINE_PX < oy:
+                    oy = max(-GRID_OUTLINE_PX, y0 - GRID_OUTLINE_PX)
+                elif y1 + GRID_OUTLINE_PX > oy + h:
+                    oy = min(max(0, total_h - h) + GRID_OUTLINE_PX,
+                             y1 + GRID_OUTLINE_PX - h)
+            if center and sel is not None:
+                sc, sr = sel
+                ox = max(-GRID_OUTLINE_PX,
+                         min(pad_x + sc * pitch - (w - tile) // 2,
+                             max(0, total_w - w) + GRID_OUTLINE_PX))
+                oy = max(-GRID_OUTLINE_PX,
+                         min(pad_y + sr * pitch - (h - tile) // 2,
+                             max(0, total_h - h) + GRID_OUTLINE_PX))
+            self._lattice_off = (ox, oy)
+            # The realized window: the cells intersecting the viewport
+            # (± one margin row/column) — the pad shifts the cell
+            # coordinates, so the window math subtracts it.
+            c0 = max(0, (ox - pad_x) // pitch - 1)
+            c1 = min(cols - 1, (ox - pad_x + w) // pitch + 1)
+            r0 = max(0, (oy - pad_y) // pitch - 1)
+            r1 = min(rows - 1, (oy - pad_y + h) // pitch + 1)
+            cells = self._mstate.matrix[2]
+            pool = {}
+            for ch in self._lattice_children:
+                pool[getattr(ch, "_riview_lid", None)] = ch
+            new_children = []
+            badge_requests = []
+            for r in range(r0, r1 + 1):
+                for c in range(c0, c1 + 1):
+                    cell = lattice_cell_at(self._mstate.matrix,
+                                           self._lattice_transposed,
+                                           c, r)
+                    lst = cells.get(cell) if cell else None
+                    path = (lattice_shown_path(
+                        lst, self._lattice_shown.get(cell))
+                        if lst else None)
+                    obs = self.observer.get(path) if path else None
+                    version = ((obs.mtime_ns, obs.size)
+                               if obs else (-1, -1))
+                    # The identity is VERSION-KEYED (a rewritten file
+                    # re-decodes — the stale-thumbnail guard; the
+                    # thumbnail view's tile4 lid has the same property).
+                    lid = (cell, path, version[0], version[1], tile)
+                    x = pad_x + c * pitch - ox
+                    y = pad_y + r * pitch - oy
+                    child = pool.pop(lid, None)
+                    if child is None:
+                        child = self._lattice_make_child(cell, path,
+                                                         tile, lst)
+                        self._lattice_fixed.put(child, x, y)
+                    else:
+                        self._lattice_fixed.move(child, x, y)
+                    child._riview_lid = lid
+                    new_children.append(child)
+                    if lst and len(lst) > 1:
+                        badge_requests.append((cell, lst, x, y))
+            # The badges LAST (rev 1.15 fix, the owner's find): a
+            # rebuilt tile child is put AFTER an earlier badge and
+            # GTK4's Fixed stacks by insertion order — the badge would
+            # vanish UNDER the new tile. Remove+re-put restacks every
+            # badge on top.
+            for cell, lst, x, y in badge_requests:
+                bid = (cell, "badge", tile)
+                bx, by = x + tile - BADGE_PX, y
+                bchild = pool.pop(bid, None)
+                if bchild is not None:
+                    self._lattice_fixed.remove(bchild)
+                else:
+                    bchild = self._lattice_make_badge(cell, lst)
+                self._lattice_fixed.put(bchild, bx, by)
+                bchild._riview_lid = bid
+                new_children.append(bchild)
+            for ch in pool.values():
+                self._lattice_fixed.remove(ch)
+            self._lattice_children = new_children
+            self._lattice_outline()
+            if not cells:
+                self.waiting_label.set_text("Waiting for images…")
+                self.waiting_label.set_visible(True)
+            else:
+                self.waiting_label.set_visible(False)
+            self._lattice_request_visible()
+            self._lattice_header_update()
+            # R57 (rev 1.15): the `i` overlay FOLLOWS the selection —
+            # its text re-applies on every refresh while visible (the
+            # owner's find: the information stayed on the cell it was
+            # opened on).
+            if self._lattice_info_visible:
+                self._lattice_info_apply()
+
+        def _lattice_make_child(self, cell, path, tile, lst):
+            """One lattice cell widget (§12.13): a Gtk.Box wrapping a
+            Gtk.Picture for a member cell (the shown image; the same
+            proven plain-texture path), or the EMPTY-cell box (darker,
+            dashed outline — R54); a stack (≥ 2 images) carries the
+            count badge (a circular top-right overlay, R55)."""
+            if path is None:
+                child = Gtk.Box()
+                child.add_css_class("riview-lattice-empty")
+                child.set_size_request(tile, tile)
+                child._riview_cell = cell
+                return child
+            obs = self.observer.get(path)
+            version = ((obs.mtime_ns, obs.size) if obs else (-1, -1))
+            child = self._grid_make_child(
+                (path, version[0], version[1], tile))
+            child._riview_cell = cell
+            return child
+
+        def _badge_texture(self, count):
+            """The stack count badge's texture (R55) — the PangoCairo
+            render (a display-independent cairo image surface), cached
+            per count. THE SEAM: the headless tests stub this to return
+            None (set_paintable(None) is a legal empty picture) — the
+            real Gdk.Texture.new_for_pixbuf needs the GSK renderer and
+            SEGFAULTS without one (the rev-1.15 finding; the same
+            reason _grid_texture is a seam, §12.5)."""
+            return lattice_badge_texture(count)
+            obs = self.observer.get(path)
+            version = ((obs.mtime_ns, obs.size) if obs else (-1, -1))
+            self._grid_paint(child, (path, version[0], version[1], tile))
+            return child
+
+        def _lattice_make_badge(self, cell, lst):
+            """The stack count badge (R55): a separate child widget at
+            the cell's top-right corner — a Gtk.Picture with the
+            cached PangoCairo-rendered texture (the seam returns None
+            headless → an empty box; the REAL badge shows the amber
+            circle with the count)."""
+            child = Gtk.Box()
+            child.add_css_class("riview-lattice-badge")
+            child.set_size_request(BADGE_PX, BADGE_PX)
+            tex = self._badge_texture(len(lst))
+            if tex is not None:
+                pic = Gtk.Picture()
+                pic.set_paintable(tex)
+                pic.set_size_request(BADGE_PX, BADGE_PX)
+                child.append(pic)
+            child._riview_cell = cell
+            return child
+
+        def _lattice_outline(self):
+            """The selection indication (R56): the thumbnail view's 4 px
+            pale-yellow outline on the selected cell — empty cells
+            included (the selection may rest on them)."""
+            new_child = None
+            if self._lattice_sel is not None:
+                sel_cell = lattice_cell_at(
+                    self._mstate.matrix, self._lattice_transposed,
+                    *self._lattice_sel)
+                for ch in self._lattice_children:
+                    if getattr(ch, "_riview_cell", None) == sel_cell:
+                        new_child = ch
+                        break
+            if new_child is not self._lattice_sel_child:
+                if self._lattice_sel_child is not None:
+                    self._lattice_sel_child.remove_css_class(
+                        "riview-grid-sel")
+                if new_child is not None:
+                    new_child.add_css_class("riview-grid-sel")
+                self._lattice_sel_child = new_child
+
+        def _lattice_request_visible(self):
+            """On-demand tile decode for the visible member cells (R54),
+            the bounded backlog shared with the thumbnail view (§12.5):
+            at most GRID_DECODE_BACKLOG decodes queued or running,
+            nearest the selection first; cached tiles repaint from the
+            cache; failed versions show the placeholder (R15)."""
+            if self._mstate.matrix is None:
+                return
+            cols, rows, tile, w, h = self._lattice_geom
+            pitch = tile + GRID_GAP_PX
+            ox, oy = self._lattice_off
+            c0 = max(0, ox // pitch)
+            c1 = min(cols - 1, (ox + w) // pitch)
+            r0 = max(0, oy // pitch)
+            r1 = min(rows - 1, (oy + h) // pitch)
+            sel = self._lattice_sel or (0, 0)
+            needed = []
+            for r in range(r0, r1 + 1):
+                for c in range(c0, c1 + 1):
+                    cell = lattice_cell_at(self._mstate.matrix,
+                                           self._lattice_transposed, c, r)
+                    lst = self._mstate.matrix[2].get(cell) if cell else None
+                    if not lst:
+                        continue
+                    path = lattice_shown_path(
+                        lst, self._lattice_shown.get(cell))
+                    obs = self.observer.get(path)
+                    mtime = obs.mtime_ns if obs else -1
+                    size = obs.size if obs else -1
+                    key = (path, mtime, size, tile)
+                    if key in self._grid_cache:
+                        continue
+                    if (path, mtime, size) in self.failed_versions:
+                        self._grid_cache[key] = _GRID_FAILED
+                        continue
+                    if path in self._grid_inflight:
+                        continue
+                    dist = abs(c - sel[0]) + abs(r - sel[1])
+                    needed.append((dist, path))
+            budget = GRID_DECODE_BACKLOG - len(self._grid_inflight)
+            needed.sort(key=lambda it: it[0])
+            for _d, path in needed[:max(0, budget)]:
+                self._grid_inflight.add(path)
+                self.decoder.request(self.grid_gen, path, tile, tile)
+
+        def _lattice_move(self, dcol, drow, skip=False):
+            """R56: a movement keypress — cell-by-cell (clamped, the
+            selection may rest on empty cells) or, with `skip` (the
+            Shift+cursor form), to the nearest cell with an image in
+            that direction. No R30 feedback — the selection moving IS
+            the feedback."""
+            if self._mstate.matrix is None or self._lattice_sel is None:
+                return
+            cols, rows, _t, _w, _h = self._lattice_geom
+            c, r = self._lattice_sel
+            if skip:
+                def has_image(cc, rr):
+                    cell = lattice_cell_at(self._mstate.matrix,
+                                           self._lattice_transposed,
+                                           cc, rr)
+                    return bool(cell and self._mstate.matrix[2].get(cell))
+                res = lattice_skip(c, r, cols, rows, dcol, drow, has_image)
+                if res is None:
+                    return              # no member that way: silent
+                self._lattice_sel = res
+            else:
+                self._lattice_sel = lattice_move(c, r, cols, rows,
+                                                 dcol, drow)
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_home_end(self, to_end, ctrl=False):
+            """R56: `Home`/`End` — the current VISUAL row's start/end;
+            with Ctrl (R56): the lattice's corners (top-left /
+            bottom-right)."""
+            if self._mstate.matrix is None or self._lattice_sel is None:
+                return
+            cols, rows, _t, _w, _h = self._lattice_geom
+            c, r = self._lattice_sel
+            if ctrl:
+                self._lattice_sel = ((0, 0) if to_end < 0
+                                     else (cols - 1, rows - 1))
+            else:
+                self._lattice_sel = lattice_row_end(c, r, cols, to_end)
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_page(self, drow):
+            """R56: `PgUp`/`PgDn` — page visual rows (one row less than
+            the full view, the rev-1.13 precedent), column-keeping."""
+            if self._mstate.matrix is None or self._lattice_sel is None:
+                return
+            cols, rows, tile, w, h = self._lattice_geom
+            vis_rows = max(1, h // (tile + GRID_GAP_PX))
+            c, r = self._lattice_sel
+            self._lattice_sel = (c, lattice_page(r, rows, vis_rows, drow))
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_cycle(self, step):
+            """R55: `b`/`B` with the selection on a cell — cycle the
+            shown image within the cell's mtime list (clamped at the
+            cell's edges, silent no-ops there) and PIN the cell (the
+            auto-renew stops for it; `n` re-arms)."""
+            matrix = self._mstate.matrix
+            if matrix is None or self._lattice_sel is None:
+                return
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel)
+            lst = matrix[2].get(cell) if cell else None
+            if not lst:
+                return
+            cur = lattice_shown_path(lst, self._lattice_shown.get(cell))
+            i = lst.index(cur) if cur in lst else len(lst) - 1
+            j = max(0, min(len(lst) - 1, i + step))
+            if j == i:
+                return
+            self._lattice_shown[cell] = lst[j]   # pin (even at the newest)
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_follow(self, all_cells=False):
+            """R55: `n` — the selected cell follows the newest image
+            again; `Shift+N` — every cell does."""
+            if self._mstate.matrix is None:
+                return
+            if all_cells:
+                self._lattice_shown = {}
+            else:
+                cell = lattice_cell_at(
+                    self._mstate.matrix, self._lattice_transposed,
+                    *self._lattice_sel) if self._lattice_sel else None
+                if cell:
+                    self._lattice_shown.pop(cell, None)
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_transpose(self):
+            """R54: `x` — exchange rows and columns (session-
+            persistent); the SELECTION TRANSPOSES WITH THE GRID (the
+            owner's follow-up: "`x` should not only transpose the grid,
+            but also transpose the current selection, otherwise I loose
+            my position") — the selected CELL is kept and mapped to its
+            new position (the (col, row) tuple alone would land on a
+            different cell after the axes flip). The view re-lays out
+            and the selection is CENTRED (the owner's follow-up: the
+            orientation flip is disorienting — the selected cell
+            re-anchors the eye)."""
+            matrix = self._mstate.matrix
+            cell = (lattice_cell_at(matrix, self._lattice_transposed,
+                                    *self._lattice_sel)
+                    if (matrix and self._lattice_sel is not None) else None)
+            self._lattice_transposed = not self._lattice_transposed
+            if cell is not None:
+                pos = lattice_pos(matrix, self._lattice_transposed, cell)
+                if pos is not None:
+                    self._lattice_sel = pos
+            self._lattice_refresh(center=True)
+
+        def _lattice_info_apply(self):
+            """R57 (rev 1.15): (re)build the position overlay's text for
+            the CURRENT selection — called on the toggle AND on every
+            lattice refresh while visible (the owner's find: the
+            information must FOLLOW the selection, not stay on the cell
+            it was opened on). The wrap width is 60 % of the canvas (the
+            label narrows to its content via set_max_width_chars and
+            word-wraps — the owner: "the i overlay should narrow to
+            something that fits (and word-wrap the prompt)"); the height
+            budget is 40 % of the canvas (the elision, the R33 binary
+            search measured against the LATTICE label's own 1.6 em
+            styling); the bottom edge sits 22 % up (the R33 position
+            precedent)."""
+            matrix = self._mstate.matrix
+            if matrix is None or self._lattice_sel is None:
+                return
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel)
+            if cell is None:
+                return
+            prompts, models = matrix[0], matrix[1]
+            text = (f"model {models.index(cell[1]) + 1}/{len(models)}"
+                    f" · prompt {prompts.index(cell[0]) + 1}/{len(prompts)}"
+                    f"\n{cell[1]}\n{cell[0]}")
+            cw = self._canvas.get_width()
+            ch = self._canvas.get_height()
+            wrap_px = int(cw * 0.60)
+            chars = self._lattice_info_wrap_chars(wrap_px)
+            max_lines = self._lattice_info_max_lines(ch)
+            text = self._lattice_info_elide(text, max_lines, wrap_px)
+            self._lattice_info_label.set_max_width_chars(chars)
+            self._lattice_info_label.set_text(text)
+            self._lattice_info_label.set_margin_bottom(int(ch * 0.22))
+
+        def _lattice_info_wrap_chars(self, wrap_px):
+            """R57: the character budget for wrap_px of the lattice
+            info font (1.6 em) — measured with Pango against the
+            label's OWN styled context (the R33 pattern); a fixed
+            fallback when the size is not available yet."""
+            layout = self._lattice_info_label.create_pango_layout("0" * 20)
+            w, _h = layout.get_pixel_size()
+            avg = w // 20
+            if avg < 1:
+                avg = 12  # ≈ 0.55 × 22 px (1.6 em of a 14 px default)
+            return max(8, int(wrap_px / avg))
+
+        def _lattice_info_max_lines(self, canvas_h, frac=0.40):
+            """R57: the line budget for the overlay's 40 % height
+            fraction — the lattice info font's line height measured with
+            Pango, ×1.2 line spacing (the R33 pattern)."""
+            layout = self._lattice_info_label.create_pango_layout("x")
+            _w, lh = layout.get_pixel_size()
+            if lh < 1:
+                lh = 22  # 1.6 em of a 14 px default
+            return max(1, int(canvas_h * frac / (lh * 1.2)))
+
+        def _lattice_info_elide(self, text, max_lines, wrap_px):
+            """R57: truncate to at most max_lines wrapped lines (at
+            wrap_px wide), the last visible line ending in `…` — the
+            R33 binary search, measured against the LATTICE label's own
+            styling."""
+            layout = self._lattice_info_label.create_pango_layout(text)
+            layout.set_wrap(Pango.WrapMode.WORD)
+            layout.set_width(int(wrap_px * Pango.SCALE))
+            if layout.get_line_count() <= max_lines:
+                return text
+            lo, hi = 0, len(text)
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                layout.set_text(text[:mid] + "\u2026", -1)
+                if layout.get_line_count() <= max_lines:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            return text[:lo] + "\u2026"
+
+        def _lattice_info_toggle(self):
+            """R57: `i` in the grid view — the position overlay (the
+            coordinate line, the model file name, the row's prompt
+            text), persistent until i again; it works on empty cells
+            too (both identities are known). The text follows the
+            selection on every navigation (the refresh hook)."""
+            if self._lattice_info_visible:
+                self._lattice_info_visible = False
+                self._lattice_info_label.set_visible(False)
+                return
+            if self._mstate.matrix is None or self._lattice_sel is None:
+                return
+            self._lattice_info_visible = True
+            self._lattice_info_apply()
+            self._lattice_info_label.set_visible(True)
+
+        def _lattice_wheel(self, controller, dx, dy):
+            """R54: the two-axis scroll — the wheel moves vertically,
+            `Shift+wheel` horizontally, a horizontal tilt too; touchpad
+            deltas accumulate (no animation — the lattice scrolls
+            directly); Ctrl+wheel steps the tile ladder (clamped, the
+            shared D25 ladder). R50: a pointer scroll cancels the
+            queued jump first."""
+            self._matrix_cancel()
+            if not self._lattice_active or self._lattice_geom is None:
+                return True
+            try:
+                mods = int(controller.get_current_event_state())
+            except Exception:
+                mods = 0
+            if mods & int(Gdk.ModifierType.CONTROL_MASK):
+                self._lattice_tile_step(dy)
+                return True
+            d = dy if dy else dx
+            if not d:
+                return True
+            horizontal = (bool(mods & int(Gdk.ModifierType.SHIFT_MASK))
+                          or (dy == 0 and dx))
+            step = d * GRID_WHEEL_FRACTION * self._lattice_geom[4]
+            cols, rows, tile, w, h = self._lattice_geom
+            pitch = tile + GRID_GAP_PX
+            content_w = max(0, cols * pitch - GRID_GAP_PX)
+            content_h = max(0, rows * pitch - GRID_GAP_PX)
+            pad_x, pad_y = self._lattice_pad
+            total_w = content_w + 2 * pad_x
+            total_h = content_h + 2 * pad_y
+            ox, oy = self._lattice_off
+            if horizontal:
+                ox = max(-GRID_OUTLINE_PX,
+                         min(ox + int(step),
+                             max(0, total_w - w) + GRID_OUTLINE_PX))
+            else:
+                oy = max(-GRID_OUTLINE_PX,
+                         min(oy + int(step),
+                             max(0, total_h - h) + GRID_OUTLINE_PX))
+            self._lattice_off = (ox, oy)
+            self._lattice_refresh()
+            return True
+
+        def _lattice_tile_step(self, dy):
+            """Ctrl+wheel (R54): step the shared tile ladder, CLAMPED at
+            64/512 (no wrap — the R43 rule); the lattice re-lays out and
+            the selection is kept visible."""
+            sizes = GRID_TILE_SIZES
+            try:
+                i = sizes.index(self._grid_tile)
+            except ValueError:
+                i = sizes.index(GRID_TILE_DEFAULT)
+            j = i + (1 if dy < 0 else -1)
+            j = max(0, min(len(sizes) - 1, j))
+            if j == i:
+                return
+            self._grid_tile = sizes[j]
+            self._grid_gen_advance()
+            self._lattice_off = (0, 0)
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_click(self, x, y):
+            """R53/R55: a canvas press in the grid view (§4.5): the cell
+            under the press is selected and opened — the pin moves to
+            its shown image and the view leaves ON THE RELEASE (the
+            rev-1.13 mechanism mirrored: tearing the tree down during
+            the press breaks GTK's active-state accounting). A press on
+            an empty cell selects it (nothing to open); a press off the
+            lattice is ignored; a failed version is a no-op (R15, like
+            Enter). The gesture coordinates are FLOATS — int() them (the
+            rev-1.15 fix). The caller resets the R19 double-click
+            detector."""
+            if self._mstate.matrix is None or self._lattice_geom is None:
+                return
+            cols, rows, tile, w, h = self._lattice_geom
+            pitch = tile + GRID_GAP_PX
+            ox, oy = self._lattice_off
+            pad_x, pad_y = self._lattice_pad
+            c = int((x + ox - pad_x) // pitch)
+            r = int((y + oy - pad_y) // pitch)
+            cell = lattice_cell_at(self._mstate.matrix,
+                                   self._lattice_transposed, c, r)
+            if cell is None:
+                return
+            self._lattice_sel = (c, r)
+            lst = self._mstate.matrix[2].get(cell)
+            if not lst:
+                self._lattice_refresh()
+                return              # an empty cell: selected, not opened
+            path = lattice_shown_path(lst, self._lattice_shown.get(cell))
+            if (path, -1, -1) in self.failed_versions or any(
+                    v[0] == path for v in self.failed_versions):
+                return              # a failed version: nothing to show
+            self.pinned_path = path
+            # The display decode rides the leave rescan's pinned branch
+            # (priority — §12.4, it jumps the tile backlog).
+            self._pin_priority = True
+            # The leave waits for the RELEASE (the rev-1.13 mechanism):
+            self._lattice_leave_pending = True
+            if self._lattice_leave_fallback_id is None:
+                self._lattice_leave_fallback_id = GLib.timeout_add(
+                    300, self._lattice_leave_fallback)
+
+        def _lattice_leave_fallback(self):
+            """The deferred click-leave's safety net (the thumbnail
+            view's mechanism): fire the leave if the release never
+            arrived."""
+            self._lattice_leave_fallback_id = None
+            if self._lattice_leave_pending:
+                self._lattice_leave_pending = False
+                if self._lattice_leave_id is None:
+                    self._lattice_leave_id = GLib.idle_add(
+                        self._lattice_leave)
+            return False   # one-shot (the GLib timeout contract, §13.2)
+
+        def _lattice_click_select(self, x, y):
+            """R52–R59: the right-click's B2 analog — a right-click ON a
+            cell first selects it (the outline moves); off any cell the
+            selection stays. The gesture coordinates are FLOATS — the
+            cell math must int() them (the rev-1.15 fix: a float index
+            raised TypeError, the owner's find). The pad shifts the cell
+            coordinates (the whole-lattice centring)."""
+            if self._mstate.matrix is None or self._lattice_geom is None:
+                return
+            cols, rows, tile, w, h = self._lattice_geom
+            pitch = tile + GRID_GAP_PX
+            ox, oy = self._lattice_off
+            pad_x, pad_y = self._lattice_pad
+            c = int((x + ox - pad_x) // pitch)
+            r = int((y + oy - pad_y) // pitch)
+            cell = lattice_cell_at(self._mstate.matrix,
+                                   self._lattice_transposed, c, r)
+            if cell is not None:
+                self._lattice_sel = (c, r)
+                self._lattice_refresh()
+
+        def _lattice_sel_has_image(self):
+            matrix = self._mstate.matrix
+            if matrix is None or self._lattice_sel is None:
+                return False
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel)
+            return bool(cell and matrix[2].get(cell))
+
+        def _lattice_header_update(self):
+            """R10 pattern (§5.17): the header sources from the
+            selection — the title is the shown image's basename; an
+            EMPTY selected cell shows the coordinate line (the overlay
+            vocabulary, no "matrix" term — the implementer's default);
+            the subtitle follows the directory ladder (the W×H are not
+            probed in v1 — the ladder degrades to the mtime onward)."""
+            if not self._lattice_active or self._mstate.matrix is None:
+                return
+            matrix = self._mstate.matrix
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel) \
+                if self._lattice_sel else None
+            lst = matrix[2].get(cell) if cell else None
+            path = lattice_shown_path(lst, self._lattice_shown.get(cell)) \
+                if lst else None
+            if path is not None:
+                self.title_widget.set_title(os.path.basename(path))
+                self.set_title(os.path.basename(path))
+                obs = self.observer.get(path)
+                ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(
+                    (obs.mtime_ns if obs else 0) / 1e9))
+                base = ts
+            else:
+                prompts, models = matrix[0], matrix[1]
+                if not prompts or not models or self._lattice_sel is None:
+                    self.title_widget.set_title("riview")
+                    self.set_title("riview")
+                    base = ""
+                else:
+                    c, r = self._lattice_sel
+                    text = (f"model {c + 1}/{len(models)}"
+                            f" · prompt {r + 1}/{len(prompts)}")
+                    self.title_widget.set_title(text)
+                    self.set_title(text)
+                    base = ""
+            forms = grid_dir_forms(self.dir_abs, os.path.expanduser("~"))
+            sub = None
+            for form in forms:
+                cand = (base + "  ·  " + form) if base else form
+                if self._subtitle_fits(cand):
+                    sub = cand
+                    break
+            self.title_widget.set_subtitle(sub or forms[-1])
+
+        def _lattice_switch_to_thumbnail(self):
+            """R53: `t` in the grid view — switch directly to the
+            thumbnail view (the entry pin unchanged; the selection
+            starts on the displayed image's tile, which the lattice
+            never changed)."""
+            self._lattice_teardown()
+            self._grid_enter()
+
         def _grid_open(self):
             """Enter (R39/§5.14/§12.9): an ordinary decode request for
             the selected image (the main slot, dual buffer); on success
@@ -3935,6 +5056,21 @@ def _gui_classes():
             self._grid_zoom_anchor = None   # any selection change ends
                                             # the zoom burst (rev 1.13)
             self._grid_refresh(ensure_sel=True)  # the window + outline + decodes
+
+        def _grid_row_end(self, to_end):
+            """R58 (rev 1.15): `Home`/`End` in the thumbnail view — the
+            current ROW's start/end (the word-processor convention); on
+            a short final row `End` stops at that row's last existing
+            tile (the PgDn clipping precedent)."""
+            tiles = self._grid_tile_list()
+            if not tiles or self._grid_geom is None:
+                return
+            cols = self._grid_geom[0]
+            idx = self._grid_sel if self._grid_sel is not None else 0
+            row = idx // cols
+            new = (row * cols if to_end < 0
+                   else min((row + 1) * cols - 1, len(tiles) - 1))
+            self._grid_select(new, tiles)
 
         def _grid_resize(self, step):
             """z / Shift+Z (D25/§5.14): one step along GRID_TILE_SIZES
@@ -4311,7 +5447,10 @@ def _gui_classes():
             ScrolledWindow's adjustment; before it is allocated, the
             geometry's whole row budget) plus GRID_PREFETCH_ROWS beyond
             each edge — but at most GRID_DECODE_BACKLOG decodes queued or
-            running, ORDERED NEAREST THE SELECTION'S ROW FIRST. Rev 1.13
+            running, ORDERED NEAREST THE SELECTION FIRST — by 2D
+            Manhattan distance since rev 1.15 (the grid view's radial
+            bloom adopted here; the rev-1.12 row-band heuristic is
+            retired). Rev 1.13
             (R41): while a scroll animation is in flight the demand ALSO
             covers the animation's TARGET window (decode starts around
             the destination before the scroll reaches it — the owner's
@@ -4339,6 +5478,8 @@ def _gui_classes():
             hi = min(len(tiles), (last_row + 1) * cols)
             sel_row = (self._grid_sel // cols if self._grid_sel is not None
                        else last_row)
+            sel_col = (self._grid_sel % cols if self._grid_sel is not None
+                       else cols // 2)
             needed = []
             for idx in range(lo, hi):
                 path, mtime, size = tiles[idx]
@@ -4352,8 +5493,14 @@ def _gui_classes():
                     continue
                 if path in self._grid_inflight:
                     continue
-                needed.append((abs(idx // cols - sel_row), idx,
-                               path, mtime, size))
+                # The demand order (rev 1.15, the owner's observation —
+                # the grid view's radial bloom adopted here): TRUE 2D
+                # Manhattan distance from the selection, not the rev-1.12
+                # row-band heuristic — the tiles paint OUTWARDS from the
+                # selection in both views alike.
+                dist = (abs(idx // cols - sel_row)
+                        + abs(idx % cols - sel_col))
+                needed.append((dist, idx, path, mtime, size))
             budget = GRID_DECODE_BACKLOG - len(self._grid_inflight)
             needed.sort(key=lambda it: it[0])  # nearest the selection first
             for _dist, _idx, path, _mtime, _size in needed[:max(0, budget)]:
@@ -4436,6 +5583,27 @@ def _gui_classes():
                                            * self._grid_tile * 4)
                 self._grid_cache_trim()
             # repaint the tile if it is still on the grid at this spot
+            if self._lattice_active:
+                # rev 1.15: a lattice tile's decode — repaint the shown
+                # cell's child EXPLICITLY (the reconcile would reuse the
+                # child unchanged — its lid did not move — and the tile
+                # would stay in the pending-grey placeholder forever,
+                # the owner's 'empty cells' find) and top up the
+                # backlog. The badge children's lid path is the literal
+                # "badge", which no real path matches.
+                tile4 = (path, mtime, size, self._grid_tile)
+                repainted = False
+                for ch in self._lattice_children:
+                    lid = getattr(ch, "_riview_lid", None)
+                    if (lid is not None and lid[1] == path
+                            and lid[2] == mtime and lid[3] == size):
+                        self._grid_paint(ch, tile4)
+                        repainted = True
+                        break
+                if not repainted:
+                    self._lattice_refresh()
+                self._lattice_request_visible()
+                return
             tiles = self._grid_tile_list()
             for idx, (p, m, s) in enumerate(tiles):
                 if p == path and (m, s) == (mtime, size):
@@ -4611,13 +5779,21 @@ def _gui_classes():
                 self._grid_poll_id = None
 
         def _grid_poll(self):
-            """The 50 ms canvas-size observation while the grid shows
+            """The 50 ms canvas-size observation while a grid view shows
             (GTK4 has no resize signal — the R30 constraint; the R33
             1.8.3 pattern): a window resize or a full-screen toggle
-            re-lays the grid out (§5.14) and re-requests the visible
-            tiles at the new geometry. Also fires once after the first
-            allocation (the pre-map layout used the estimated canvas).
-            Zero-argument + a True return keeps the source (§13.2)."""
+            re-lays the view out (§5.14/§5.17) and re-requests the
+            visible tiles at the new geometry. Also fires once after the
+            first allocation (the pre-map layout used the estimated
+            canvas). Zero-argument + a True return keeps the source
+            (§13.2). Rev 1.15: the poll serves BOTH display faces (the
+            thumbnail view and the grid view — mutually exclusive)."""
+            if self._lattice_active:
+                state = (self._canvas.get_width(), self._canvas.get_height())
+                if state != self._lattice_last_canvas:
+                    self._lattice_last_canvas = state
+                    self._lattice_refresh()
+                return True
             if not self.grid_active:
                 self._grid_poll_id = None
                 return False
@@ -4669,6 +5845,11 @@ def _gui_classes():
             # rescan only prunes and enqueues; the extraction itself
             # runs on idle slices, never inside the rescan (§6.2).
             self._matrix_feed(settled_main)
+            # Grid view (R54, rev 1.15): the lattice re-derives from the
+            # ready matrix on every rescan — the axes append, existing
+            # cells never move; a follow cell renews to the newest.
+            if self._lattice_active:
+                self._lattice_refresh()
             # The session cache prune (the rev-1.13 addendum): drop the
             # entries whose path vanished (rewrites self-invalidate via
             # the version key). Once per rescan — not per animation tick
@@ -5582,7 +6763,15 @@ def _gui_classes():
                 Gdk.keyval_name(keyval) in self._MATRIX_CHORDS
                 and state_i & int(Gdk.ModifierType.CONTROL_MASK)
                 and not state_i & ~self._CHORD_MODS)
+            # R59 (rev 1.15): Ctrl+Home/Ctrl+End — the single-image views'
+            # aliases for Home/End (the oldest/newest jump), and the
+            # whole-lattice/tile ends in the two grid views (R56/R58).
+            is_home_chord = (
+                keyval in (Gdk.KEY_Home, Gdk.KEY_End)
+                and state_i & int(Gdk.ModifierType.CONTROL_MASK)
+                and not state_i & ~self._CHORD_MODS)
             if not is_copy and not is_undo and not is_mat_chord \
+                    and not is_home_chord \
                     and state_i & ~self._PERMITTED_MODS:
                 return False
             # Keyboard help (R32, §5.9): h / ? show the help overlay —
@@ -5600,6 +6789,93 @@ def _gui_classes():
                 return True
             if self._help_visible:
                 self._hide_help()  # R32 — covers the Ctrl+C copy too
+            # Grid view (R52–R59, rev 1.15, §5.17): the lattice's
+            # pre-dispatch branch — the grid-view key set is dispatched,
+            # the single-image keys are no-ops. The Shift+cursor form is
+            # the skip-to-member movement (a real modifier case, the
+            # Shift+i precedent — CapsLock alone stays the plain move).
+            if self._lattice_active:
+                shift = bool(state_i & int(Gdk.ModifierType.SHIFT_MASK))
+                if keyval in (Gdk.KEY_t, Gdk.KEY_T):
+                    self._lattice_switch_to_thumbnail()
+                    return True
+                if keyval == Gdk.KEY_Escape:
+                    # The R18 stack-walk (the thumbnail view's Esc
+                    # pattern): fullscreen peels first, then the view.
+                    layer = self._layer_pop()
+                    if layer == "fullscreen":
+                        self._set_fullscreen(False)
+                    else:
+                        self._lattice_leave()
+                    return True
+                if keyval == Gdk.KEY_Right:
+                    self._lattice_move(1, 0, skip=shift)
+                    return True
+                if keyval == Gdk.KEY_Left:
+                    self._lattice_move(-1, 0, skip=shift)
+                    return True
+                if keyval == Gdk.KEY_Down:
+                    self._lattice_move(0, 1, skip=shift)
+                    return True
+                if keyval == Gdk.KEY_Up:
+                    self._lattice_move(0, -1, skip=shift)
+                    return True
+                if keyval == Gdk.KEY_Home:
+                    self._lattice_home_end(-1,
+                                           ctrl=bool(state_i
+                                                     & int(Gdk.ModifierType.CONTROL_MASK)))
+                    return True
+                if keyval == Gdk.KEY_End:
+                    self._lattice_home_end(1,
+                                           ctrl=bool(state_i
+                                                     & int(Gdk.ModifierType.CONTROL_MASK)))
+                    return True
+                if keyval in (Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up):
+                    self._lattice_page(-1)
+                    return True
+                if keyval in (Gdk.KEY_Page_Down, Gdk.KEY_KP_Page_Down):
+                    self._lattice_page(1)
+                    return True
+                if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter,
+                              Gdk.KEY_ISO_Enter):
+                    self._lattice_accept()
+                    return True
+                if keyval in (Gdk.KEY_g, Gdk.KEY_G):
+                    self._lattice_accept()   # the accept leave (R53)
+                    return True
+                if keyval in (Gdk.KEY_b, Gdk.KEY_B):
+                    self._lattice_cycle(1 if keyval == Gdk.KEY_b else -1)
+                    return True
+                if keyval in (Gdk.KEY_n, Gdk.KEY_N):
+                    # R55: n re-arms the selected cell, Shift+N every
+                    # cell (the R18 Shift rule: CapsLock alone is the
+                    # plain key).
+                    self._lattice_follow(
+                        all_cells=bool(state_i
+                                       & int(Gdk.ModifierType.SHIFT_MASK)))
+                    return True
+                if keyval in (Gdk.KEY_x, Gdk.KEY_X):
+                    self._lattice_transpose()
+                    return True
+                if keyval in (Gdk.KEY_i, Gdk.KEY_I):
+                    self._lattice_info_toggle()
+                    return True
+                if keyval in (Gdk.KEY_q, Gdk.KEY_Q):
+                    self.close()
+                    return True
+                if keyval in (Gdk.KEY_f, Gdk.KEY_F):
+                    self._set_fullscreen(not self.fullscreen_mode)
+                    return True
+                if keyval in (Gdk.KEY_v, Gdk.KEY_V):
+                    self._toggle_preview()
+                    return True
+                if keyval in (Gdk.KEY_z, Gdk.KEY_Z):
+                    self._grid_resize(1 if keyval == Gdk.KEY_z else -1)
+                    return True
+                if keyval == Gdk.KEY_r:
+                    self._refit()
+                    return True
+                return True  # every other key: a no-op in the grid view
             # Thumbnail grid (R39/R40, rev 1.12, §12.9): a pre-dispatch
             # branch (the help_visible pre-step pattern) — while the grid
             # shows, the grid key set is dispatched and the single-image
@@ -5639,10 +6915,20 @@ def _gui_classes():
                     self._grid_move_sel("down")
                     return True
                 if keyval == Gdk.KEY_Home:
-                    self._grid_move_sel("home")
+                    # R58 (rev 1.15): plain Home = the current ROW's
+                    # start; Ctrl+Home = the very first tile (the flat
+                    # start — the pre-1.15 semantics).
+                    if state_i & int(Gdk.ModifierType.CONTROL_MASK):
+                        self._grid_select(0)
+                    else:
+                        self._grid_row_end(-1)
                     return True
                 if keyval == Gdk.KEY_End:
-                    self._grid_move_sel("end")
+                    if state_i & int(Gdk.ModifierType.CONTROL_MASK):
+                        self._grid_select(len(self._grid_tile_list()) - 1
+                                          if self._grid_tile_list() else None)
+                    else:
+                        self._grid_row_end(1)
                     return True
                 if keyval in (Gdk.KEY_Page_Up, Gdk.KEY_KP_Page_Up):
                     # rev 1.13 addendum: the bonus page keys — one row
@@ -5656,6 +6942,13 @@ def _gui_classes():
                 if keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter,
                               Gdk.KEY_ISO_Enter):
                     self._grid_open()
+                    return True
+                if keyval in (Gdk.KEY_g, Gdk.KEY_G):
+                    # R53 (rev 1.15): switch directly to the grid view
+                    # (the entry pin unchanged; the thumbnail view is
+                    # torn down first — the two faces are exclusive).
+                    self._grid_teardown()
+                    self._lattice_enter()
                     return True
                 if keyval == Gdk.KEY_z:
                     self._grid_resize(+1)
@@ -5692,6 +6985,26 @@ def _gui_classes():
             if keyval in (Gdk.KEY_b, Gdk.KEY_B):
                 self._cycle_stop()
                 self._matrix_move("batch", 1 if keyval == Gdk.KEY_b else -1)
+                return True
+            if is_home_chord:
+                # R59 (rev 1.15): identical to Home/End in the
+                # single-image views (the oldest/newest jump, pinned).
+                self._cycle_stop()
+                self._jump("oldest" if keyval == Gdk.KEY_Home else "newest")
+                return True
+            if keyval in (Gdk.KEY_g, Gdk.KEY_G):
+                # R53 (rev 1.15): enter the grid view — the ready matrix
+                # enters at once; while indexing the entry QUEUES (pin +
+                # the please-wait overlay; the completion enters on the
+                # pinned image's cell).
+                self._cycle_stop()
+                if not self._mstate.ready:
+                    if self.snapshot is not None:
+                        self.pinned_path = self.snapshot.path
+                    self._mstate.queue = ("gview",)
+                    self._show_feedback(PW_TEXT, sticky=True)
+                else:
+                    self._lattice_enter()
                 return True
             if is_copy:
                 self._copy_prompt(is_copy_ext)  # R34; rev 1.13: Shift = extended
@@ -5865,19 +7178,43 @@ def _gui_classes():
             the first image immediately and the pass trickles through
             idle time (§12.12; the plain 1-arg form is the binding's
             proven convention — the (priority, function) form raises on
-            this PyGObject)."""
+            this PyGObject). RIVIEW_MATRIX_DELAY (the owner's testing
+            aid, rev 1.15): a per-file delay in ms switches the driver
+            to a TIMEOUT that paces ONE file per tick — the pass slows
+            to observable speed while the UI stays responsive (a sleep
+            in the idle callback would freeze the main thread)."""
             if self._matrix_idle_id is None:
-                self._matrix_idle_id = GLib.idle_add(self._matrix_slice)
+                delay = self._matrix_test_delay()
+                if delay > 0:
+                    self._matrix_idle_id = GLib.timeout_add(
+                        delay, self._matrix_slice)
+                else:
+                    self._matrix_idle_id = GLib.idle_add(self._matrix_slice)
+
+        def _matrix_test_delay(self):
+            """RIVIEW_MATRIX_DELAY (rev 1.15, the owner's testing aid):
+            the artificial per-file extraction delay in MILLISECONDS —
+            0/unset = the normal idle-paced pass; the parse is lenient
+            (garbage = 0, never an error)."""
+            try:
+                return max(0, int(os.environ.get("RIVIEW_MATRIX_DELAY",
+                                                 "0")))
+            except ValueError:
+                return 0
 
         def _matrix_slice(self):
-            """One idle slice: extract up to MATRIX_IDLE_SLICE versions,
-            then yield. Completion (nothing pending any more) hides the
-            line and applies a queued jump (R50). No-argument — the GLib
-            idle contract (§13.2). Re-arms itself while pending remains;
-            a rescan feeds new versions concurrently (the same source
-            serves them)."""
+            """One idle slice: extract up to MATRIX_IDLE_SLICE versions
+            (ONE per tick under RIVIEW_MATRIX_DELAY — the testing aid's
+            pacing, rev 1.15), then yield. Completion (nothing pending
+            any more) hides the line and applies a queued jump (R50).
+            No-argument — the GLib idle contract (§13.2). Re-arms itself
+            while pending remains; a rescan feeds new versions
+            concurrently (the same source serves them)."""
             self._matrix_idle_id = None
-            for version in self._mstate.take_slice():
+            k = MATRIX_IDLE_SLICE
+            if self._matrix_test_delay() > 0:
+                k = 1
+            for version in self._mstate.take_slice(k):
                 self._mstate.put(version, extract_cell(version[0]))
             if self._mstate.pending:
                 self._matrix_line_update()
@@ -5898,7 +7235,10 @@ def _gui_classes():
             self._mstate.queue = None
             if q is not None:
                 self._feedback_hide()   # the please-wait leaves first
-                self._matrix_move(*q)
+                if q[0] == "gview":
+                    self._lattice_enter()   # R53: the queued grid entry
+                else:
+                    self._matrix_move(*q)
 
         def _matrix_line_update(self):
             """R49: the indexing line's text — `indexing 412/5000` —
@@ -6335,7 +7675,17 @@ def _gui_classes():
             (the same selection-change path as the keys, the animated
             ensure included); off any tile the selection stays (the
             owner's B2). No navigation items (the owner's rule)."""
-            if self.grid_active:
+            if self._lattice_active:
+                self._lattice_click_select(x, y)
+                items = menu_items_lattice(
+                    fullscreen=self.fullscreen_mode,
+                    info_visible=self._lattice_info_visible,
+                    has_cells=bool(self._mstate.matrix
+                                   and self._mstate.matrix[2]),
+                    sel_has_image=self._lattice_sel_has_image(),
+                    preview_mode=self.preview_mode,
+                    pip_visible=self._grid_pip_visible)
+            elif self.grid_active:
                 self._grid_sel_at(x, y)
                 items = menu_items_grid(
                     fullscreen=self.fullscreen_mode,
@@ -6418,6 +7768,21 @@ def _gui_classes():
                 pass
             return False   # one-shot (the GLib timeout contract, §13.2)
 
+        def _menu_open_lattice(self, x, y):
+            """R52–R59 (rev 1.15): the grid view's right-click menu —
+            the §5.15 normative list via menu_items_lattice."""
+            matrix = self._mstate.matrix
+            has_cells = bool(matrix and matrix[2])
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel) \
+                if (matrix and self._lattice_sel) else None
+            sel_has_image = bool(cell and matrix[2].get(cell))
+            items = menu_items_lattice(
+                fullscreen=self.fullscreen_mode,
+                info_visible=self._lattice_info_visible,
+                has_cells=has_cells, sel_has_image=sel_has_image)
+            self._menu_open(items, x, y)
+
         def _menu_activate(self, btn, action):
             """A menu row's click: dismiss the menu, then dispatch
             through the exact key path (R42 — the same semantics, the
@@ -6453,10 +7818,21 @@ def _gui_classes():
                 self._toggle_preview()
             elif action == "grid":
                 self._grid_enter()
+            elif action == "lattice":
+                self._lattice_enter()
+            elif action == "transpose":
+                self._lattice_transpose()
+            elif action == "cellinfo":
+                self._lattice_info_toggle()
+            elif action == "thumb":
+                self._lattice_switch_to_thumbnail()
             elif action == "open":
                 self._grid_open()
             elif action == "leave":
-                self._grid_leave()
+                if self._lattice_active:
+                    self._lattice_leave()
+                else:
+                    self._grid_leave()
             elif action == "quit":
                 self.close()
 
@@ -6575,7 +7951,17 @@ def _gui_classes():
             (the fix for the 'Broken accounting of active state' GTK
             warning, the owner's long-session find). The release signal
             carries (gesture, n_presses, x, y) — the same shape as
-            'pressed' (§13.2: count every signal's arguments)."""
+            'pressed' (§13.2: count every signal's arguments). Rev 1.15:
+            the grid view's deferred click-leave rides the same
+            mechanism."""
+            if self._lattice_leave_pending:
+                self._lattice_leave_pending = False
+                if self._lattice_leave_fallback_id is not None:
+                    GLib.source_remove(self._lattice_leave_fallback_id)
+                    self._lattice_leave_fallback_id = None
+                if self._lattice_leave_id is None:
+                    self._lattice_leave_id = GLib.idle_add(
+                        self._lattice_leave)
             if self._grid_leave_pending:
                 self._grid_leave_pending = False
                 if self._grid_leave_fallback_id is not None:
@@ -6600,6 +7986,19 @@ def _gui_classes():
             double-click lands in single-image view (the grid already
             left) and must not toggle full screen."""
             self._matrix_cancel()
+            if self._lattice_active:
+                # R53/R55 (rev 1.15): a press in the grid view selects
+                # and opens the cell (the leave deferred to the release
+                # — the rev-1.13 mechanism); a fast second press whose
+                # predecessor's leave is still pending is ABSORBED (the
+                # detector reset — no accidental full-screen toggle).
+                if (self._lattice_leave_pending
+                        or self._lattice_leave_id is not None):
+                    self._last_canvas_click_s = -1.0
+                    return
+                self._lattice_click(x, y)
+                self._last_canvas_click_s = -1.0  # absorb the double-click
+                return
             if self.grid_active:
                 if self._grid_leave_pending or self._grid_leave_id is not None:
                     # A click whose leave is still pending (a fast second

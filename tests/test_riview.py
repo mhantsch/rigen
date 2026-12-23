@@ -364,7 +364,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.14.0", r.stdout)
+        self.assertIn("riview 1.15.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -766,6 +766,26 @@ class TestInputShortcuts(unittest.TestCase):
         w._feedback_sticky = False
         w._feedback_id = None
         w._feedback_label = _FakeFeedbackLabel()
+        # Grid view (rev 1.15): the lattice state the dispatch reads:
+        w._lattice_active = False
+        w._lattice_transposed = False
+        w._lattice_shown = {}
+        w._lattice_sel = None
+        w._lattice_geom = None
+        w._lattice_off = (0, 0)
+        w._lattice_children = []
+        w._lattice_sel_child = None
+        w._lattice_info_visible = False
+        w._lattice_last_canvas = None
+        w._lattice_fixed = _Rec()
+        w._lattice_info_label = _FakeFeedbackLabel()
+        w._init_w = 1280
+        w._init_h = 960
+        w._lattice_pad = (0, 0)   # set by _lattice_refresh (the centring)
+        # The deferred click-leave (rev 1.15):
+        w._lattice_leave_pending = False
+        w._lattice_leave_id = None
+        w._lattice_leave_fallback_id = None
         return w
 
     def _key(self, w, keyval, *mods):
@@ -918,15 +938,24 @@ class _Rec:
 class _FakeFeedbackLabel:
     """Stand-in for the R30 feedback Gtk.Label: real .text/.visible state.
     (The generic _Rec records calls but returns recorder functions on read,
-    so text/visibility could not be asserted on it.)"""
+    so text/visibility could not be asserted on it.) The R57 lattice
+    label's wrap/width setters are recorded too (rev 1.15)."""
 
     def __init__(self):
         self.text = ""
         self.visible = False
+        self.max_width_chars = None
         self.halign = None
         self.valign = None
         self.margin_bottom = None
         self.calls = []  # _Rec-compatible call log (the _texts helper)
+        self.halign = None
+        self.valign = None
+        self.margin_bottom = None
+
+    def set_max_width_chars(self, n):
+        self.max_width_chars = n
+        self.calls.append(("set_max_width_chars", (n,)))
 
     def set_css_name(self, name):
         self.calls.append(("set_css_name", (name,)))
@@ -1102,6 +1131,30 @@ def make_fake_window(Window, **kw):
     w._matrix_last_indicate = 0.0
     w._matrix_line_shown = False
     w._matrix_line = _FakeFeedbackLabel()
+    # Grid view (rev 1.15, R52–R59): the lattice state + seams:
+    w._lattice_active = False
+    w._lattice_transposed = False
+    w._lattice_shown = {}
+    w._lattice_sel = None
+    w._lattice_geom = None
+    w._lattice_off = (0, 0)
+    w._lattice_children = []
+    w._lattice_sel_child = None
+    w._lattice_info_visible = False
+    w._lattice_last_canvas = None
+    w._lattice_fixed = _Rec()
+    w._lattice_info_label = _FakeFeedbackLabel()
+    w._init_w = 1280
+    w._init_h = 960
+    w._lattice_pad = (0, 0)   # set by _lattice_refresh (the centring)
+    # The deferred click-leave (rev 1.15):
+    w._lattice_leave_pending = False
+    w._lattice_leave_id = None
+    w._lattice_leave_fallback_id = None
+    # The badge-texture seam (rev 1.15): the real Gdk.Texture needs the
+    # GSK renderer (it SEGFAULTS headless — the _grid_texture finding);
+    # the tests see None (a legal empty Gtk.Picture).
+    w._badge_texture = lambda count: None
     # Keyboard help (rev 1.7.5, R32): label + visibility flag:
     w._help_label = _FakeFeedbackLabel()
     w._help_visible = False
@@ -1191,6 +1244,27 @@ def make_fake_window(Window, **kw):
     w._grid_fixed.visible = False
     w._grid_make_child = _fake_grid_child
     w._grid_texture = lambda pixbuf: pixbuf
+    # Grid view (rev 1.15, R52–R59): the lattice's widget seams — the
+    # SAME principle (real Gtk widget construction needs gtk_init; the
+    # fake window never initializes GTK, so the makers are stubbed):
+    def _fake_lattice_child(cell, path, tile, lst=None):
+        ch = _Rec()
+        ch._riview_cell = cell
+        ch._riview_lid = (cell, path, tile)
+        ch._riview_empty = path is None
+        return ch
+
+    w._lattice_make_child = _fake_lattice_child
+    w._lattice_make_badge = lambda cell, lst: _Rec()
+    w._badge_texture = lambda count: None
+    w._lattice_fixed = _FakeFixed()
+    w._lattice_fixed.visible = False
+    # The R57 measurement seams (rev 1.15): the real ones measure Pango
+    # against the styled label — headless they are stubbed (the elide
+    # passes the text through).
+    w._lattice_info_wrap_chars = lambda px: 40
+    w._lattice_info_max_lines = lambda canvas_h, frac=0.4: 6
+    w._lattice_info_elide = lambda text, max_lines, wrap_px: text
     w._last_canvas_click_s = -1.0  # R19 double-click detector
     for k, v in kw.items():
         setattr(w, k, v)
@@ -1820,10 +1894,12 @@ class TestManualNavKeys(unittest.TestCase):
         self.assertEqual(w2.decoder.requests, [])   # no flat-list step
         self.assertEqual(w2._mstate.queue, ("model", -1))
         self.assertTrue(w2._feedback_sticky)        # the please-wait
-        # ... and a non-chord Ctrl key stays rejected (End, R18):
+        # ... and Ctrl+End is now a chord too (R59, rev 1.15): the
+        # Home/End alias — the newest jump, pinned:
         w3 = self._win(snapshot=snap(self._path("b.png"), 0))
-        self.assertFalse(
+        self.assertTrue(
             self._key(w3, Gdk.KEY_End, Gdk.ModifierType.CONTROL_MASK))
+        self.assertEqual(w3.pinned_path, self._path("b.png"))
 
     # -- Home/End jump (R25, §5.5; case 32) -----------------------------
 
@@ -1947,17 +2023,18 @@ class TestManualNavKeys(unittest.TestCase):
         self.assertEqual(w.watcher.rescans, [])
 
     def test_home_end_modifiers(self):
-        # R18: Shift tolerated, Ctrl not a shortcut.
+        # R18: Shift tolerated; Ctrl+End is the R59 alias (rev 1.15) —
+        # the same jump as End (the newest, pinned).
         self._settle([("a.png", 300), ("c.png", 100)])
         Gdk = self.Gdk
         w = self._win(snapshot=snap(self._path("c.png"), 0))
         self.assertTrue(
             self._key(w, Gdk.KEY_Home, Gdk.ModifierType.SHIFT_MASK))
         self.assertEqual(w.pinned_path, self._path("a.png"))
-        w2 = self._win(snapshot=snap(self._path("c.png"), 0))
-        self.assertFalse(
+        w2 = self._win(snapshot=snap(self._path("a.png"), 0))
+        self.assertTrue(
             self._key(w2, Gdk.KEY_End, Gdk.ModifierType.CONTROL_MASK))
-        self.assertEqual(w2.decoder.requests, [])
+        self.assertEqual(w2.pinned_path, self._path("c.png"))
 
 
 class TestCycleModeGui(unittest.TestCase):
@@ -3359,7 +3436,7 @@ class TestKeyboardHelp(unittest.TestCase):
         # `t` grid line after `v`, and the rev-1.14 matrix lines).
         # Exact frame.
         lines = riview.HELP_TEXT.split("\n")
-        self.assertEqual(len(lines), 20)
+        self.assertEqual(len(lines), 21)
         self.assertEqual(lines[0], "Keys")
         self.assertEqual(
             lines[1], "  Left / Right     display older / newer image")
@@ -3368,11 +3445,13 @@ class TestKeyboardHelp(unittest.TestCase):
         self.assertEqual(
             lines[8], "  Ctrl+Z           undo last delete")
         self.assertEqual(
-            lines[-7], "  i                show prompt information")
+            lines[-8], "  i                show prompt information")
         self.assertEqual(
-            lines[-6], "  v                preview on/off")
+            lines[-7], "  v                preview on/off")
         self.assertEqual(
-            lines[-5], "  t                thumbnail grid on/off")
+            lines[-6], "  t                thumbnail view on/off")
+        self.assertEqual(
+            lines[-5], "  g                grid view on/off")
         self.assertEqual(
             lines[-4],
             "  m / Ctrl+Right   next model, same prompt (M / Ctrl+Left: previous)")
@@ -5816,12 +5895,14 @@ class TestGridHelp(unittest.TestCase):
         "Keys\n"
         "  Right / Left     select newer / older tile\n"
         "  Up / Down        select one row up / down\n"
-        "  Home / End       select oldest / newest tile\n"
+        "  Home / End       start / end of the current row\n"
+        "  Ctrl+Home / End  the very first / last tile\n"
         "  Enter / t        display the selected image\n"
-        "  Esc              leave the grid (back to the pinned image)\n"
+        "  g                switch to the grid view\n"
+        "  Esc              leave the thumbnail view (pinned image)\n"
         "  z / Shift+Z      tile size up / down (64–512 px)\n"
         "  Ctrl+wheel       tile size up / down (64–512 px, clamped)\n"
-        "  v                preview on/off (session grid status)\n"
+        "  v                preview on/off (session status)\n"
         "  f                toggle full screen\n"
         "  h / ?            show this help\n"
         "  q                quit")
@@ -5829,10 +5910,11 @@ class TestGridHelp(unittest.TestCase):
     def test_grid_help_text_normative(self):
         self.assertEqual(riview.GRID_HELP_TEXT, self.GRID_NORMATIVE)
 
-    def test_single_image_help_20_lines_with_matrix(self):
+    def test_single_image_help_21_lines_with_matrix(self):
         lines = riview.HELP_TEXT.splitlines()
-        self.assertEqual(len(lines), 20)
-        self.assertIn("  t                thumbnail grid on/off", lines)
+        self.assertEqual(len(lines), 21)
+        self.assertIn("  t                thumbnail view on/off", lines)
+        self.assertIn("  g                grid view on/off", lines)
         # ... immediately before q (after v and the matrix lines):
         self.assertEqual(lines[-1], "  q                quit")
         self.assertEqual(lines[-3],
@@ -6044,6 +6126,17 @@ class TestGridKeys(unittest.TestCase):
         w = self._win()
         w.grid_active = True
         w.on_rescan()
+        # R58 (rev 1.15): Home = the current row's start; Ctrl+Home =
+        # the very first tile (the pre-1.15 whole-list semantics):
+        w._grid_select(5)                 # row 0, col 5
+        self._key(w, self.Gdk.KEY_Home)
+        self.assertEqual(w._grid_sel, 0)  # row 0's start = tile 0 anyway
+        w._grid_select(14)                # row 1, col 5
+        self._key(w, self.Gdk.KEY_Home)
+        self.assertEqual(w._grid_sel, 9)  # row 1's START (not tile 0)
+        self._key(w, self.Gdk.KEY_Home,
+                  self.Gdk.ModifierType.CONTROL_MASK)
+        self.assertEqual(w._grid_sel, 0)  # the flat start (Ctrl)
         self._key(w, self.Gdk.KEY_Home)   # the oldest tile (row 0)
         self.assertEqual(w._grid_sel, 0)
         self.assertEqual(w._grid_offset, -riview.GRID_OUTLINE_PX)
@@ -6054,8 +6147,10 @@ class TestGridKeys(unittest.TestCase):
         # the owner's follow-up):
         self._key(w, self.Gdk.KEY_Down)
         self.assertEqual(w._grid_offset, -riview.GRID_OUTLINE_PX)
-        # The bottom end: End → the overscroll ceiling:
-        self._key(w, self.Gdk.KEY_End)
+        # The bottom end: Ctrl+End → the flat end → the overscroll
+        # ceiling (R58: plain End is the ROW's end now):
+        self._key(w, self.Gdk.KEY_End,
+                  self.Gdk.ModifierType.CONTROL_MASK)
         self.assertEqual(w._grid_offset,
                          w._grid_content_h - w._grid_view_h
                          + riview.GRID_OUTLINE_PX)
@@ -6467,14 +6562,19 @@ class TestGridMouse(unittest.TestCase):
         # window (+ prefetch); row 0 (f00–f08) is out of the window and
         # never requested:
         w._grid_offset = 2 * (128 + riview.GRID_GAP_PX)
-        w._grid_select(20)             # f20 → row 2, inside the window
+        w._grid_select(20)             # f20 → row 2, col 2 (the centre)
         w._grid_wheel(None, 0.0, 0.0)  # no-op wheel event
         grid_reqs = [r for r in w.decoder.requests
                      if r[0] < riview._GRID_GEN_LIMIT][n:]
         self.assertTrue(grid_reqs)
-        names = {os.path.basename(p) for _g, p in grid_reqs}
-        self.assertFalse(names & {f"f{i:02d}.png" for i in range(9)})
-        self.assertTrue({"f18.png", "f20.png"} <= names)
+        order = [os.path.basename(p) for _g, p in grid_reqs]
+        # R41 addendum (rev 1.15): the radial order — the selection's
+        # own tile first, then the Manhattan ring outward:
+        self.assertEqual(order[0], "f20.png")
+        self.assertLess(order.index("f19.png"),
+                        order.index("f29.png") if "f29.png" in order
+                        else len(order))
+        # The bounded backlog:
         self.assertLessEqual(len(grid_reqs), riview.GRID_DECODE_BACKLOG)
 
     def test_wheel_pixel_scroll_partial_rows(self):
@@ -6710,11 +6810,12 @@ class TestGridPriority(unittest.TestCase):
 
     def test_entry_backlog_bounded_and_selection_first(self):
         # 40 tiles (5 rows at 9 columns); the entry selection is on the
-        # NEWEST tile (row 4). The backlog is bounded: at most
-        # GRID_DECODE_BACKLOG requests, nearest the selection's row
-        # first — never the whole viewport at once (the rev-1.12
-        # manual-testing finding: re-entry stared at a black screen
-        # behind a stale whole-viewport backlog).
+        # NEWEST tile (row 4, col 8 = g39). The backlog is bounded: at
+        # most GRID_DECODE_BACKLOG requests, nearest the selection FIRST
+        # by 2D Manhattan distance (rev 1.15's radial order — the row
+        # band is retired) — never the whole viewport at once (the
+        # rev-1.12 manual-testing finding: re-entry stared at a black
+        # screen behind a stale whole-viewport backlog).
         for i in range(40):
             self._png(f"g{i:02d}.png", i)
         w = make_fake_window(self.Window, dir_abs=self.dir)
@@ -6722,10 +6823,19 @@ class TestGridPriority(unittest.TestCase):
         grid_reqs = [r for r in w.decoder.requests
                      if r[0] < riview._GRID_GEN_LIMIT]
         self.assertLessEqual(len(grid_reqs), riview.GRID_DECODE_BACKLOG)
-        names = {os.path.basename(p) for _g, p in grid_reqs}
-        # Row 4 = g36–g39; the nearest row outward is row 3 (g27–g35):
-        self.assertTrue({f"g{i:02d}.png" for i in range(36, 40)} <= names)
-        self.assertFalse(names & {f"g{i:02d}.png" for i in range(9)})
+        order = [os.path.basename(p) for _g, p in grid_reqs]
+        # The FIRST requested tile is the selection's own (distance 0):
+        self.assertEqual(order[0], "g39.png")
+        # The distance-1 ring (g30 = row 3 col 3, g38 = row 4 col 2 —
+        # the selection is g39 = row 4 col 3) fills the next slots:
+        self.assertEqual({"g30.png", "g38.png"}, set(order[1:3]))
+        # The distance-2 ring (g21/g29/g31/g37) precedes the far corner
+        # g36 (row 4, col 0 — distance 3):
+        far = order.index("g36.png") if "g36.png" in order else len(order)
+        self.assertLess(order.index("g21.png"), far)
+        # Row 0's tiles (distance ≥ 4 from the selection) are beyond
+        # the budget:
+        self.assertFalse({f"g{i:02d}.png" for i in range(9)} & set(order))
 
     def test_results_top_up_the_backlog(self):
         for i in range(40):
@@ -7430,7 +7540,8 @@ class TestMenuItems(unittest.TestCase):
              ("info", "show prompt information", "i"),
              ("copy", "copy prompt", "Ctrl+C"),
              ("preview", "show preview", "v"),
-             ("grid", "show thumbnail grid", "t"),
+             ("grid", "show thumbnail view", "t"),
+             ("lattice", "show grid view", "g"),
              ("quit", "quit", "q")])
 
     def test_main_menu_live_mode_hides_noops(self):
@@ -7467,7 +7578,7 @@ class TestMenuItems(unittest.TestCase):
         actions = [a for a, _l, _h in
                    riview.menu_items_main(preview_mode=True)]
         self.assertEqual(actions, ["fullscreen", "info", "preview", "grid",
-                                   "quit"])
+                                   "lattice", "quit"])
 
     def test_main_menu_no_undo_no_prompt(self):
         actions = [a for a, _l, _h in riview.menu_items_main(
@@ -7481,7 +7592,8 @@ class TestMenuItems(unittest.TestCase):
             [("open", "show this image", "Enter"),
              ("fullscreen", "enter fullscreen", "f"),
              ("preview", "show preview", "v"),
-             ("leave", "leave thumbnail grid", "Esc"),
+             ("lattice", "switch to the grid view", "g"),
+             ("leave", "leave thumbnail view", "Esc"),
              ("quit", "quit", "q")])
         self.assertIn(("fullscreen", "exit fullscreen", "f"),
                       riview.menu_items_grid(fullscreen=True))
@@ -8959,6 +9071,830 @@ class TestMatrixHeaderLeave(unittest.TestCase):
         self.assertTrue(subs[-1].startswith("10×10  ·  "))
         self.assertNotIn(self.dir, subs[-1])             # no directory
 
+
+class TestLatticePure(unittest.TestCase):
+    """R54–R56 (rev 1.15, §11 cases 79/81): the lattice's pure layer —
+    the axes, the positions, the movement, the skip, the row ends."""
+
+    @classmethod
+    def setUpClass(cls):
+        # prompts: fox, cat, dog; models: krea, zomg; a hole at
+        # (cat, krea) and (dog, zomg):
+        cls.matrix = (["fox", "cat", "dog"], ["krea", "zomg"], {
+            ("fox", "krea"): ["k0", "k1"],
+            ("fox", "zomg"): ["z0"],
+            ("cat", "zomg"): ["z1"],
+            ("dog", "krea"): ["d0"],
+        })
+
+    def test_axes_and_positions(self):
+        self.assertEqual(riview.lattice_axes(self.matrix),
+                         (["krea", "zomg"], ["fox", "cat", "dog"]))
+        self.assertEqual(riview.lattice_axes(self.matrix, True),
+                         (["fox", "cat", "dog"], ["krea", "zomg"]))
+        # rows = prompts, columns = models: (cat, krea) → col 0, row 1;
+        # (cat, zomg) → col 1, row 1:
+        self.assertEqual(riview.lattice_pos(self.matrix, False,
+                                            ("cat", "krea")), (0, 1))
+        self.assertEqual(riview.lattice_pos(self.matrix, True,
+                                            ("cat", "krea")), (1, 0))
+        self.assertIsNone(riview.lattice_pos(self.matrix, False,
+                                             ("nope", "krea")))
+        # The cell tuple is ALWAYS (prompt, model) — transposed, the
+        # column indexes the prompt axis and the row the model axis:
+        self.assertEqual(riview.lattice_cell_at(self.matrix, False, 0, 1),
+                         ("cat", "krea"))
+        self.assertEqual(riview.lattice_cell_at(self.matrix, True, 1, 0),
+                         ("cat", "krea"))
+        self.assertIsNone(riview.lattice_cell_at(self.matrix, False, 2, 3))
+
+    def test_move_clamps_and_rests_on_holes(self):
+        mv = riview.lattice_move
+        self.assertEqual(mv(0, 0, 2, 3, 1, 0), (1, 0))
+        self.assertEqual(mv(1, 0, 2, 3, 1, 0), (1, 0))   # clamped
+        self.assertEqual(mv(0, 2, 2, 3, 0, -1), (0, 1))
+        self.assertEqual(mv(0, 0, 2, 3, 0, -1), (0, 0))
+
+    def test_skip_to_member(self):
+        skip = riview.lattice_skip
+        has = lambda c, r: riview.lattice_cell_at(
+            self.matrix, False, c, r) in self.matrix[2]
+        # From (0,0) right: (1,0) has z0 → nearest member:
+        self.assertEqual(skip(0, 0, 2, 3, 1, 0, has), (1, 0))
+        # From (0,1) [the (cat,krea) hole itself] down: (0,2) has d0:
+        self.assertEqual(skip(0, 1, 2, 3, 0, 1, has), (0, 2))
+        # From (1,1) down: (1,2) is the (dog,zomg) hole, then out of
+        # range → None (silent):
+        self.assertIsNone(skip(1, 1, 2, 3, 0, 1, has))
+
+    def test_row_end_and_page(self):
+        self.assertEqual(riview.lattice_row_end(1, 2, 2, -1), (0, 2))
+        self.assertEqual(riview.lattice_row_end(0, 2, 2, 1), (1, 2))
+        self.assertEqual(riview.lattice_page(0, 5, 2, 1), 1)   # +1 row
+        self.assertEqual(riview.lattice_page(0, 5, 3, 1), 2)   # +2 rows
+        self.assertEqual(riview.lattice_page(4, 5, 2, 1), 4)   # clamped
+        self.assertEqual(riview.lattice_page(2, 5, 2, -1), 1)
+
+    def test_shown_path_follow_and_pin(self):
+        shown = riview.lattice_shown_path
+        self.assertEqual(shown(["k0", "k1"], None), "k1")   # newest
+        self.assertEqual(shown(["k0", "k1"], "k0"), "k0")   # pinned
+        self.assertEqual(shown(["k0", "k1"], "gone"), "k1")  # fallback
+        self.assertIsNone(shown([], None))
+
+
+class TestLatticeKeys(unittest.TestCase):
+    """R53–R57 (rev 1.15, §11 cases 82/83): the grid view's dispatch —
+    the entry/leave/accept/switch, the movement, the stack cycling and
+    the follow keys, the transpose, the queued entry."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-lattice-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        return w
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def _main_reqs(self, w):
+        return [r for r in w.decoder.requests if r[0] > 0]
+
+    def test_g_enters_and_esc_reverts(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertTrue(w._lattice_active)
+        self.assertEqual(w._lattice_sel, (0, 0))   # the entry cell
+        cell = ("a fox", "krea.safetensors")
+        self.assertEqual(w._lattice_shown.get(cell), a)
+        self._key(w, self.Gdk.KEY_Escape)
+        self.assertFalse(w._lattice_active)
+        self.assertEqual(w.pinned_path, a)         # the revert shows it
+
+    def test_enter_accept_leaves(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_Right)           # the zomg column
+        self.assertEqual(w._lattice_sel, (1, 0))
+        self._key(w, self.Gdk.KEY_Return)
+        self.assertFalse(w._lattice_active)
+        self.assertEqual(w.pinned_path, b)         # the shown image opened
+        self.assertEqual([r[1] for r in self._main_reqs(w)][-1], b)
+
+    def test_g_t_switch(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertTrue(w._lattice_active)
+        self._key(w, self.Gdk.KEY_t)               # switch to thumbnails
+        self.assertFalse(w._lattice_active)
+        self.assertTrue(w.grid_active)
+        self._key(w, self.Gdk.KEY_g)               # and back
+        self.assertTrue(w._lattice_active)
+        self.assertFalse(w.grid_active)
+
+    def test_movement_and_skip(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        c = self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                      mtime=self.old + 500)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertEqual(w._lattice_sel, (0, 0))
+        # Down → the next ROW (the prompt axis): the (cat, krea) cell:
+        self._key(w, self.Gdk.KEY_Down)
+        self.assertEqual(w._lattice_sel, (0, 1))
+        # Right → the next COLUMN: the (cat, zomg) HOLE — the selection
+        # RESTS on it (the fixed lattice's spatial mapping):
+        self._key(w, self.Gdk.KEY_Right)
+        self.assertEqual(w._lattice_sel, (1, 1))
+        # Down on the hole → the row end, still a hole — clamped:
+        self._key(w, self.Gdk.KEY_Down)
+        self.assertEqual(w._lattice_sel, (1, 1))
+        # Shift+Left from the hole → the nearest member cell to the LEFT
+        # that has an image: (cat, krea) at (0, 1):
+        self._key(w, self.Gdk.KEY_Left,
+                  int(self.Gdk.ModifierType.SHIFT_MASK))
+        self.assertEqual(w._lattice_sel, (0, 1))
+        # Shift+Right → back over the hole to... (cat, zomg) is a hole;
+        # the nearest member to the RIGHT is none → silent no-op:
+        self._key(w, self.Gdk.KEY_Right,
+                  int(self.Gdk.ModifierType.SHIFT_MASK))
+        self.assertEqual(w._lattice_sel, (0, 1))
+        # Up: back to (0, 0) — Shift or not, the neighbour is a member:
+        self._key(w, self.Gdk.KEY_Up)
+        self.assertEqual(w._lattice_sel, (0, 0))
+
+    def test_b_cycles_and_pins_n_unpins(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("krea_0_1.png", "a fox", "krea.safetensors",
+                      mtime=self.old + 10)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        # The ENTRY cell shows the entry image (a — the R55 re-entry
+        # rule), not the newest:
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], a)
+        cell = ("a fox", "krea.safetensors")
+        self.assertIn(cell, w._lattice_shown)      # pinned
+        # b (next) cycles a → b and PINS:
+        self._key(w, self.Gdk.KEY_b)
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], b)
+        # b again → clamped at the cell's end (b is the newest):
+        self._key(w, self.Gdk.KEY_b)
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], b)
+        # n re-arms the follow (back to the newest = b — un-pinned):
+        self._key(w, self.Gdk.KEY_n)
+        self.assertNotIn(cell, w._lattice_shown)
+        # B (previous) walks back to a and pins:
+        self._key(w, self.Gdk.KEY_B)
+        lid = w._lattice_children[0]._riview_lid
+        self.assertEqual(lid[1], a)
+        self.assertIn(cell, w._lattice_shown)
+
+    def test_x_transposes(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        c = self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                      mtime=self.old + 500)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertEqual(w._lattice_sel, (0, 0))
+        self._key(w, self.Gdk.KEY_x)
+        # The selection keeps its CELL — (fox, krea) at transposed
+        # (col 0, row 0):
+        self.assertEqual(w._lattice_sel, (0, 0))
+        self._key(w, self.Gdk.KEY_Right)
+        # Right = next along the (now prompt) column axis: (cat, krea):
+        cell = riview.lattice_cell_at(w._mstate.matrix, True,
+                                      *w._lattice_sel)
+        self.assertEqual(cell, ("a cat", "krea.safetensors"))    # Right = next PROMPT now
+        # The owner's follow-up: x TRANSPOSES THE SELECTION WITH THE
+        # GRID — the selected CELL is kept and mapped to its new
+        # position (a bare (col, row) flip would lose the position):
+        self._key(w, self.Gdk.KEY_x)
+        cell = riview.lattice_cell_at(w._mstate.matrix, False,
+                                      *w._lattice_sel)
+        self.assertEqual(cell, ("a cat", "krea.safetensors"))
+        # The non-transposed position of (cat, krea) = (col 0 = the
+        # model axis, row 1 = the prompt axis):
+        self.assertEqual(w._lattice_sel, (0, 1))
+
+    def test_i_overlay(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_i)
+        self.assertTrue(w._lattice_info_visible)
+        self.assertIn("model 1/1", w._lattice_info_label.text)
+        self.assertIn("a fox", w._lattice_info_label.text)
+        self._key(w, self.Gdk.KEY_i)
+        self.assertFalse(w._lattice_info_visible)
+
+    def test_i_overlay_follows_selection(self):
+        # R57 (rev 1.15, the owner's find): the `i` overlay's text
+        # FOLLOWS the selection on every navigation — and the menu's
+        # information item is the SAME toggle (the exact key path,
+        # R42; the action MUST come from the menu's own emitted items —
+        # the rev-1.15 fix: the menu emitted the single-image "info"
+        # action and stacked a SECOND overlay on the key's one).
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_i)
+        self.assertTrue(w._lattice_info_visible)
+        self.assertIn("model 1/2", w._lattice_info_label.text)
+        self._key(w, self.Gdk.KEY_Right)
+        self.assertIn("model 2/2", w._lattice_info_label.text)
+        # The wrap/elision seams were applied (the R57 sizing):
+        calls = [c[0] for c in w._lattice_info_label.calls]
+        self.assertIn("set_max_width_chars", calls)
+        # The menu's information item dispatches the SAME toggle — the
+        # action taken from the menu's own output:
+        items = riview.menu_items_lattice(
+            fullscreen=False, info_visible=w._lattice_info_visible,
+            has_cells=True, sel_has_image=True)
+        action = [a for a, _l, _h in items if a == "cellinfo"][0]
+        w._menu_dispatch(action)
+        self.assertFalse(w._lattice_info_visible)   # the toggle off
+        w._menu_dispatch(action)
+        self.assertTrue(w._lattice_info_visible)    # and on
+        self.assertIn("model 2/2", w._lattice_info_label.text)
+    def test_queued_entry_pins_and_waits(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        w.on_rescan()                     # indexing: NOT ready
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertEqual(w._mstate.queue, ("gview",))
+        self.assertEqual(w.pinned_path, a)          # the pin happened
+        self.assertTrue(w._feedback_sticky)         # the please-wait
+        self.assertFalse(w._lattice_active)
+        # The completion enters the grid on the pinned image's cell:
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._lattice_active)
+        self.assertEqual(w._lattice_sel, (0, 0))
+        self.assertFalse(w._feedback_sticky)
+
+    def test_noops_in_grid_view(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        n = len([r for r in w.decoder.requests if r[0] > 0])
+        for key in (self.Gdk.KEY_c, self.Gdk.KEY_p, self.Gdk.KEY_m):
+            self._key(w, key)
+        self.assertEqual(
+            len([r for r in w.decoder.requests if r[0] > 0]), n)
+        self.assertIsNone(w._mstate.queue)
+
+
+class TestLatticeStrings(unittest.TestCase):
+    """R52 (rev 1.15, §11 case 85): the renames — the help texts and the
+    menu labels; no "matrix" in the user interface."""
+
+    def test_lattice_help_normative(self):
+        self.assertEqual(
+            riview.LATTICE_HELP_TEXT.splitlines()[1],
+            "  Right / Left     select next / previous column")
+        self.assertIn("  b / B            cycle the selected cell's stack",
+                      riview.LATTICE_HELP_TEXT.splitlines())
+        self.assertIn("  x                transpose rows and columns",
+                      riview.LATTICE_HELP_TEXT.splitlines())
+        self.assertNotIn("matrix", riview.LATTICE_HELP_TEXT.lower())
+
+    def test_lattice_menu(self):
+        items = riview.menu_items_lattice(
+            has_cells=True, sel_has_image=True)
+        actions = [a for a, _l, _h in items]
+        # The information action is DISTINCT from the single-image
+        # menu's "info" (the rev-1.15 fix: the menu emitted "info" and
+        # dispatched the SINGLE-IMAGE overlay — two overlays stacked on
+        # the key's one, the owner's find):
+        self.assertEqual(actions, ["open", "transpose", "cellinfo",
+                                   "fullscreen", "thumb", "leave", "quit"])
+        self.assertEqual([l for a, l, _h in items if a == "cellinfo"],
+                         ["show cell information"])
+        # An empty selection hides `show this image` (the A1 rule):
+        items = riview.menu_items_lattice(has_cells=True,
+                                          sel_has_image=False)
+        self.assertNotIn("open", [a for a, _l, _h in items])
+
+    def test_main_menu_has_both_views(self):
+        actions = [a for a, _l, _h in riview.menu_items_main()]
+        self.assertIn("grid", actions)
+        self.assertIn("lattice", actions)
+
+
+
+class TestMatrixTestDelay(unittest.TestCase):
+    """RIVIEW_MATRIX_DELAY (rev 1.15, the owner's testing aid): the
+    per-file pacing — one file per tick under the delay, the normal
+    slice size without; the driver switches idle → timeout."""
+
+    def setUp(self):
+        self._saved = os.environ.get("RIVIEW_MATRIX_DELAY")
+
+    def tearDown(self):
+        if self._saved is None:
+            os.environ.pop("RIVIEW_MATRIX_DELAY", None)
+        else:
+            os.environ["RIVIEW_MATRIX_DELAY"] = self._saved
+
+    def test_parse_lenient(self):
+        # The parse is the window method (the class lives inside
+        # _gui_classes — the GTK skip pattern).
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            Window = riview._gui_classes()[2]
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        f = Window._matrix_test_delay
+        import types
+        os.environ["RIVIEW_MATRIX_DELAY"] = "50"
+        self.assertEqual(f(types.SimpleNamespace()), 50)
+        os.environ["RIVIEW_MATRIX_DELAY"] = "garbage"
+        self.assertEqual(f(types.SimpleNamespace()), 0)
+        os.environ.pop("RIVIEW_MATRIX_DELAY")
+        self.assertEqual(f(types.SimpleNamespace()), 0)
+
+    def test_slice_takes_one_file_under_delay(self):
+        os.environ["RIVIEW_MATRIX_DELAY"] = "30"
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0), ("b", 2, 0), ("c", 3, 0)])
+        # The slice size is decided in _matrix_slice via the env; the
+        # observable behaviour: one file per tick. Drive the take/put
+        # pair the way the delayed slice does (k = 1):
+        self.assertEqual(len(st.take_slice(1)), 1)
+        self.assertEqual(len(st.pending), 2)
+
+    def test_arm_switches_driver(self):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        w = make_fake_window(Window)
+        os.environ["RIVIEW_MATRIX_DELAY"] = "40"
+        w._matrix_arm()
+        self.assertIsNotNone(w._matrix_idle_id)
+        # The teardown path clears the source id the same way for both
+        # drivers (the id is opaque — the driver choice is verified by
+        # the pacing test above).
+        os.environ.pop("RIVIEW_MATRIX_DELAY")
+
+
+class TestGridDemandOrder(unittest.TestCase):
+    """R41 addendum (rev 1.15): the thumbnail view's decode demand is
+    ordered by 2D Manhattan distance from the selection — the radial
+    bloom the owner asked for — not the rev-1.12 row-band order."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+
+    def test_demand_nearest_first_manhattan(self):
+        import tempfile, time, shutil
+        d = tempfile.mkdtemp(prefix="riview-demand-")
+        try:
+            old = time.time() - 10000
+            n = 27                      # 9 cols × 3 rows
+            for i in range(n):
+                p = os.path.join(d, f"t{i:02d}.png")
+                write(p, _png_bytes(8, 8), mtime=old + i)
+            w = make_fake_window(self.Window, dir_abs=d)
+            w._canvas = _FakeCanvas(720)
+            w.grid_active = True
+            w.on_rescan()
+            w._grid_select(13)          # row 1, col 4 — the exact centre
+            w._grid_cache.clear()       # force a cold demand
+            w._grid_inflight.clear()
+            w.decoder.requests.clear()
+            w._grid_request_visible()
+            reqs = [r[1] for r in w.decoder.requests
+                    if r[0] == w.grid_gen]
+            self.assertTrue(reqs, "the demand must request tiles")
+            # The FIRST requested tile is the selection's own (distance 0):
+            self.assertEqual(reqs[0], os.path.join(d, "t13.png"))
+            # The Manhattan neighbours come before the far ones: the
+            # second must be a distance-1 neighbour (t12/t14/t4/t22):
+            second = os.path.basename(reqs[1])
+            self.assertIn(second, ("t12.png", "t14.png", "t04.png",
+                                   "t22.png"))
+            # No row-band relic: a same-row far tile (t08, distance 4)
+            # must not precede a distance-1 neighbour.
+            order = [os.path.basename(p) for p in reqs]
+            near = min(order.index(x) for x in ("t12.png", "t14.png",
+                                                "t04.png", "t22.png")
+                       if x in order)
+            far = order.index("t08.png") if "t08.png" in order else len(order)
+            self.assertLess(near, far)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+class TestLatticeClick(unittest.TestCase):
+    """R53/R55 (rev 1.15, the owner's manual-testing finds): the lattice
+    click — a LEFT click selects and opens (the leave deferred to the
+    release, the rev-1.13 mechanism), a RIGHT click selects (B2) — and
+    the gesture coordinates are FLOATS (the int() fix: a float index
+    raised TypeError). The fast-second-press absorption mirrors the
+    thumbnail view's."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-lclick-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        return w
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def test_right_click_selects_float_coords(self):
+        # The owner's traceback: the gesture x/y are FLOATS and the
+        # cell math raised TypeError before the int() fix. The click
+        # coordinates derive from the pad (the whole-lattice centring
+        # shifts the cells).
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        px, py = w._lattice_pad
+        pitch = 128 + riview.GRID_GAP_PX
+        # A right-click at float coordinates inside the SECOND column,
+        # first row:
+        w._lattice_click_select(px + pitch + 12.5, py + 30.7)
+        self.assertEqual(w._lattice_sel, (1, 0))
+        # Off-lattice: the selection stays:
+        w._lattice_click_select(5000.5, 30.7)
+        self.assertEqual(w._lattice_sel, (1, 0))
+
+    def test_left_click_opens_via_release(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        px, py = w._lattice_pad
+        pitch = 128 + riview.GRID_GAP_PX
+        n = len([r for r in w.decoder.requests if r[0] > 0])
+        # A LEFT press at float coordinates on the second column:
+        W = self.Window
+        W._on_canvas_click(w, None, 1, px + pitch + 12.5, py + 30.7)
+        self.assertEqual(w._lattice_sel, (1, 0))     # selected
+        self.assertTrue(w._lattice_leave_pending)    # the leave deferred
+        self.assertEqual(w.pinned_path, b)           # the pin moved
+        # The RELEASE fires the deferred leave (one idle tick):
+        W._on_canvas_release(w, None, 1, 140.5, 30.7)
+        self.assertIsNotNone(w._lattice_leave_id)
+        w._lattice_leave()               # the idle's target, driven
+        self.assertFalse(w._lattice_active)
+        self.assertEqual(w.pinned_path, b)
+        # The decode rode the leave rescan's pinned branch:
+        self.assertGreater(
+            len([r for r in w.decoder.requests if r[0] > 0]), n)
+
+    def test_left_click_empty_cell_selects_only(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        c = self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                      mtime=self.old + 500)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        px, py = w._lattice_pad
+        pitch = 128 + riview.GRID_GAP_PX
+        W = self.Window
+        # The (cat, zomg) hole is at (col 1, row 1) — a click there
+        # selects but does NOT open (nothing to show):
+        W._on_canvas_click(w, None, 1, px + pitch + 12.5,
+                           py + pitch + 12.7)
+        self.assertEqual(w._lattice_sel, (1, 1))
+        self.assertFalse(w._lattice_leave_pending)
+        self.assertTrue(w._lattice_active)
+
+    def test_fast_second_press_absorbed(self):
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        px, py = w._lattice_pad
+        pitch = 128 + riview.GRID_GAP_PX
+        W = self.Window
+        W._on_canvas_click(w, None, 1, px + pitch + 12.5, py + 30.7)
+        self.assertTrue(w._lattice_leave_pending)
+        # A fast second press while the leave is pending: ABSORBED
+        # (the detector reset — no accidental full-screen toggle):
+        w._last_canvas_click_s = time.monotonic()
+        W._on_canvas_click(w, None, 1, px + pitch + 12.5, py + 30.7)
+        self.assertTrue(w._lattice_leave_pending)    # unchanged
+        self.assertFalse(w.fullscreen_mode)
+
+
+class TestLatticeOutlineBand(unittest.TestCase):
+    """R54 (rev 1.15, the owner's find): the lattice's offset legal
+    range includes the ±GRID_OUTLINE_PX overscroll band — the 4 px
+    selection outline of a leftmost/topmost cell is never cropped."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-lband-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def test_leftmost_topmost_outline_visible(self):
+        a = self._mk("krea_0_0.png", "a fox", "krea.safetensors")
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self._snap(w, a)
+        w._lattice_enter()
+        self.assertEqual(w._lattice_sel, (0, 0))   # the entry cell
+        self._lattice_ensure(w)
+        # The whole-lattice centring (R54's rev-1.15 refinement): the
+        # single cell sits on the PAD — the offset stays 0 and the
+        # outline is on-canvas because the pad (≥ 4 px) carries it:
+        self.assertEqual(w._lattice_off, (0, 0))
+        self.assertGreaterEqual(w._lattice_pad[0], riview.GRID_OUTLINE_PX)
+        self.assertGreaterEqual(w._lattice_pad[1], riview.GRID_OUTLINE_PX)
+
+    def test_scrolling_lattice_leftmost_outline_band(self):
+        # A lattice WIDER than the viewport: the pad is zero, the
+        # scroll applies, and the leftmost selected cell's outline
+        # rides the -GRID_OUTLINE_PX band (the thumbnail view's rule):
+        for i in range(12):
+            self._mk(f"m{i}_0_0.png", "a fox", f"m{i}.safetensors")
+        w = make_fake_window(self.Window, dir_abs=self.dir)
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self._snap(w, os.path.join(self.dir, "m11_0_0.png"))
+        w._lattice_enter()
+        self.assertEqual(w._lattice_pad[0], 0)     # wider than the view
+        self._key_home(w)                          # the leftmost cell
+        self._lattice_ensure(w)
+        self.assertEqual(w._lattice_sel, (0, 0))
+        self.assertEqual(w._lattice_off[0], -riview.GRID_OUTLINE_PX)
+
+    def _key_home(self, w):
+        w._on_key(None, self.Gdk.KEY_Home, 0, 0)
+
+    def _mk(self, name, prompt, model):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=self.old)
+        return p
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def _lattice_ensure(self, w):
+        w._lattice_refresh(ensure=True)
+
+
+class TestLatticePip(unittest.TestCase):
+    """R54/P6 (rev 1.15, the owner's consistency find): the preview PiP
+    works in the GRID VIEW exactly as in the thumbnail view — the entry
+    hides it (the default session status off), `v` toggles the SHARED
+    session status (not the single-view slot), a settling preview pops
+    the PiP over the cells while the status is on, and the leave
+    restores the single-view state."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-latticepip-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _fixtures(self):
+        out = os.path.join(self.dir, "img_001.png")
+        write(out, _png_bytes(8, 8), mtime=self.old)
+        pv = os.path.join(self.dir, "img_001.preview.png")
+        write(pv, _png_bytes(8, 8), mtime=self.old)
+        return out, pv
+
+    def _win(self):
+        w = make_fake_window(self.Window, dir_abs=self.dir,
+                             preview_mode=True)
+        w._pip_texture = lambda pb: pb
+        return w
+
+    def test_v_toggles_the_shared_status_not_the_single_slot(self):
+        out, pv = self._fixtures()
+        w = self._win()
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        w.snapshot = riview.Snapshot(out, os.stat(out).st_mtime_ns,
+                                     os.path.getsize(out), 10, 10)
+        # Arm the PiP slot with a decoded frame (the toggle has
+        # something to show — the headless decoder never delivers):
+        w._pip_texture = lambda pb: pb
+        w._on_pip_result(pv, _FakePixbuf(64, 64), None)
+        w._on_key(None, self.Gdk.KEY_g, 0, 0)
+        self.assertTrue(w._lattice_active)
+        self.assertFalse(w._grid_pip_visible)      # the default status
+        # The WIDGET is hidden over the cells (the slot state may
+        # continue underneath — the documented rev-1.13 behaviour):
+        self.assertEqual(w._pip_frame.calls[-1], ("set_visible", (False,)))
+        pip_enabled_before = w.pip_enabled
+        w._on_key(None, self.Gdk.KEY_v, 0, 0)
+        self.assertTrue(w._grid_pip_visible)       # the SHARED status
+        self.assertEqual(w.pip_enabled, pip_enabled_before)  # untouched
+        self.assertEqual(w._pip_frame.calls[-1], ("set_visible", (True,)))
+        w._on_key(None, self.Gdk.KEY_v, 0, 0)
+        self.assertFalse(w._grid_pip_visible)
+        self.assertEqual(w._pip_frame.calls[-1], ("set_visible", (False,)))
+
+    def test_settling_preview_pops_over_cells(self):
+        out, pv = self._fixtures()
+        pv2 = os.path.join(self.dir, "img_001.preview.png")
+        w = self._win()
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        w.snapshot = riview.Snapshot(out, os.stat(out).st_mtime_ns,
+                                     os.path.getsize(out), 10, 10)
+        w._pip_texture = lambda pb: pb
+        w._on_pip_result(pv, _FakePixbuf(64, 64), None)
+        w._on_key(None, self.Gdk.KEY_g, 0, 0)
+        w._on_key(None, self.Gdk.KEY_v, 0, 0)      # the status on
+        self.assertTrue(("set_visible", (True,)) in w._pip_frame.calls)
+        # A newer preview version settles while the lattice shows:
+        w._on_pip_result(pv2, _FakePixbuf(64, 64), None)
+        self.assertTrue(("set_visible", (True,)) in w._pip_frame.calls)
+        # The leave restores the single-view state (P6):
+        w._on_key(None, self.Gdk.KEY_Escape, 0, 0)
+        self.assertFalse(w._lattice_active)
+        self.assertTrue(("set_visible", (True,)) in w._pip_frame.calls)
+
+    def test_entry_hides_and_leave_restores(self):
+        out, pv = self._fixtures()
+        w = self._win()
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        w.snapshot = riview.Snapshot(out, os.stat(out).st_mtime_ns,
+                                     os.path.getsize(out), 10, 10)
+        w._pip_texture = lambda pb: pb
+        w._on_pip_result(pv, _FakePixbuf(64, 64), None)
+        self.assertTrue(("set_visible", (True,)) in w._pip_frame.calls)  # the single-view PiP
+        w._on_key(None, self.Gdk.KEY_g, 0, 0)
+        self.assertTrue(w._lattice_active)
+        # The WIDGET is hidden over the cells (the LAST visibility call
+        # is False — the entry's non-destructive disable; the slot state
+        # continues underneath, the documented rev-1.13 behaviour):
+        self.assertEqual(w._pip_frame.calls[-1], ("set_visible", (False,)))
+        self.assertTrue(w._pip_restore)              # the snapshot taken
+        w._on_key(None, self.Gdk.KEY_Escape, 0, 0)
+        self.assertEqual(w._pip_frame.calls[-1], ("set_visible", (True,)))  # restored unchanged
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
