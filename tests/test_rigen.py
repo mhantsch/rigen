@@ -5,6 +5,7 @@ Run:  python3 tests/test_rigen.py [-v]
 """
 
 import base64
+import glob
 import json
 import os
 import re
@@ -27,6 +28,181 @@ FAKE_SD = Path(__file__).resolve().parent / "fake_sd_server.py"
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 AMAZING_RENDER = "AmazingRender\u2011XL\u2011v14"  # display name with U+2011
+
+# ---------------------------------------------------------------------------
+# The GPU-busy gate (the owner's request after the 2026-12-24 incident: the
+# suite was run while a live generation was in flight, failed one test, and
+# the run gave no hint why): while GPU-side work is live, the suite's runs
+# are meaningless — and their subprocess load perturbs the live work in
+# return. The gate detects foreign GPU-side tasks ONCE at suite start and
+# SKIPS every test with a loud banner, so the deterministic script itself
+# reports "not run" instead of a false verdict.
+#
+# Detection (three signals):
+#   (a) any rigen GENERATION process — at gate time none of this suite's
+#       own exist yet, so any hit is foreign; the pattern cannot match the
+#       runner ("test_rigen" has no '/', space or string-start before
+#       "rigen");
+#   (b) any _sd-poll progress poller (a live run's companion);
+#   (c) by NAME: the non-sd-cpp backends (llama-server, thenoise) — the
+#       2026-12-24 live experiment (the owner's llama-server, VULKAN
+#       build, Gemma loaded beside the sd-server generation) proved a
+#       vulkan process NEVER registers in the KFD table;
+#   (d) any GPU compute process OTHER than the resident sd-server backend
+#       (rocm-smi's KFD table) — "other tasks on the GPU". A generation in
+#       flight runs INSIDE sd-server and is invisible there (rigen is only
+#       its client) — hence (a)/(b); a vulkan backend is invisible here
+#       too — hence (c).
+# `sd-server` is deliberately NOT name-matched: the resident HIP backend
+# would false-gate every run (the KFD exemption handles it; a rigen-
+# driven vulkan-flavored sd-server is caught by the rigen pattern).
+# The scan runs once; a generation started mid-run is not re-checked (the
+# gate is advisory — check before long runs).
+
+_GPU_TASK_PATTERNS = (
+    (re.compile(r"(^|[ /])rigen( |$)"), "rigen"),
+    (re.compile(r"(^|[ /])_sd-poll( |$)"), "poller"),
+    (re.compile(r"(^|[ /])llama-server( |$)"), "llamacpp"),
+    (re.compile(r"(^|[ /])thenoise( |$)"), "thenoise"),
+)
+_GPU_BACKEND_EXEMPT = {"sd-server"}   # the resident backend (always on the
+                                       # GPU; the suite must not gate on it)
+
+# The MEMORY signal (the owner's rule): busy when MORE than
+# GPU_MEM_BUSY_PCT percent of the available GPU memory is in use.
+# Read per card from /sys/class/drm/cardN/device/mem_info_{vram,gtt}_
+# {used,total} and summed vram + gtt: on THIS box (a gfx1150 Strix Halo
+# iGPU) the dedicated VRAM carve is only 512 MiB and its own accounting
+# reads ~102% used while idle — the models live in GTT (the live
+# measurement with the sd-server model + a 12B Gemma llama-server read
+# 36.2/48.5 GiB = 75%); on a dGPU the models sit in VRAM. The SUM covers
+# both topologies with one percentage. 20% of the 48.5-GiB pool is
+# ~9.7 GiB — desktop-only states sit at a few percent, any loaded model
+# crosses the line. Retune only if the idle baseline creeps toward it:
+# cat /sys/class/drm/card*/device/mem_info_{vram,gtt}_used when the GPU
+# is free.
+GPU_MEM_BUSY_PCT = 20
+
+
+def _rocm_foreign_tasks(text):
+    """The GPU compute processes in a `rocm-smi --showpids` KFD table,
+    minus the exempt resident backend. Unknown/garbage lines ignored."""
+    out = []
+    in_kfd = False
+    for line in text.splitlines():
+        if "KFD process information:" in line:
+            in_kfd = True
+            continue
+        if in_kfd:
+            if "End of ROCm" in line:
+                break
+            parts = line.split()
+            if len(parts) >= 2 and parts[0].isdigit():
+                pid, name = int(parts[0]), parts[1]
+                if name not in _GPU_BACKEND_EXEMPT:
+                    out.append(("gpu", pid,
+                                f"{name} (pid {pid}, on the GPU)"))
+    return out
+
+
+def _pgrep_tasks(regex, kind):
+    try:
+        r = subprocess.run(["pgrep", "-af", regex.pattern],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    out = []
+    for line in (r.stdout or "").splitlines():
+        if "test_rigen" in line:
+            continue          # belt and suspenders: never the runner
+        parts = line.split(None, 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            out.append((kind, int(parts[0]), parts[1][:100]))
+    return out
+
+
+def _read_int(path):
+    try:
+        with open(path) as f:
+            return int(f.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _vram_readings(root="/sys/class/drm"):
+    """[(card name, used, total), ...] — vram + gtt summed per card, in
+    bytes; a card exposing neither memory type is skipped."""
+    out = []
+    for card in sorted(glob.glob(os.path.join(root, "card[0-9]"))):
+        used = total = 0
+        seen = False
+        for kind in ("vram", "gtt"):
+            u = _read_int(os.path.join(card, "device",
+                                       f"mem_info_{kind}_used"))
+            t = _read_int(os.path.join(card, "device",
+                                       f"mem_info_{kind}_total"))
+            if u is not None or t is not None:
+                seen = True
+                used += u or 0
+                total += t or 0
+        if seen and total > 0:
+            out.append((os.path.basename(card), used, total))
+    return out
+
+
+def _mem_busy(readings):
+    """The busiest card over the GPU_MEM_BUSY_PCT line, as a human detail
+    string — None when every card is quiet."""
+    best = None
+    for name, used, total in readings:
+        if total <= 0:
+            continue
+        pct = used * 100.0 / total
+        if pct > GPU_MEM_BUSY_PCT and (best is None or pct > best[1]):
+            best = (name, pct, used, total)
+    if best is None:
+        return None
+    name, pct, used, total = best
+    return (f"{name} {used / (1 << 30):.1f}/{total / (1 << 30):.1f} GiB "
+            f"in use ({pct:.0f}% > {GPU_MEM_BUSY_PCT}%)")
+
+
+def _gpu_task_scan():
+    """The foreign GPU-side tasks, as [(kind, pid, detail), ...]."""
+    tasks = []
+    for regex, kind in _GPU_TASK_PATTERNS:
+        tasks += _pgrep_tasks(regex, kind)
+    mem = _mem_busy(_vram_readings())
+    if mem is not None:
+        tasks.append(("vram", 0, mem))
+    if not tasks:
+        # The expensive signal only when the cheap ones came up empty:
+        try:
+            r = subprocess.run(["rocm-smi", "--showpids"],
+                               capture_output=True, text=True, timeout=15)
+            tasks += _rocm_foreign_tasks(r.stdout or "")
+        except (OSError, subprocess.TimeoutExpired):
+            pass          # no rocm-smi / it failed: signals (a)/(b) remain
+    return tasks
+
+
+_GPU_TASKS = _gpu_task_scan()
+_GPU_BUSY = bool(_GPU_TASKS)
+_GPU_SKIP_REASON = ("GPU busy: " + "; ".join(
+    f"{k} {d}" if k == "vram" else f"{k} pid {p}"
+    for k, p, d in _GPU_TASKS) if _GPU_BUSY else "GPU busy")
+if _GPU_BUSY:
+    print("=" * 70, file=sys.stderr)
+    print("rigen test suite: NOT RUN - the GPU is busy (tests skipped, "
+          "no verdict)", file=sys.stderr)
+    for kind, pid, detail in _GPU_TASKS:
+        if kind == "vram":
+            print(f"  {kind:6}       {detail}", file=sys.stderr)
+        else:
+            print(f"  {kind:6} pid {pid}: {detail}", file=sys.stderr)
+    print("Re-run when the GPU work has finished for a real result.",
+          file=sys.stderr)
+    print("=" * 70, file=sys.stderr)
 
 
 def pixel_of(png: bytes) -> tuple:
@@ -141,6 +317,7 @@ def dead_port() -> int:
     return port
 
 
+@unittest.skipIf(_GPU_BUSY, _GPU_SKIP_REASON)
 class RigTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="rigen-test-"))
@@ -777,6 +954,7 @@ class RigTestCase(unittest.TestCase):
 
 
 
+@unittest.skipIf(_GPU_BUSY, _GPU_SKIP_REASON)
 class DirectModeTestCase(RigTestCase):
     """--direct-sd (spec §6.6–6.10, §11 cases 21–27)."""
 
@@ -1595,6 +1773,84 @@ class DirectModeTestCase(RigTestCase):
                       f"-m {self.checkpoint}\n", p.stdout)
         self.assertFalse(self.sdlog.exists())
         self.assertFalse(self.logfile.exists())
+
+
+class TestGpuGate(unittest.TestCase):
+    """The GPU-busy gate itself — NEVER gated (it must run exactly when
+    everything else cannot): the detection is precise (the runner never
+    self-matches; the resident sd-server backend is exempt) and a decoy
+    foreign generation is seen and, once gone, forgotten."""
+
+    def test_patterns_do_not_match_the_runner(self):
+        cmd = "python3 tests/test_rigen.py"
+        for regex, _kind in _GPU_TASK_PATTERNS:
+            self.assertIsNone(regex.search(cmd))
+        # The real shapes DO match (the owner's live invocations):
+        self.assertTrue(_GPU_TASK_PATTERNS[0][0].search(
+            "python3 /home/max/.local/bin/rigen --count 2 --verbose"))
+        self.assertTrue(_GPU_TASK_PATTERNS[0][0].search("./rigen --direct-sd"))
+        self.assertTrue(_GPU_TASK_PATTERNS[1][0].search(
+            "_sd-poll /home/pi/lemonade/images"))
+        # The non-sd-cpp backends are matched by NAME — a VULKAN backend
+        # never registers in the KFD table (the 2026-12-24 live
+        # experiment: the owner's Gemma llama-server, vulkan build, was
+        # invisible to rocm-smi while holding the GPU):
+        self.assertTrue(_GPU_TASK_PATTERNS[2][0].search(
+            "/var/cache/lemonade/bin/llamacpp/vulkan/llama-server -m gemma.gguf"
+            " --port 8002"))
+        self.assertTrue(_GPU_TASK_PATTERNS[3][0].search(
+            "/var/cache/lemonade/bin/thenoise/rocm/bin/thenoise --port 8010"))
+        # And the resident sd-server must NOT be name-matched (it would
+        # false-gate every run; the KFD exemption handles it):
+        sdserver = ("/var/cache/lemonade/bin/sd-cpp/rocm-stable/build/bin/"
+                    "sd-server --listen-port 8002")
+        for regex, _kind in _GPU_TASK_PATTERNS:
+            self.assertIsNone(regex.search(sdserver))
+
+    def test_mem_busy_threshold(self):
+        # The memory signal: vram + gtt summed per card, percentage of
+        # the card's own total; the busiest card over the line decides.
+        self.assertIsNone(_mem_busy([]))
+        self.assertIsNone(_mem_busy([("card0", 1, 100)]))      # 1%: quiet
+        self.assertIsNone(_mem_busy([("card0", 20, 100)]))     # exactly at
+                                                             # the line
+        detail = _mem_busy([("card1", 25, 100)])               # 25%: busy
+        self.assertIn("card1", detail)
+        self.assertIn("25% > 20%", detail)
+        detail = _mem_busy([("card0", 5, 100), ("card1", 60, 100)])
+        self.assertIn("card1", detail)                         # the busiest
+        self.assertIsNone(_mem_busy([("card0", 999, 0)]))      # no total
+
+    def test_vram_readings_shape(self):
+        # The sysfs scan: real cards report with a positive total;
+        # connector dirs (card1-DP-x) produce no entries.
+        readings = _vram_readings()
+        self.assertTrue(all(total > 0 and used >= 0
+                            for _n, used, total in readings))
+        self.assertTrue(all("-" not in n for n, _u, _t in readings))
+
+    def test_rocm_parse_exempts_the_resident_backend(self):
+        table = """\n\n=== KFD Processes ===\nget_compute_process_info_by_pid, Not supported\nKFD process information:\nPID    PROCESS NAME  GPU(s)  VRAM USED\n111  sd-server     1       UNKNOWN\n222  python3       1       8192 MiB\n=== End of ROCm SMI Log ==="""
+        tasks = _rocm_foreign_tasks(table)
+        self.assertEqual([(t[1], t[2]) for t in tasks],
+                         [(222, "python3 (pid 222, on the GPU)")])
+
+    def test_decoy_generation_is_detected_and_released(self):
+        tmp = Path(tempfile.mkdtemp(prefix="rigen-gate-decoy-"))
+        try:
+            p = subprocess.Popen(
+                [str(tmp / "rigen"), "-c", "import time; time.sleep(30)"],
+                executable=sys.executable,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            time.sleep(0.3)              # let it appear
+            hits = [t for t in _gpu_task_scan() if t[1] == p.pid]
+            self.assertTrue(hits, f"the decoy was not detected: {_GPU_TASKS}")
+            self.assertEqual(hits[0][0], "rigen")
+        finally:
+            p.terminate()
+            p.wait(timeout=5)
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertFalse([t for t in _gpu_task_scan() if t[1] == p.pid])
 
 
 if __name__ == "__main__":

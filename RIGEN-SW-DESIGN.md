@@ -629,6 +629,52 @@ overwrite-in-place and removal on settle/failure/abort; `--preview` without
 major ordering with unchanged filenames/indices; dry-run in direct mode shows the
 resolved `sd-server` command line and SDAPI request bodies without starting anything.
 
+**The GPU-busy gate (the owner's request, 2026‑12‑24):** while GPU-side work is
+live, the suite's runs are meaningless — and its subprocess load perturbs the live
+work in return (the incident: the suite ran during a live generation, failed one
+test, and gave no hint why). At suite start a one-shot scan detects foreign GPU-side
+tasks — any `rigen` generation process (none of the suite's own exist yet at gate
+time, and the pattern cannot match the runner: "test_rigen" has no `/` or space
+before "rigen"), any `_sd-poll` progress poller, and — via `rocm-smi --showpids` —
+any GPU compute process OTHER than the resident `sd-server` backend (a generation
+in flight runs *inside* sd‑server and is invisible there, hence the process
+patterns). When anything is found, both test classes are `unittest.skipIf`-gated:
+147 tests report as skipped with the reason (`GPU busy: rigen pid N`), a stderr
+banner names every offending task (kind, pid, truncated command line) and states
+"NOT RUN — no verdict", and the whole run completes in well under a second —
+zero perturbation of the live work.
+
+**The Vulkan finding (the owner's live experiment, same day):** with the sd-server
+generation running, the owner loaded Gemma‑4‑12B (GGUF) in the VULKAN llamacpp
+build beside it — the `llama-server` process appeared NOWHERE in the KFD table
+(a vulkan compute process never registers there), while holding the GPU. The scan
+therefore also matches the non-sd-cpp backend server binaries BY NAME —
+`llama-server` and `thenoise` (the actual binaries under `/var/cache/lemonade/bin/…`),
+word-boundary anchored (`(^|[ /])…( |$)`) so the runner can never self-match and
+path fragments cannot match. `sd-server` stays deliberately unmatched by name:
+the resident HIP backend would false-gate every run (the KFD exemption covers it,
+and a rigen-driven vulkan-flavored sd-server is caught by the `rigen` pattern).
+The gate's own tests (`TestGpuGate`: pattern safety (including the sd-server
+non-match), the KFD-table parse with the backend exemption, the memory-threshold
+logic, the sysfs scan shape, a live decoy generation detected and released) are
+NEVER gated — they must run exactly when everything else cannot.
+
+**The MEMORY signal (the owner's rule, same day):** busy when MORE than
+`GPU_MEM_BUSY_PCT` = 20 % of the card's available memory is in use — read from
+`/sys/class/drm/cardN/device/mem_info_{vram,gtt}_{used,total}`, summed vram + gtt
+per card. The sum is deliberate: on THIS box (a gfx1150 Strix Halo iGPU) the
+dedicated VRAM carve is only 512 MiB and its own accounting reads ~102 % used
+while idle, while the models live in GTT (the live measurement with the
+sd-server model + the Gemma llama-server read 36.2/48.5 GiB = 75 %); on a dGPU
+the models sit in VRAM. The sum covers both topologies with one rule, and 20 %
+of the 48.5-GiB pool is ~9.7 GiB — desktop-only states sit at a few percent,
+any loaded model crosses the line. The reading is attribution-free (it cannot
+say WHICH process) but the name patterns and the KFD table already provide the
+who; the memory signal catches anything the names miss. Retune only if the idle
+baseline creeps toward the line: `cat /sys/class/drm/card*/device/mem_info_
+{vram,gtt}_used` when the GPU is free. A generation started mid-run is not
+re-checked (advisory gate; check before long runs).
+
 Backend-flavor cases (spec §11 cases 30–32, rev 1.7): the mock gains
 `GET /v1/models/<id>/options` serving a per-model options document (absent entries ⇒
 404) and a `/api/v1/system-info` document for the global fallback flavor; a fixture

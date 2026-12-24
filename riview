@@ -79,7 +79,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -161,6 +161,13 @@ GRID_WHEEL_FRACTION = 0.25
 # viewport, which at the list's ends overshoots the content by up to
 # this many pixels (a sliver of black beyond the first/last row).
 GRID_OUTLINE_PX = 4
+
+# rev 1.16.1 (R62, §4.5): a left press-hold-drag on the canvas in the
+# thumbnail/grid views pans the view once the pointer moves at least
+# this far from the press point — below it, a release is still a click
+# (the select-and-open). The owner: "let's try 6px, I'll test once it's
+# implemented".
+GRID_DRAG_THRESHOLD_PX = 6
 
 # rev 1.13 (R41, §5.14): the scroll ANIMATION — one ease-out duration for
 # every animated scroll (a wheel notch, a keyboard ensure, the right-click
@@ -359,7 +366,7 @@ HELP_TEXT = (
     "  g                grid view on/off\n"
     "  m / Ctrl+Right   next model, same prompt (M / Ctrl+Left: previous)\n"
     "  Ctrl+Down / Up   next / previous prompt, same model\n"
-    "  b / B            next / previous batch image, same model & prompt\n"
+    "  b / B            previous / next batch image, same model & prompt\n"
     "  q                quit")
 
 # R32 grid variant (§5.14, rev 1.12; renamed rev 1.15, R52): the keyboard
@@ -1762,8 +1769,9 @@ def grid_anim_offset(start, target, elapsed_ms, ms=GRID_SCROLL_MS):
 def grid_zoom_step(tile, direction, sizes=GRID_TILE_SIZES):
     """R43 (rev 1.13): one step along the D25 ladder in `direction`
     (+1 = larger, −1 = smaller), CLAMPED at the ends — no wrap (the
-    owner's decision; z/Shift+Z keep their wrapping rotation). Returns
-    the new size (unchanged when already at an end)."""
+    owner's decision; rev 1.16.1: `z`/`Shift+Z` clamp too — "clamp
+    everywhere", the wrap retired). Returns the new size (unchanged
+    when already at an end)."""
     try:
         i = sizes.index(tile)
     except ValueError:
@@ -2615,6 +2623,29 @@ def _gui_classes():
             else:
                 self._req.put((gen, path, w, h))
 
+        def cancel(self, gen):
+            """Rev 1.16.1 (§12.4): drain the FIFO of the grid family's
+            superseded requests — the worker must not grind through
+            decodes whose results the pump will discard anyway (the
+            owner's resize-delay find: up to GRID_DECODE_BACKLOG wasted
+            decodes before a tile-size step showed anything). Drops
+            every queued grid-family request whose generation differs
+            from the current one; the OTHER families' pending requests
+            (the display slot, the PiP) and the _WORKER_WAKE sentinels
+            are preserved. Queue-based, so it is thread-safe against
+            the worker's get()."""
+            keep = []
+            while True:
+                try:
+                    item = self._req.get_nowait()
+                except queue.Empty:
+                    break
+                if item is _WORKER_WAKE or item[0] >= _GRID_GEN_LIMIT \
+                        or item[0] == gen:
+                    keep.append(item)
+            for item in keep:
+                self._req.put(item)
+
         def results(self):
             out = []
             while True:
@@ -2983,6 +3014,12 @@ def _gui_classes():
             self._lattice_touch = {}
             self._lattice_enter_mono = 0.0
             self._lattice_sweep_id = None
+            # R62 (rev 1.16.1): the pointer-drag state — the press point,
+            # the last motion point and the dragged flag (None when no
+            # press is held); the current drag-cursor name (None = the
+            # default) so the cursor only changes on real transitions.
+            self._drag_press = None
+            self._drag_cursor = None
             # Keypress feedback (rev 1.7, R30): the pending
             # 1 s hide timeout (None when no overlay is up); the STICKY
             # flag (rev 1.14, R50) marks the persistent please-wait
@@ -4064,6 +4101,7 @@ def _gui_classes():
             in-flight main decode discarded — the next rescan re-requests
             what the display needs). Also the deferred click-leave's
             target (the idle-scheduled path, rev 1.13)."""
+            self._drag_cursor_set(None)   # R62: the default cursor back
             self._grid_leave_id = None
             self._grid_leave_pending = False
             if self._grid_leave_fallback_id is not None:
@@ -4245,6 +4283,8 @@ def _gui_classes():
             single-view header is re-asserted here too (the rev-1.14
             leave fix — no _on_load_ok fires for an instant
             re-appearance)."""
+            self._drag_cursor_set(None)   # R62: the default cursor back
+            self._lattice_leave_pending = False   # the deferral is served
             if not self._lattice_active:
                 return
             self._pin_priority = True
@@ -4292,17 +4332,23 @@ def _gui_classes():
                     CYCLE_CHECK_MS, self._lattice_sweep)
 
         def _lattice_sweep(self):
-            """R61 (§12.13): the slideshow's sweep — every stack whose
-            grace has elapsed (≥ LATTICE_CYCLE_GRACE_S since the last
-            touch) advances to the next mtime-list image (wrapping) and
-            re-rolls its interval at uniform(MIN_S, MAX_S). The
-            RENDER-ONLY cycle map is the only state touched (the purity:
-            the shown-state is never modified here). Zero-argument + a
-            True return keeps the source (§13.2); it self-terminates
-            when the view leaves. The FIRST advance after a touch is at
-            touch + GRACE (the state image holds for the grace — "start
-            cycling after 5 seconds"), the following at touch + GRACE +
-            uniform(MIN, MAX) each."""
+            """R61 (§12.13; the timing rev 1.16.1): the slideshow's
+            sweep — the TWO-PHASE timing. A stack with no cycle entry
+            and an elapsed grace ARMS: the due time rolls ONCE at touch
+            + GRACE + uniform(MIN_S, MAX_S) (the first visible change
+            after a touch lands 10–15 s out — "after user action it
+            takes longer before visible cycling than between image
+            changes once cycling is active"), storing NO index (the
+            state image keeps showing; a renewal landing mid-arm is
+            followed). A due entry FIRES: the index resolves from the
+            LIVE state image and advances to the next mtime-list image
+            (wrapping); the next due re-rolls at uniform(MIN, MAX)
+            (5–10 s apart — no grace between advances). A touch clears
+            the entry and the cycle re-arms after the new grace. The
+            RENDER-ONLY cycle map is the only state touched (the
+            purity: the shown-state is never modified here).
+            Zero-argument + a True return keeps the source (§13.2); it
+            self-terminates when the view leaves."""
             if not self._lattice_active:
                 self._lattice_sweep_id = None
                 return False
@@ -4315,29 +4361,44 @@ def _gui_classes():
                         continue
                     touched = self._lattice_touch.get(
                         cell, self._lattice_enter_mono)
-                    if now < touched + LATTICE_CYCLE_GRACE_S:
-                        continue                     # still in the grace
                     entry = self._lattice_cycle.get(cell)
                     if entry is None:
-                        # The grace elapsed: the first advance — the
-                        # state image's NEXT image (the rotation starts
-                        # from the state image).
+                        # ARM (rev 1.16.1): the first sweep tick at or
+                        # after the grace rolls the first due time ONCE
+                        # — touch + GRACE + uniform(MIN, MAX), the
+                        # two-phase timing (the first visible change
+                        # after a touch lands 10–15 s out) — and stores
+                        # NO index: the tile keeps rendering its state
+                        # image (a renewal landing mid-arm is followed;
+                        # the index resolves at fire time).
+                        if now < touched + LATTICE_CYCLE_GRACE_S:
+                            continue                 # still in the grace
+                        self._lattice_cycle[cell] = (
+                            None,
+                            touched + LATTICE_CYCLE_GRACE_S
+                            + random.uniform(LATTICE_CYCLE_MIN_S,
+                                             LATTICE_CYCLE_MAX_S))
+                        continue
+                    idx, next_at = entry
+                    if now < next_at:
+                        continue                     # not due yet
+                    # FIRE: an ARMED entry (no index) resolves from the
+                    # LIVE state image (the armed-None contract — a
+                    # renewal landing mid-arm is followed); a FIRED one
+                    # continues the ROTATION from its stored index
+                    # (sequential, wrapping). The rhythm re-rolls at
+                    # uniform(MIN, MAX) — no grace between advances.
+                    if idx is None:
                         cur = lattice_shown_path(
                             lst, self._lattice_shown.get(cell))
-                        idx = lst.index(cur) if cur in lst else 0
-                        self._lattice_cycle[cell] = (
-                            ((idx + 1) % len(lst),
-                             now + random.uniform(LATTICE_CYCLE_MIN_S,
-                                                  LATTICE_CYCLE_MAX_S)))
-                        advanced = True
+                        i = lst.index(cur) if cur in lst else 0
                     else:
-                        idx, next_at = entry
-                        if now >= next_at:
-                            self._lattice_cycle[cell] = (
-                                ((idx + 1) % len(lst),
-                                 now + random.uniform(LATTICE_CYCLE_MIN_S,
-                                                      LATTICE_CYCLE_MAX_S)))
-                            advanced = True
+                        i = idx
+                    self._lattice_cycle[cell] = (
+                        ((i + 1) % len(lst),
+                         now + random.uniform(LATTICE_CYCLE_MIN_S,
+                                              LATTICE_CYCLE_MAX_S)))
+                    advanced = True
                 if advanced:
                     self._lattice_refresh()
             return True
@@ -4468,7 +4529,8 @@ def _gui_classes():
                     # position overrides the state image (R61 — the
                     # render-only layer; the shown-state is untouched).
                     cyc = self._lattice_cycle.get(cell)
-                    if cyc is not None and lst and len(lst) > 1:
+                    if (cyc is not None and cyc[0] is not None
+                            and lst and len(lst) > 1):
                         path = lst[cyc[0] % len(lst)]
                     else:
                         path = (lattice_shown_path(
@@ -4762,10 +4824,13 @@ def _gui_classes():
             cur = lattice_shown_path(lst, self._lattice_shown.get(cell))
             i = lst.index(cur) if cur in lst else len(lst) - 1
             j = max(0, min(len(lst) - 1, i + step))
+            # R61: ANY b/B press on the cell is a TOUCH — even a clamped
+            # one at the cell's edge (the user acted; the grace and the
+            # cycle position reset either way, rev 1.16.1).
+            self._lattice_touch_cell(cell)
             if j == i:
                 return
             self._lattice_shown[cell] = lst[j]   # pin (even at the newest)
-            self._lattice_touch_cell(cell)       # R61: a touch on the cell
             self._lattice_refresh(ensure=True)
 
         def _lattice_follow(self, all_cells=False):
@@ -5014,9 +5079,21 @@ def _gui_classes():
         def _lattice_leave_fallback(self):
             """The deferred click-leave's safety net (the thumbnail
             view's mechanism): fire the leave if the release never
-            arrived."""
+            arrived. R62 (the owner's find): while a press is still
+            HELD the release has not been lost — it has not happened
+            yet (a slow drag start) — so the fallback keeps waiting
+            instead of tearing the view down mid-press (holding past
+            300 ms before moving opened the image with the button
+            still down). A genuinely lost release leaves the press
+            state set forever and the fallback with it; recovery is
+            the stale-pending self-heal in _on_canvas_click (the next
+            press) — Esc works too."""
             self._lattice_leave_fallback_id = None
             if self._lattice_leave_pending:
+                if self._drag_press is not None:
+                    self._lattice_leave_fallback_id = GLib.timeout_add(
+                        300, self._lattice_leave_fallback)
+                    return False
                 self._lattice_leave_pending = False
                 if self._lattice_leave_id is None:
                     self._lattice_leave_id = GLib.idle_add(
@@ -5193,9 +5270,16 @@ def _gui_classes():
 
         def _grid_leave_fallback(self):
             """The deferred click-leave's safety net: fire the leave if
-            the release never arrived (a pathological lost event)."""
+            the release never arrived (a pathological lost event).
+            R62: while a press is still HELD the fallback keeps waiting
+            (the lattice view's fix — the release has not been lost,
+            it has not happened yet)."""
             self._grid_leave_fallback_id = None
             if self._grid_leave_pending:
+                if self._drag_press is not None:
+                    self._grid_leave_fallback_id = GLib.timeout_add(
+                        300, self._grid_leave_fallback)
+                    return False
                 self._grid_leave_pending = False
                 if self._grid_leave_id is None:
                     self._grid_leave_id = GLib.idle_add(self._grid_leave)
@@ -5252,26 +5336,37 @@ def _gui_classes():
             self._grid_select(new, tiles)
 
         def _grid_resize(self, step):
-            """z / Shift+Z (D25/§5.14): one step along GRID_TILE_SIZES
-            (ascending with z, descending with Shift+Z, wrapping); the
-            grid re-lays out and the visible tiles re-decode at the new
-            size (the in-flight batch is superseded — a stale-size result
-            must not fill the current size's cache key; the OTHER sizes'
-            completed entries PERSIST in the session cache, the rev-1.13
-            addendum: wheeling back a zoom reuses them). The size is
-            session-persistent (kept across leave/re-enter, unchanged by
-            single-image browsing)."""
-            sizes = GRID_TILE_SIZES
-            try:
-                i = sizes.index(self._grid_tile)
-            except ValueError:
-                i = sizes.index(GRID_TILE_DEFAULT)
-            self._grid_tile = sizes[(i + step) % len(sizes)]
+            """z / Shift+Z (D25/§5.14; rev 1.16.1, R63): one step along
+            GRID_TILE_SIZES (ascending with z, descending with
+            Shift+Z), CLAMPED at the ladder's ends (the wrap is
+            retired — a step at an end is a silent no-op) — and ONE
+            entry point for BOTH views: the thumbnail view re-lays out
+            via _grid_refresh (the selection centred), the grid view
+            via _lattice_refresh (the selection centred) — INSTANTLY,
+            the visible tiles rendering at the new size immediately
+            (the pending-grey placeholder where the new size is not yet
+            decoded). The in-flight batch is superseded — a stale-size
+            result must not fill the current size's cache key; the
+            OTHER sizes' completed entries PERSIST in the session cache
+            (the rev-1.13 addendum: wheeling back a zoom reuses them).
+            The size is session-persistent (kept across leave/re-enter,
+            unchanged by single-image browsing)."""
+            new = grid_zoom_step(self._grid_tile, step)
+            if new == self._grid_tile:
+                return                     # clamped: a silent no-op
+            self._grid_tile = new
             self._grid_gen_advance()  # the old batch's results are useless
             # The keyboard zoom centres the SELECTION (no pointer is
             # involved; the rev-1.13 zoom-anchor addendum) and ends any
             # pending pointer burst:
             self._grid_zoom_anchor = None
+            if self._lattice_active:
+                # R63: the grid view's own instant re-layout — the
+                # rev-1.16 defect (the thumbnail's refresh early-
+                # returning here) is gone: the visible cells re-render
+                # at the new size at once, the selection centred.
+                self._lattice_refresh(center=True)
+                return
             self._grid_refresh(center_sel=True)  # re-layout + the selection
                                       # centred (the identities include the
                                       # size — the reconcile rebuilds)
@@ -5727,9 +5822,14 @@ def _gui_classes():
         def _grid_gen_advance(self):
             """Supersede the in-flight tile-decode batch (a tile-size
             change, a leave): the next family generation — the old
-            batch's results are dropped wholesale (§12.5)."""
+            batch's results are dropped wholesale (§12.5). Rev 1.16.1:
+            the superseded REQUESTS are drained from the worker's FIFO
+            too (Decoder.cancel) — previously they were still decoded
+            before the new batch could start (the owner's resize-delay
+            find, R63)."""
             self.grid_gen -= 1
             self._grid_inflight.clear()
+            self.decoder.cancel(self.grid_gen)
 
         def _on_grid_result(self, path, pixbuf, error):
             """A grid-slot decode result (§12.5): fills the view-scoped
@@ -5883,10 +5983,99 @@ def _gui_classes():
                 return False
             return True
 
+        def _drag_cursor_set(self, name):
+            """R62 (rev 1.16.1): the drag cursor feedback — `grab` while a
+            press is held, `grabbing` while the drag is live, the default
+            otherwise (NO idle hand — the owner's "backwards" finding).
+            TWO layers (the owner's two live findings): the widget-level
+            set renders on HOVER only — GTK re-resolves the cursor at the
+            implicit grab from the grab widget's own setting and the
+            window's is not consulted (the hover hand vanished to an
+            arrow the moment the button went down) — so the change is
+            ALSO applied directly on the GdkSurface, what GDK actually
+            renders, landing after the grab's own reset. Only real
+            transitions hit the widgets (the motion stream is hot); a
+            surface-less window (unrealized, the headless fakes) gets
+            the widget-level set alone."""
+            if self._drag_cursor == name:
+                return
+            self._drag_cursor = name
+            self.set_cursor_from_name(name)
+            try:
+                surface = self.get_surface()
+                if surface is not None:
+                    surface.set_cursor(
+                        Gdk.Cursor.new_from_name(name) if name else None)
+            except Exception:
+                pass   # the §13.2 capability-probe pattern: an unusable
+                       # cursor binding must not kill the drag itself
+                       # (the surface layer is the enhancement; the
+                       # widget layer + the view logic never depend on it)
+
+        def _drag_defuse_leave(self):
+            """R62 (rev 1.16.1): the drag began — the press's deferred
+            click-leave (both views) is cancelled: a drag is navigation,
+            not a click. The 300 ms fallback timers die with it (they
+            would otherwise fire the leave MID-DRAG)."""
+            if self._lattice_leave_pending:
+                self._lattice_leave_pending = False
+            if self._lattice_leave_fallback_id is not None:
+                GLib.source_remove(self._lattice_leave_fallback_id)
+                self._lattice_leave_fallback_id = None
+            if self._grid_leave_pending:
+                self._grid_leave_pending = False
+            if self._grid_leave_fallback_id is not None:
+                GLib.source_remove(self._grid_leave_fallback_id)
+                self._grid_leave_fallback_id = None
+
         def _on_canvas_motion(self, controller, x, y):
             """Track the pointer's canvas position (the zoom-anchor
-            capture reads it; motion and enter share the shape)."""
+            capture reads it; motion and enter share the shape).
+            R62 (rev 1.16.1): while a press is held in the thumbnail or
+            grid view, motion beyond GRID_DRAG_THRESHOLD_PX from the
+            press point becomes a DRAG — the view pans 1:1 with the
+            pointer (the offset opposite the pointer, clamped by the
+            refresh to the overscroll band), the pending click-leave is
+            defused (a drag is not a click), and the cursor turns
+            `grabbing`. Below the threshold the motion is still a
+            potential click (the release decides)."""
             self._pointer = (x, y)
+            press = self._drag_press
+            if press is None or not (self._lattice_active
+                                     or self.grid_active):
+                return
+            # R62: the motion event carries the button state — with the
+            # button UP the press is STALE (a lost release): drop it
+            # instead of panning without a button (the _lattice_wheel
+            # state-probe pattern; assume held when unavailable — the
+            # headless tests pass controller=None).
+            try:
+                state = controller.get_current_event_state()
+            except Exception:
+                state = None
+            if (state is not None and not int(state)
+                    & int(Gdk.ModifierType.BUTTON1_MASK)):
+                self._drag_press = None
+                self._drag_cursor_set(None)   # the stale press is gone
+                return
+            x0, y0, lx, ly, dragged = press
+            if not dragged:
+                if max(abs(x - x0), abs(y - y0)) < GRID_DRAG_THRESHOLD_PX:
+                    return
+                dragged = True
+                self._drag_defuse_leave()      # a drag is not a click
+                self._drag_cursor_set("grabbing")
+            self._drag_press = (x0, y0, x, y, dragged)
+            dx, dy = int(x - lx), int(y - ly)
+            if not dx and not dy:
+                return
+            if self._lattice_active:
+                ox, oy = self._lattice_off
+                self._lattice_off = (ox - dx, oy - dy)
+                self._lattice_refresh()        # clamps to the band
+            else:
+                self._grid_offset -= dy
+                self._grid_refresh(animate=False)   # clamps to the band
 
         def _grid_zoom_prepare(self):
             """The rev-1.13 zoom-anchor addendum (§5.14/R43): capture the
@@ -7024,7 +7213,7 @@ def _gui_classes():
                     return True
                 if keyval in (Gdk.KEY_b, Gdk.KEY_B):
                     self._lattice_cycle_step(
-                        1 if keyval == Gdk.KEY_b else -1)
+                        -1 if keyval == Gdk.KEY_b else 1)
                     return True
                 if keyval in (Gdk.KEY_n, Gdk.KEY_N):
                     # R55: n re-arms the selected cell, Shift+N every
@@ -7046,6 +7235,14 @@ def _gui_classes():
                         self._show_feedback(CYCLE_PAUSE_TEXT)
                     elif not self._lattice_slideshow:
                         self._lattice_slideshow = True
+                        # R61/D45: `c` is an arm anchor for EVERY cell —
+                        # touch them all so the first change lands
+                        # 10–15 s out from NOW (a stale touch anchor
+                        # would fire overdue cells immediately).
+                        if self._mstate.matrix is not None:
+                            now = time.monotonic()
+                            for cell in self._mstate.matrix[2]:
+                                self._lattice_touch[cell] = now
                         self._show_feedback(CYCLE_ON_TEXT)
                     return True
                 if keyval in (Gdk.KEY_p, Gdk.KEY_P):
@@ -7188,7 +7385,7 @@ def _gui_classes():
                 return True
             if keyval in (Gdk.KEY_b, Gdk.KEY_B):
                 self._cycle_stop()
-                self._matrix_move("batch", 1 if keyval == Gdk.KEY_b else -1)
+                self._matrix_move("batch", -1 if keyval == Gdk.KEY_b else 1)
                 return True
             if is_home_chord:
                 # R59 (rev 1.15): identical to Home/End in the
@@ -8157,7 +8354,19 @@ def _gui_classes():
             carries (gesture, n_presses, x, y) — the same shape as
             'pressed' (§13.2: count every signal's arguments). Rev 1.15:
             the grid view's deferred click-leave rides the same
-            mechanism."""
+            mechanism. Rev 1.16.1 (R62): a release after a DRAG opens
+            NOTHING — a drag is navigation, not a click; its leave was
+            already defused at the drag's start. The press state always
+            clears (every release ends the gesture)."""
+            press, self._drag_press = self._drag_press, None
+            if press is not None and press[4]:
+                self._drag_cursor_set(None)   # the default back — no idle
+                                              # hand (the owner's find)
+                return
+            self._drag_cursor_set(None)       # R62: EVERY non-drag release
+            # returns the default — a press on an EMPTY cell never arms
+            # the deferred leave (nothing to open), so without this the
+            # hand would stick after the release (the owner's find).
             if self._lattice_leave_pending:
                 self._lattice_leave_pending = False
                 if self._lattice_leave_fallback_id is not None:
@@ -8194,25 +8403,50 @@ def _gui_classes():
                 # R53/R55 (rev 1.15): a press in the grid view selects
                 # and opens the cell (the leave deferred to the release
                 # — the rev-1.13 mechanism); a fast second press whose
-                # predecessor's leave is still pending is ABSORBED (the
+                # predecessor's leave is IN FLIGHT is ABSORBED (the
                 # detector reset — no accidental full-screen toggle).
+                # R62: a press with the leave merely PENDING (no leave
+                # in flight) means the previous release was LOST (a
+                # normal release always clears the pending before
+                # arming the leave) — the stale-pending SELF-HEAL: drop
+                # the stale state and treat this press as a fresh
+                # click.
                 if (self._lattice_leave_pending
+                        and self._lattice_leave_id is None):
+                    self._lattice_leave_pending = False
+                    if self._lattice_leave_fallback_id is not None:
+                        GLib.source_remove(self._lattice_leave_fallback_id)
+                        self._lattice_leave_fallback_id = None
+                    self._drag_press = None
+                elif (self._lattice_leave_pending
                         or self._lattice_leave_id is not None):
                     self._last_canvas_click_s = -1.0
                     return
                 self._lattice_click(x, y)
+                # R62 (rev 1.16.1): the press may become a drag — record
+                # it (the release decides click vs drag) and show the
+                # grab affordance.
+                self._drag_press = (x, y, x, y, False)
+                self._drag_cursor_set("grab")
                 self._last_canvas_click_s = -1.0  # absorb the double-click
                 return
             if self.grid_active:
-                if self._grid_leave_pending or self._grid_leave_id is not None:
-                    # A click whose leave is still pending (a fast second
-                    # press of a double-click): absorbed — the detector
-                    # is reset and nothing is dispatched (the §4.5
-                    # double-click rule; the first press already chose
-                    # the tile).
+                # The thumbnail's mirror of the lattice branch (R39/
+                # rev 1.13; the R62 self-heal for a stale pending from a
+                # lost release):
+                if self._grid_leave_pending and self._grid_leave_id is None:
+                    self._grid_leave_pending = False
+                    if self._grid_leave_fallback_id is not None:
+                        GLib.source_remove(self._grid_leave_fallback_id)
+                        self._grid_leave_fallback_id = None
+                    self._drag_press = None
+                elif (self._grid_leave_pending
+                        or self._grid_leave_id is not None):
                     self._last_canvas_click_s = -1.0
                     return
                 self._grid_click(x, y)
+                self._drag_press = (x, y, x, y, False)   # R62: a drag may begin
+                self._drag_cursor_set("grab")
                 self._last_canvas_click_s = -1.0  # absorb the double-click
                 return
             now = time.monotonic()
