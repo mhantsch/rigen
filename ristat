@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+"""ristat — generation-time statistics from rigen's output images.
+
+Reconstructs per-request image-generation durations from a directory (or
+several) of images produced by `rigen`, and aggregates them per model and
+image size. Stdlib only, Python 3.10+.
+
+Method
+------
+rigen embeds the generation parameters in every image (PNG tEXt/iTXt "parameters"
+/ "dgl" chunks — written by stable-diffusion.cpp; JPEG/WebP EXIF UserComment),
+so **model, pixel size and steps are readable from the image content alone**.
+
+Per-image generation *time* is NOT embedded in the images. It is reconstructed
+from the filesystem: rigen writes images strictly sequentially (model-major,
+one backend request per `--count` batch, files of one batch written back to
+back ~1 ms apart). The mtime of an image is therefore the completion time of
+its request, and
+
+    duration(request i) = mtime(request i) - mtime(request i-1)
+
+within a run. Requests are recovered by clustering mtimes (gap <= --cluster-secs
+→ same request). The estimate is exact to well under a second for back-to-back
+runs (the per-request overhead is the few ms of base64 decode + file write).
+
+Known blind spots (handled, not hidden):
+  - The FIRST request of each model includes the model switch/load time.
+    It is excluded from the steady-state statistics; the approximate load
+    overhead (first delta − median steady delta of the same run) is reported
+    when the model has >= 1 steady sample in that run. A first request that
+    is NOT slower than the model's steady requests means no measurable
+    overhead (warm page cache) — reported as ~0. The request right after
+    the first can still carry warm-up cost for some models; the median
+    absorbs it, the min..max spread shows it.
+  - Only a run's very first request lacks a predecessor; with rigen's
+    timestamped filenames (UTC run start in the name) even that one gets a
+    duration (boot + load + first generation). Without a timestamp in the
+    filename it is unmeasurable.
+  - Durations assume the run was uninterrupted (a user pause would show up
+    as an inflated first-delta of the following model — same blind spot).
+  - per-image time = request duration / images-in-request assumes the
+    backend scales linearly with the batch size (measured: it does, ~2x
+    for n=2).
+
+Usage
+-----
+    ristat [DIR ...] [--cluster-secs S] [--run-gap SECS] [-r]
+             [--csv FILE] [--json FILE] [-v]
+
+Exit codes: 0 ok, 2 usage error, 3 no images found.
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import csv
+import json
+import os
+import re
+import struct
+import sys
+import zlib
+from datetime import datetime
+from pathlib import Path
+from statistics import median
+
+PROG = "ristat"
+VERSION = "0.1.0"
+
+IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+
+# --- filename parsing ------------------------------------------------------
+
+# timestamped fmt: {timestamp}-{prompt_idx}-{model_idx}-{batch_idx}-{model}.{ext}
+RE_TS_FMT = re.compile(
+    r"^(?P<ts>\d{14})-(?P<p>\d+)-(?P<m>\d+)-(?P<b>\d+)-(?P<model>.+)\.(?P<ext>[A-Za-z0-9]+)$")
+# default fmt: {model}_{prompt}_{batch_idx}.{ext}
+RE_DEF_FMT = re.compile(
+    r"^(?P<model>.+)_(?P<p>\d+)_(?P<b>\d+)\.(?P<ext>[A-Za-z0-9]+)$")
+
+
+def parse_filename(path: Path) -> dict:
+    """Run timestamp (UTC, or None), model display name (or None), indices."""
+    name = path.name
+    m = RE_TS_FMT.match(name)
+    if m:
+        try:
+            dt = datetime.strptime(m.group("ts"), "%Y%m%d%H%M%S")
+            run_start = calendar.timegm(dt.timetuple())  # UTC → epoch
+        except ValueError:
+            run_start = None
+        return {"run_ts": m.group("ts"), "run_start": run_start,
+                "model": m.group("model"), "p": int(m.group("p")),
+                "m_idx": int(m.group("m")), "b": int(m.group("b"))}
+    m = RE_DEF_FMT.match(name)
+    if m:
+        return {"run_ts": None, "run_start": None, "model": m.group("model"),
+                "p": int(m.group("p")), "m_idx": None, "b": int(m.group("b"))}
+    return {"run_ts": None, "run_start": None, "model": None,
+            "p": None, "m_idx": None, "b": None}
+
+
+# --- image metadata --------------------------------------------------------
+
+def _png_text_chunks(raw: bytes) -> dict:
+    """tEXt/iTXt/zTXt keyword → text (uncompressed, best-effort)."""
+    out: dict = {}
+    pos = 8
+    try:
+        while pos + 8 <= len(raw):
+            (ln,), typ = struct.unpack_from(">I", raw, pos), raw[pos + 4:pos + 8]
+            body = raw[pos + 8:pos + 8 + ln]
+            pos += 12 + ln
+            if typ == b"tEXt":
+                k, _, v = body.partition(b"\x00")
+                out[k.decode("latin-1", "replace")] = v.decode("latin-1", "replace")
+            elif typ == b"zTXt":
+                k, _, v = body.partition(b"\x00")
+                out[k.decode("latin-1", "replace")] = zlib.decompress(v[1:]).decode(
+                    "latin-1", "replace")
+            elif typ == b"iTXt":
+                k, rest = body.split(b"\x00", 1)
+                comp = rest[0]
+                rest = rest[2:]
+                _lang, rest = rest.split(b"\x00", 1)
+                _kw, val = rest.split(b"\x00", 1)
+                if comp == 1:
+                    val = zlib.decompress(val)
+                out[k.decode("latin-1", "replace")] = val.decode("utf-8", "replace")
+            elif typ == b"IEND":
+                break
+    except (struct.error, zlib.error, ValueError, IndexError):
+        pass  # truncated / corrupt — keep what we collected
+    return out
+
+
+def _png_size(raw: bytes):
+    if len(raw) >= 24 and raw[:8] == b"\x89PNG\r\n\x1a\n":
+        w, h = struct.unpack(">II", raw[16:24])
+        return w, h
+    return None
+
+
+def _tiff_user_comment(exif: bytes) -> str | None:
+    """UserComment (tag 0x9286) from a TIFF/EXIF blob (JPEG APP1 payload or
+    WebP EXIF chunk), byte order from the TIFF header."""
+    if len(exif) < 8:
+        return None
+    bo = "<" if exif[:2] == b"II" else ">" if exif[:2] == b"MM" else None
+    if bo is None:
+        return None
+    try:
+        off = struct.unpack(bo + "I", exif[4:8])[0]
+
+        def ifd_entries(off: int):
+            n = struct.unpack(bo + "H", exif[off:off + 2])[0]
+            for i in range(n):
+                e = off + 2 + 12 * i
+                if e + 12 > len(exif):
+                    return
+                tag, typ, cnt = struct.unpack(bo + "HHI", exif[e:e + 8])
+                valfield = exif[e + 8:e + 12]
+                nbytes = {"1": 1, "2": 1, "3": 2, "4": 4, "5": 8, "7": 1,
+                          "9": 4, "10": 8}.get(str(typ), 1) * cnt
+                if nbytes <= 4:
+                    data = valfield[:nbytes]
+                else:
+                    vo = struct.unpack(bo + "I", valfield)[0]
+                    data = exif[vo:vo + nbytes]
+                yield tag, typ, cnt, data
+
+        for tag, typ, cnt, data in ifd_entries(off):     # IFD0
+            if tag == 0x8769:                             # ExifIFD pointer
+                for t2, _ty2, _c2, d2 in ifd_entries(
+                        struct.unpack(bo + "I", d2)[0]):
+                    if t2 == 0x9286:                      # UserComment
+                        text = d2[8:] if len(d2) > 8 else b""
+                        return text.rstrip(b"\x00").decode("utf-8", "replace")
+    except (struct.error, IndexError):
+        return None
+    return None
+
+
+def _jpeg_meta(raw: bytes):
+    """(w, h, user_comment) — walks APP1 EXIF and the SOF marker."""
+    w = h = None
+    comment = None
+    pos = 2
+    try:
+        while pos + 4 <= len(raw):
+            if raw[pos] != 0xFF:
+                break
+            marker = raw[pos + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                pos += 2
+                continue
+            (seglen,) = struct.unpack(">H", raw[pos + 2:pos + 4])
+            seg = raw[pos + 4:pos + 2 + seglen]
+            if marker == 0xE1 and seg[:6] == b"Exif\x00\x00":
+                comment = _tiff_user_comment(seg[6:])
+            elif 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
+                h, w = struct.unpack(">HH", seg[1:5])
+                break
+            pos += 2 + seglen
+    except struct.error:
+        pass
+    return w, h, comment
+
+
+def _webp_meta(raw: bytes):
+    """(w, h, user_comment) from RIFF/WEBP (VP8X/VP8/VP8L + EXIF chunk)."""
+    if raw[:4] != b"RIFF" or raw[8:12] != b"WEBP":
+        return None, None, None
+    w = h = None
+    comment = None
+    pos = 12
+    while pos + 8 <= len(raw):
+        fourcc = raw[pos:pos + 4]
+        (ln,) = struct.unpack("<I", raw[pos + 4:pos + 8])
+        body = raw[pos + 8:pos + 8 + ln + (ln & 1)]
+        if fourcc == b"EXIF":
+            comment = _tiff_user_comment(body[6:] if body[:6] == b"Exif\x00\x00"
+                                         else body)
+        elif fourcc == b"VP8X":
+            w, h = (struct.unpack("<I", b"\x00" + body[4:7])[0] + 1,
+                    struct.unpack("<I", b"\x00" + body[7:10])[0] + 1)
+        elif fourcc == b"VP8 " and len(body) >= 10:
+            w, h = (struct.unpack("<H", body[6:8])[0] & 0x3FFF,
+                    struct.unpack("<H", body[8:10])[0] & 0x3FFF)
+        elif fourcc == b"VP8L" and len(body) >= 5:
+            bits = struct.unpack("<I", body[1:5])[0]
+            w, h = ((bits & 0x3FFF) + 1, ((bits >> 14) & 0x3FFF) + 1)
+        pos += 8 + ln + (ln & 1)
+    return w, h, comment
+
+
+def parse_parameters(text: str | None) -> dict:
+    """The A1111-style parameters string → {steps, sampler, model, size, seed}."""
+    if not text:
+        return {}
+    out = {}
+    for key, pat in (("steps", r"Steps: (\d+)"),
+                     ("size", r"Size: (\d+)x(\d+)"),
+                     ("model", r"Model: ([^,\n]+)"),
+                     ("seed", r"Seed: (\d+)"),
+                     ("sampler", r"Sampler: ([^,\n]+)")):
+        m = re.search(pat, text)
+        if m:
+            out[key] = m.group(1) if key != "size" else tuple(map(int, m.groups()))
+    return out
+
+
+def image_meta(path: Path) -> dict:
+    """Pixel size + embedded generation parameters (best effort per format)."""
+    raw = path.read_bytes()
+    size = None
+    params_text = None
+    if path.suffix.lower() == ".png":
+        size = _png_size(raw)
+        chunks = _png_text_chunks(raw)
+        params_text = chunks.get("parameters")
+        if params_text is None and "dgl" in chunks:      # var block fallback
+            m = re.search(r"var \{(.*?)\}", chunks["dgl"], re.S)
+            if m:
+                dgl = {}
+                for line in m.group(1).splitlines():
+                    kv = re.match(r"\s*(\w+)\s*=\s*(.+?)\s*$", line)
+                    if kv:
+                        dgl[kv.group(1)] = kv.group(2).strip('"')
+                if dgl:
+                    params_text = (
+                        f"Steps: {dgl.get('steps', '?')}, "
+                        f"Size: {dgl.get('width', '?')}x{dgl.get('height', '?')}, "
+                        f"Model: {dgl.get('model_path', '?')}, Seed: {dgl.get('seed', '?')}")
+    elif path.suffix.lower() in (".jpg", ".jpeg"):
+        size, _, params_text = _jpeg_meta(raw)
+    elif path.suffix.lower() == ".webp":
+        size, _, params_text = _webp_meta(raw)
+    meta = {"w": size[0] if size else None, "h": size[1] if size else None,
+            "params": params_text}
+    meta.update(parse_parameters(params_text))
+    return meta
+
+
+# --- model of the data -----------------------------------------------------
+
+def load_images(dirs: list, recursive: bool) -> list:
+    recs = []
+    skipped = 0
+    for d in dirs:
+        base = Path(d)
+        it = base.rglob("*") if recursive else base.iterdir()
+        for p in sorted(it):
+            if not p.is_file() or p.suffix.lower() not in IMAGE_EXTS:
+                continue
+            try:
+                meta = image_meta(p)
+            except OSError as e:
+                print(f"{PROG}: warning: cannot read {p}: {e}", file=sys.stderr)
+                continue
+            st = p.stat()
+            rec = parse_filename(p)
+            # Not recognizable as rigen output (no rigen filename pattern, no
+            # embedded parameters) — e.g. unrelated photos: excluded, they
+            # would only pollute the mtime chain.
+            if rec["model"] is None and not meta.get("params"):
+                skipped += 1
+                continue
+            rec.update(path=str(p), mtime=st.st_mtime,
+                       w=meta.get("w"), h=meta.get("h"),
+                       steps=int(meta["steps"]) if "steps" in meta else None,
+                       ckpt=meta.get("model"), size_meta=meta.get("size"))
+            recs.append(rec)
+    if skipped:
+        print(f"{PROG}: note: {skipped} image file(s) without rigen filename "
+              f"pattern or embedded parameters skipped", file=sys.stderr)
+    recs.sort(key=lambda r: (r["mtime"], r["path"]))
+    return recs
+
+
+def group_runs(recs: list, run_gap: float) -> list:
+    """Consecutive records → runs. A new run starts when the embedded
+    run-start timestamp changes, or when the mtime gap exceeds --run-gap."""
+    runs, cur, cur_ts, last_t = [], [], None, None
+    for r in recs:
+        ts = r["run_ts"]
+        new = (cur and ts is not None and cur_ts is not None and ts != cur_ts) or \
+              (cur and last_t is not None and r["mtime"] - last_t > run_gap) or \
+              (cur and ts is not None and cur_ts is None and
+               r["mtime"] - last_t > run_gap)
+        if new:
+            runs.append(cur)
+            cur, cur_ts = [], None
+        cur.append(r)
+        if ts is not None:
+            cur_ts = ts
+        last_t = r["mtime"]
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def cluster_requests(run: list, cluster_secs: float) -> list:
+    """A run's records → requests (one backend call each): consecutive images
+   whose mtimes lie within --cluster-secs of the previous file belong to the
+   same request (a batch's files are written back to back)."""
+    reqs = []
+    for r in run:
+        if reqs and r["mtime"] - reqs[-1]["mtime"] <= cluster_secs:
+            reqs[-1]["images"].append(r)
+            reqs[-1]["mtime"] = max(reqs[-1]["mtime"], r["mtime"])
+        else:
+            reqs.append({"mtime": r["mtime"], "images": [r]})
+    for q in reqs:
+        imgs = q["images"]
+        named = {i["model"] for i in imgs if i["model"]}
+        q["model"] = imgs[0]["model"] or (named.pop() if len(named) == 1 else "?")
+        sizes = {(i["w"], i["h"]) for i in imgs}
+        q["size"] = sizes.pop() if len(sizes) == 1 else None
+        steps = {i["steps"] for i in imgs if i["steps"] is not None}
+        q["steps"] = steps.pop() if len(steps) == 1 else None
+    return reqs
+
+
+# --- analysis --------------------------------------------------------------
+
+def analyse(runs: list) -> tuple[list, list]:
+    """Per-request records (with duration + classification) and the per-run
+    model blocks (for load-overhead estimates)."""
+    out = []
+    for run in runs:
+        reqs = cluster_requests(run, CLUSTER_SECS)
+        prev = None
+        # mtime sanity: a first-request duration that is negative (files older
+        # than the run's own start timestamp) or absurd (> 24 h) means the
+        # mtimes don't belong to this run — typically files copied WITHOUT
+        # preserving mtimes (cp without -a/-p, some archive extractors).
+        t0 = run[0]["run_start"]
+        if t0 is not None and reqs:
+            lead = reqs[0]["mtime"] - t0
+            if lead < 0 or lead > 86400:
+                print(f"{PROG}: warning: run {run[0]['run_ts']}: mtimes are "
+                      f"inconsistent with the run-start timestamp in the "
+                      f"filenames — files were probably copied without "
+                      f"preserving mtimes; timing data is unreliable",
+                      file=sys.stderr)
+        for i, q in enumerate(reqs):
+            dur = None
+            kind = "unknown"
+            if i == 0:
+                t0 = run[0]["run_start"]
+                if t0 is not None:
+                    dur = q["mtime"] - t0
+                    kind = "first"
+            else:
+                dur = q["mtime"] - prev["mtime"]
+                kind = "first" if q["model"] != prev["model"] else "steady"
+            n = len(q["images"])
+            out.append({"run": run[0]["run_ts"] or "?", "req": i, "kind": kind,
+                        "model": q["model"], "size": q["size"], "steps": q["steps"],
+                        "n": n, "mtime": q["mtime"], "dur": dur,
+                        "per_img": dur / n if dur is not None else None,
+                        "per_img_step": dur / (n * q["steps"])
+                        if dur is not None and q["steps"] else None,
+                        "first_file": q["images"][0]["path"],
+                        "ckpt": q["images"][0].get("ckpt")})
+            prev = q
+    return out
+
+
+def aggregate(rows: list) -> list:
+    """Per (model, size, images/request): steady-state statistics plus a
+    load-overhead estimate. Requests of different batch sizes are kept apart
+    (n=1 and n=2 requests of one model are different workloads); the load
+    estimate compares each model's first request of a RUN against the steady
+    requests of the same model in that same run."""
+    groups: dict = {}
+    for r in rows:
+        groups.setdefault((r["model"], r["size"], r["n"]), []).append(r)
+    aggs = []
+    for (model, size, n_req), rs in sorted(groups.items(), key=lambda kv: (
+            kv[0][0].lower(), kv[0][1] or (0, 0), kv[0][2])):
+        steady = [r for r in rs if r["kind"] == "steady" and r["dur"] is not None]
+        firsts = [r for r in rs if r["kind"] == "first" and r["dur"] is not None]
+        unknown = [r for r in rs if r["dur"] is None]
+        durs = [r["dur"] for r in steady]
+        per_img = [r["per_img"] for r in steady]
+        per_step = [r["per_img_step"] for r in steady if r["per_img_step"]]
+        steps = {r["steps"] for r in rs if r["steps"]}
+        # Load overhead per run: the model's first request of that run vs the
+        # median of the same run's steady requests (a cross-run median would
+        # mix different batch sizes / machine states). Negative estimates
+        # (first request no slower than steady) mean no measurable overhead.
+        by_run: dict = {}
+        for r in rs:
+            by_run.setdefault(r["run"], []).append(r)
+        ests = []
+        for run_rows in by_run.values():
+            sd = [r["dur"] for r in run_rows
+                  if r["kind"] == "steady" and r["dur"] is not None]
+            fd = [r["dur"] for r in run_rows
+                  if r["kind"] == "first" and r["dur"] is not None]
+            if sd and fd:
+                est = fd[0] - median(sd)
+                ests.append(max(est, 0.0))
+        load_est = median(ests) if ests else None
+        aggs.append({
+            "model": model, "size": size, "ckpt": next(
+                (r["ckpt"] for r in rs if r.get("ckpt")), None),
+            "steps": steps.pop() if len(steps) == 1 else None,
+            "images": sum(r["n"] for r in rs),
+            "requests": len(rs),
+            "steady_requests": len(steady),
+            "unknown_requests": len(unknown),
+            "first_requests": len(firsts),
+            "img_per_req": n_req,
+            "dur_median": median(durs) if durs else None,
+            "dur_mean": (sum(durs) / len(durs)) if durs else None,
+            "dur_min": min(durs) if durs else None,
+            "dur_max": max(durs) if durs else None,
+            "per_img_median": median(per_img) if per_img else None,
+            "per_img_step_median": median(per_step) if per_step else None,
+            "load_est": load_est,
+        })
+    return aggs
+
+
+# --- output ----------------------------------------------------------------
+
+def fmt_s(x, nd=1):
+    return f"{x:.{nd}f}" if x is not None else "—"
+
+
+def hms(x):
+    if x is None:
+        return "—"
+    x = int(round(x))
+    return f"{x//3600}:{x%3600//60:02d}:{x%60:02d}" if x >= 3600 else \
+        f"{x//60}:{x%60:02d}"
+
+
+def print_report(aggs: list, rows: list, verbose: bool):
+    hdr = (f"{'model':<36} {'size':<10} {'stp':>4} {'img':>5} {'req':>4} "
+           f"{'img/req':>7} {'per-request s (median [min..max])':>34} "
+           f"{'per-img s':>10} {'s/img·step':>11} {'load ~s':>9}")
+    print(hdr)
+    print("-" * len(hdr))
+    for a in aggs:
+        dur = (f"{fmt_s(a['dur_median'])} "
+               f"[{fmt_s(a['dur_min'], 0)}..{fmt_s(a['dur_max'], 0)}]") \
+            if a["dur_median"] is not None else "—"
+        note = ""
+        if a["unknown_requests"]:
+            note += f" +{a['unknown_requests']} unmeasured"
+        print(f"{a['model'][:35]:<36} "
+              f"{(f'{a['size'][0]}x{a['size'][1]}' if a['size'] else '—'):<10} "
+              f"{a['steps'] if a['steps'] else '—':>4} {a['images']:>5} "
+              f"{a['steady_requests']:>4} {a['img_per_req'] or '—':>7} "
+              f"{dur:>34} {fmt_s(a['per_img_median']):>10} "
+              f"{fmt_s(a['per_img_step_median'], 2):>11} "
+              f"{fmt_s(a['load_est'], 0) if a['load_est'] is not None else '—':>9}"
+              f"{note}")
+    print()
+    print("per-request = one rigen batch (--count N → N images, backend request);")
+    print("per-img = per-request / images in the request; load ~ = estimated")
+    print("switch/load overhead of a model's first request (not in per-request;")
+    print("the next request can still carry some warm-up — see the min..max spread).")
+
+    if verbose:
+        print("\n=== per-request detail (chronological) ===")
+        for r in rows:
+            d = hms(r["dur"]) if r["dur"] is not None else "unknown"
+            sz = f"{r['size'][0]}x{r['size'][1]}" if r["size"] else "?"
+            extra = f", steps {r['steps']}" if r["steps"] else ""
+            print(f"  {r['run']} #{r['req']:>2} {r['kind']:<7} {r['model'][:32]:<33} "
+                  f"{sz:<10} x{r['n']}{extra:<12} {d:>9}  "
+                  f"{Path(r['first_file']).name}")
+
+
+def write_csv(path: str, aggs: list, rows: list):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["level", "run", "model", "size", "checkpoint", "steps",
+                    "images", "requests", "steady_requests", "unknown_requests",
+                    "img_per_req", "dur_median_s", "dur_mean_s", "dur_min_s",
+                    "dur_max_s", "per_img_median_s", "s_per_img_step",
+                    "load_overhead_s"])
+        for a in aggs:
+            w.writerow(["aggregate", "", a["model"],
+                        f"{a['size'][0]}x{a['size'][1]}" if a["size"] else "",
+                        a["ckpt"] or "", a["steps"] or "", a["images"],
+                        a["requests"], a["steady_requests"], a["unknown_requests"],
+                        a["img_per_req"] or "", fmt_s(a["dur_median"]),
+                        fmt_s(a["dur_mean"]), fmt_s(a["dur_min"]),
+                        fmt_s(a["dur_max"]), fmt_s(a["per_img_median"]),
+                        fmt_s(a["per_img_step_median"], 2),
+                        fmt_s(a["load_est"])])
+        for r in rows:
+            w.writerow(["request", r["run"], r["model"],
+                        f"{r['size'][0]}x{r['size'][1]}" if r["size"] else "",
+                        r.get("ckpt") or "", r["steps"] or "", r["n"], 1,
+                        1 if r["kind"] == "steady" else 0,
+                        1 if r["dur"] is None else 0, r["n"],
+                        fmt_s(r["dur"]), fmt_s(r["dur"]), fmt_s(r["dur"]),
+                        fmt_s(r["dur"]), fmt_s(r["per_img"]),
+                        fmt_s(r["per_img_step"], 2), ""])
+
+
+def write_json(path: str, aggs: list, rows: list):
+    def clean(o):
+        return {k: (list(v) if isinstance(v, tuple) else v)
+                for k, v in o.items()}
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"aggregate": [clean(a) for a in aggs],
+                   "requests": [clean(r) for r in rows]}, fh, indent=1,
+                  ensure_ascii=False)
+
+
+# --- main ------------------------------------------------------------------
+
+CLUSTER_SECS = 2.0
+RUN_GAP = 3600.0
+
+
+def main(argv=None) -> int:
+    global CLUSTER_SECS
+    p = argparse.ArgumentParser(
+        prog=PROG, description="Generation-time statistics from rigen images.")
+    p.add_argument("dirs", nargs="*", default=["."],
+                   help="directories with rigen output images (default: .)")
+    p.add_argument("-r", "--recursive", action="store_true",
+                   help="descend into subdirectories")
+    p.add_argument("--cluster-secs", type=float, default=CLUSTER_SECS,
+                   metavar="S",
+                   help="max mtime gap inside one request/batch (default 2)")
+    p.add_argument("--run-gap", type=float, default=RUN_GAP, metavar="SECS",
+                   help="mtime gap that starts a new run when the filename "
+                        "carries no run timestamp (default 3600)")
+    p.add_argument("--csv", metavar="FILE", help="also write a CSV report")
+    p.add_argument("--json", dest="json_path", metavar="FILE",
+                   help="also write a JSON report")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="list every request with its duration")
+    p.add_argument("--version", action="version",
+                   version=f"{PROG} {VERSION}")
+    args = p.parse_args(argv)
+    CLUSTER_SECS = args.cluster_secs
+
+    dirs = [d for d in args.dirs]
+    for d in dirs:
+        if not Path(d).is_dir():
+            print(f"{PROG}: not a directory: {d}", file=sys.stderr)
+            return 2
+    recs = load_images(dirs, args.recursive)
+    if not recs:
+        print(f"{PROG}: no images found in {', '.join(dirs)}", file=sys.stderr)
+        return 3
+    runs = group_runs(recs, args.run_gap)
+    rows = analyse(runs)
+    aggs = aggregate(rows)
+    print_report(aggs, rows, args.verbose)
+    if args.csv:
+        write_csv(args.csv, aggs, rows)
+        print(f"\nCSV written to {args.csv}")
+    if args.json_path:
+        write_json(args.json_path, aggs, rows)
+        print(f"JSON written to {args.json_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
