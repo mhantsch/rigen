@@ -79,7 +79,7 @@ import time
 import urllib.parse
 import zlib
 
-VERSION = "1.16.1"
+VERSION = "1.17.0"
 
 _GTK_LIB = None  # R34: ctypes handle to libgtk-4 (see _gtk_lib)
 
@@ -318,6 +318,13 @@ _GRID_FAILED = "failed"
 _WORKER_WAKE = object()
 FEEDBACK_MS = 1000     # R30: keypress-overlay lifetime, ms
 FEEDBACK_BOTTOM_FRAC = 0.10  # R30: overlay bottom edge, fraction of canvas height
+GRID_TOAST_MS = 3000   # R66: the wayfinding toast's lifetime, ms
+GRID_TOAST_TOP_FRAC = 0.10  # R66: the toast's top edge, fraction of canvas height
+GRID_TOAST_BAND_PX = 56  # R66: the toast's estimated band height (2.5 em
+                         # text + the 10px padding — the avoidance test)
+GRID_TOAST_GAP_PX = 25  # R66: the offset below the selected cell when
+                        # the toast dodges it (the owner: "make 25px
+                        # instead of 10px")
 INFO_BOTTOM_FRAC = 0.22    # R33: info overlay bottom edge, fraction of canvas height
 INFO_WRAP_FRAC = 0.80      # R33: info overlay wrap width, fraction of the rendered image width (capped at canvas)
 INFO_FLOOR_FRAC = 0.50     # R33 (1.8.2): info overlay wrap floor, fraction of canvas width
@@ -403,6 +410,9 @@ LATTICE_HELP_TEXT = (
     "  p                pause the grid slideshow\n"
     "  n                this cell follows the newest image\n"
     "  Shift+N          every cell follows the newest image\n"
+    "  d / Shift+D      arrange by images / models / prompts\n"
+    "  Ctrl+S           sync cells (hold)\n"
+    "  s / S            sync cells to older / newer\n"
     "  x                transpose rows and columns\n"
     "  i                show this cell's prompt and model\n"
     "  Enter / g        display the shown image\n"
@@ -970,6 +980,17 @@ def matrix_build(versions, cache):
     return (prompts, models, cells)
 
 
+def matrix_coord_line(matrix, cell, index):
+    """R66 (rev 1.17): the single-image view's navigation toast line —
+    'prompt i/P · model j/M · image k/n' (the FIXED default order: the
+    single view has no arrangement). Pure."""
+    prompts, models, cells = matrix
+    lst = cells.get(cell) or []
+    return (f"prompt {prompts.index(cell[0]) + 1}/{len(prompts)}"
+            f" · model {models.index(cell[1]) + 1}/{len(models)}"
+            f" · image {index + 1}/{len(lst)}")
+
+
 def matrix_step(matrix, cell, axis, step, index):
     """R47 (§5.16): the matrix move. axis "model"/"prompt": walk the
     axis in the direction from the current position, SKIP the holes,
@@ -1023,6 +1044,9 @@ class MatrixState:
         self.queue = None    # (axis, step) — the R50 queued jump
         self._keys = []      # the ordered candidate versions (build order)
         self._built_for = None  # the frozenset the matrix was built from
+        self._sticky = None  # R54 (rev 1.17): the extend-only axis
+                             # memory (prompts, models) — coordinates
+                             # survive deletion until the prune
 
     def feed(self, versions):
         """A rescan's settled main candidates (§6.2): prune the vanished
@@ -1042,7 +1066,7 @@ class MatrixState:
             self.ready = False
             return False
         if not self.ready or self._built_for != keyset:
-            self.matrix = matrix_build(keys, self.cache)
+            self._rebuild(keys)
             self._built_for = keyset
             self.ready = True
         return self.ready
@@ -1065,10 +1089,37 @@ class MatrixState:
             self.pending.remove(version)   # idempotent for direct callers
         if self.pending:
             return False
-        self.matrix = matrix_build(self._keys, self.cache)
+        self._rebuild(self._keys)
         self._built_for = frozenset(self._keys)
         self.ready = True
         return True
+
+    def _rebuild(self, keys):
+        """matrix_build + the R54 sticky-axis merge (rev 1.17): the two
+        axes are EXTEND-ONLY across rebuilds — a coordinate whose
+        images are all deleted keeps its axis position (its cells are
+        simply absent = empty slots), newly appeared values append at
+        their first appearance, and a deleted-then-regenerated
+        coordinate REFILLS its old position. Nothing in the lattice
+        ever shifts within a grid session; `prune_axes` forgets the
+        memory (the grid (re-)entry)."""
+        matrix = matrix_build(keys, self.cache)
+        if self._sticky is not None:
+            sp, sm = self._sticky
+            prompts = list(sp) + [p for p in matrix[0] if p not in sp]
+            models = list(sm) + [m for m in matrix[1] if m not in sm]
+            matrix = (prompts, models, matrix[2])
+        self._sticky = (list(matrix[0]), list(matrix[1]))
+        self.matrix = matrix
+
+    def prune_axes(self):
+        """R54 (rev 1.17): forget the sticky axis coordinates — the
+        axes recompute from the surviving members at once (zero I/O:
+        every version is cached). Called at the grid (re-)entry — the
+        emptied coordinates live exactly one grid session."""
+        self._sticky = None
+        if self.ready:
+            self._rebuild(self._keys)
 
     def progress(self):
         """R49: (extracted, total) for the indexing line — new arrivals
@@ -1081,21 +1132,70 @@ class MatrixState:
         self.queue = None
 
 
-# -- Grid view: the lattice (R52–R59, rev 1.15) -----------------------------
+# -- Grid view: the lattice (R52–R59, rev 1.15; R64/R65, rev 1.17) -----------
 
-def lattice_axes(matrix, transpose=False):
-    """R54 (§5.17): the lattice's visual axes from the matrix —
-    (x_axis, y_axis): rows = prompts and columns = models by default
-    (the spatial match with the single-view chords: Ctrl+Down = next
-    prompt = downward); `x` transposes (the axes exchange)."""
+# R64 (rev 1.17): the stack dimension's rotation order for `d`/`Shift+D`
+# — images (the pre-1.17 default), models, prompts. The cycle WRAPS: a
+# closed 3-cycle of roles has no ends (D46 — the owner's clamp-vs-wrap
+# rationale; every STEPPED axis is bounded like the zoom ladder).
+LATTICE_ARRANGEMENTS = ("image", "model", "prompt")
+
+
+def lattice_stack_len(matrix, arr="image"):
+    """R64/R65 (rev 1.17): the stack dimension's axis length — the
+    hold's coordinate range. arr "image": the greatest within-cell
+    list length (the positional image axis); "model"/"prompt": the
+    respective first-appearance axis's length."""
+    prompts, models, cells = matrix
+    if arr == "model":
+        return len(models)
+    if arr == "prompt":
+        return len(prompts)
+    return max((len(lst) for lst in cells.values()), default=0)
+
+
+def lattice_axes(matrix, transpose=False, arr="image"):
+    """R54 (§5.17); R64 (rev 1.17): the lattice's visual axes from the
+    matrix — (x_axis, y_axis). arr "image" (the default): rows =
+    prompts and columns = models (the spatial match with the
+    single-view chords: Ctrl+Down = next prompt = downward); arr
+    "model": rows = prompts, columns = the within-cell image index
+    (0 .. lattice_stack_len-1); arr "prompt": rows = the image index,
+    columns = models. `x` transposes (the axes exchange)."""
     prompts, models = matrix[0], matrix[1]
-    return (prompts, models) if transpose else (models, prompts)
+    if arr == "model":
+        # the image-index axis extent = the greatest list length (the
+        # "image" stack length — NOT this arrangement's stack axis,
+        # which is the models axis the hold steps along)
+        axes = (range(lattice_stack_len(matrix, "image")), prompts)
+    elif arr == "prompt":
+        axes = (models, range(lattice_stack_len(matrix, "image")))
+    else:
+        axes = (models, prompts)
+    return (axes[1], axes[0]) if transpose else axes
 
 
-def lattice_pos(matrix, transpose, cell):
+def lattice_pos(matrix, transpose, cell, arr="image"):
     """The (col, row) of a cell — None when the cell is not in the
-    matrix (an empty-matrix guard for the callers)."""
+    matrix (an empty-matrix guard for the callers). R64: the cell key
+    is the value pair (y-axis value, x-axis value) of the NON-
+    transposed layout — (prompt, model) / (prompt, k) / (k, model)
+    per arrangement — transpose-invariant."""
     prompts, models = matrix[0], matrix[1]
+    if arr == "model":
+        try:
+            pi = prompts.index(cell[0])
+        except ValueError:
+            return None
+        # non-transposed: x = the image index, y = prompts
+        return (pi, cell[1]) if transpose else (cell[1], pi)
+    if arr == "prompt":
+        try:
+            mi = models.index(cell[1])
+        except ValueError:
+            return None
+        # cell = (k, model); non-transposed: x = models, y = the index
+        return (cell[0], mi) if transpose else (mi, cell[0])
     try:
         pi, mi = prompts.index(cell[0]), models.index(cell[1])
     except ValueError:
@@ -1103,16 +1203,164 @@ def lattice_pos(matrix, transpose, cell):
     return (pi, mi) if transpose else (mi, pi)
 
 
-def lattice_cell_at(matrix, transpose, col, row):
+def lattice_cell_at(matrix, transpose, col, row, arr="image"):
     """The cell at a lattice position — None out of range. The cell is
-    always the (prompt, model) pair: transposed, the column indexes the
-    prompt axis and the row the model axis (the axes exchange)."""
-    x_axis, y_axis = lattice_axes(matrix, transpose)
+    always the value pair (y-axis value, x-axis value) of the NON-
+    transposed layout: (prompt, model) / (prompt, k) / (k, model) per
+    arrangement (R64) — transpose-invariant (the axes exchange)."""
+    x_axis, y_axis = lattice_axes(matrix, transpose, arr)
     if not (0 <= col < len(x_axis) and 0 <= row < len(y_axis)):
         return None
     if transpose:
         return (x_axis[col], y_axis[row])
     return (y_axis[row], x_axis[col])
+
+
+def lattice_members(matrix, cell, arr="image"):
+    """R64 (rev 1.17): the member images of a cell — the list along
+    the stack dimension. arr "image": the (prompt, model) cell's
+    mtime list; arr "model": the k-th image of every model's list for
+    the cell's prompt, in the model axis's first-appearance order;
+    arr "prompt": the k-th image of every prompt's list for the
+    cell's model, in the prompt axis's order. None when cell is None;
+    an empty/falsy list for a coordinate with no image (a hole)."""
+    if cell is None:
+        return None
+    prompts, models, cells = matrix
+    if arr == "model":
+        p, k = cell
+        return [lst[k] for lst in (cells.get((p, m)) for m in models)
+                if lst and k < len(lst)]
+    if arr == "prompt":
+        k, m = cell
+        return [lst[k] for lst in (cells.get((p, m)) for p in prompts)
+                if lst and k < len(lst)]
+    return cells.get(cell)
+
+
+def lattice_stacks(matrix, arr="image"):
+    """R64 (rev 1.17): the arrangement's non-empty stacks —
+    (cell, members) pairs, the members ordered along the stack
+    dimension. The slideshow's sweep and the entry fallback iterate
+    THIS (the raw cells dict only under arr "image")."""
+    prompts, models, cells = matrix
+    if arr == "model":
+        for p in prompts:
+            cols = [cells.get((p, m)) for m in models]
+            top = max((len(c) for c in cols if c), default=0)
+            for k in range(top):
+                members = [c[k] for c in cols if c and len(c) > k]
+                if members:
+                    yield ((p, k), members)
+    elif arr == "prompt":
+        for m in models:
+            rows = [cells.get((p, m)) for p in prompts]
+            top = max((len(c) for c in rows if c), default=0)
+            for k in range(top):
+                members = [c[k] for c in rows if c and len(c) > k]
+                if members:
+                    yield ((k, m), members)
+    else:
+        for cell, lst in cells.items():
+            if lst:
+                yield (cell, lst)
+
+
+def lattice_triple_of(matrix, arr, cell, path):
+    """R64 (rev 1.17): the arrangement-independent identity
+    (prompt, model, k) of the member `path` shown in `cell` — None
+    when the path is not a member of the cell (an empty cell shows
+    nothing). k is the within-(prompt, model)-list mtime index."""
+    prompts, models, cells = matrix
+    if arr == "model":
+        p, k = cell
+        for m in models:
+            lst = cells.get((p, m))
+            if lst and k < len(lst) and lst[k] == path:
+                return (p, m, k)
+        return None
+    if arr == "prompt":
+        k, m = cell
+        for p in prompts:
+            lst = cells.get((p, m))
+            if lst and k < len(lst) and lst[k] == path:
+                return (p, m, k)
+        return None
+    lst = cells.get(cell)
+    if lst and path in lst:
+        return (cell[0], cell[1], lst.index(path))
+    return None
+
+
+def lattice_cell_for_triple(matrix, arr, triple):
+    """R64 (rev 1.17): the arrangement's cell key holding `triple` —
+    the selection-survival mapping's first half."""
+    p, m, k = triple
+    if arr == "model":
+        return (p, k)
+    if arr == "prompt":
+        return (k, m)
+    return (p, m)
+
+
+def lattice_pos_for_triple(matrix, transpose, arr, triple):
+    """R64 (rev 1.17): the (col, row) of the cell holding `triple`
+    under the arrangement — the selection's survival mapping. The cell
+    always exists as a slot: the k came from a real member, and the
+    image-index axis extends to the greatest list length."""
+    return lattice_pos(matrix, transpose, lattice_cell_for_triple(
+        matrix, arr, triple), arr)
+
+
+def lattice_held_member(matrix, arr, cell, held):
+    """R65 (rev 1.17): the image a cell shows under the hold — the
+    member AT the held coordinate along the stack dimension (absolute:
+    arr "image" indexes the cell's own list; "model"/"prompt" index
+    the respective first-appearance axis and read that member's k-th
+    image), or None — an honest hole (the coordinate has no image
+    here)."""
+    if held is None or cell is None:
+        return None
+    prompts, models, cells = matrix
+    if arr == "model":
+        p, k = cell
+        if not 0 <= held < len(models):
+            return None
+        lst = cells.get((p, models[held]))
+        return lst[k] if lst and k < len(lst) else None
+    if arr == "prompt":
+        k, m = cell
+        if not 0 <= held < len(prompts):
+            return None
+        lst = cells.get((prompts[held], m))
+        return lst[k] if lst and k < len(lst) else None
+    lst = cells.get(cell)
+    return lst[held] if lst and held < len(lst) else None
+
+
+def lattice_coord_of(matrix, arr, cell, path):
+    """R65 (rev 1.17): the stack coordinate of the member `path` in
+    `cell` — the hold's engagement anchor. None when the path is not
+    a member of the cell."""
+    if cell is None or path is None:
+        return None
+    prompts, models, cells = matrix
+    if arr == "model":
+        p, k = cell
+        for mi, m in enumerate(models):
+            lst = cells.get((p, m))
+            if lst and k < len(lst) and lst[k] == path:
+                return mi
+        return None
+    if arr == "prompt":
+        k, m = cell
+        for pi, p in enumerate(prompts):
+            lst = cells.get((p, m))
+            if lst and k < len(lst) and lst[k] == path:
+                return pi
+        return None
+    lst = cells.get(cell)
+    return lst.index(path) if lst and path in lst else None
 
 
 def lattice_move(col, row, cols, rows, dcol, drow):
@@ -1884,18 +2132,28 @@ def menu_items_grid(*, fullscreen=False, preview_mode=False,
 
 def menu_items_lattice(*, fullscreen=False, info_visible=False,
                        has_cells=False, sel_has_image=False,
-                       preview_mode=False, pip_visible=False):
+                       preview_mode=False, pip_visible=False,
+                       held=False):
     """R52–R59 (rev 1.15, §5.15): the GRID VIEW's right-click menu as
     pure data — no navigation (the standing rule: no b/B cycling, no
     n/Shift+N), no delete/undo; the transpose joins (the owner's menu
     entry); `show this image` hides on an empty cell (A1); `preview`
     joined with the PiP-consistency fix (the shared session status,
-    rev 1.15)."""
+    rev 1.15). R64/R65 (rev 1.17): the arrangement and the hold join —
+    `sync cells (hold)` hides while held (a no-op then, A1); the step
+    item is split into the two dispatchable directions (a menu item
+    dispatches ONE key)."""
     items = []
     if sel_has_image:
         items.append(("open", "show this image", "Enter"))
     if has_cells:
         items.append(("transpose", "transpose rows and columns", "x"))
+        items.append(("arrange",
+                      "arrange by images / models / prompts", "d"))
+        if not held:
+            items.append(("hold", "sync cells (hold)", "Ctrl+S"))
+        items.append(("holdolder", "sync cells to older", "s"))
+        items.append(("holdnewer", "sync cells to newer", "S"))
     items.append(("cellinfo",
                   "hide cell information" if info_visible
                   else "show cell information", "i"))
@@ -2985,12 +3243,24 @@ def _gui_classes():
             # Grid view (R52–R59, rev 1.15): the lattice state — the
             # shown-image map (cell -> pinned path; ABSENT = follow
             # newest), the transpose flag, the two-axis pixel offset,
-            # and the selection (col, row). The tile size, the session
+            # and the selection (col, row). R64 (rev 1.17): the
+            # arrangement — which coordinate is the stack dimension
+            # ("image" | "model" | "prompt"); session-persistent like
+            # the transpose. R65: the hold — the held AXIS INDEX along
+            # the stack dimension (None = not held; transient, reset
+            # per entry/switch). The tile size, the session
             # tile cache, the decode generation family and the canvas
             # poll are SHARED with the thumbnail view (mutually
             # exclusive display faces).
             self._lattice_active = False
             self._lattice_transposed = False
+            self._lattice_arr = "image"
+            self._lattice_held = None
+            # R55/R66 (rev 1.17): the selection's stack position — the
+            # LAST-SHOWN stack coordinate, carried across empty cells
+            # (the single view's within-cell-index precedent, R47) so
+            # the coordinate line always describes the full address:
+            self._lattice_sel_k = None
             self._lattice_shown = {}
             self._lattice_sel = None
             self._lattice_geom = None
@@ -3028,6 +3298,12 @@ def _gui_classes():
             # _feedback_hide (a queue cancellation).
             self._feedback_id = None
             self._feedback_sticky = False
+            # R66 (rev 1.17): the wayfinding toast's hide timer + the
+            # slide animator (the R41 pattern):
+            self._toast_id = None
+            self._toast_slide = None
+            self._toast_slide_id = None
+            self._toast_top = None
 
             # Window icon: the desktop icon when installed (R20), else a
             # generic fallback so the decoration still reads "image".
@@ -3212,6 +3488,20 @@ def _gui_classes():
             self._feedback_label.set_valign(Gtk.Align.END)
             self._feedback_label.set_visible(False)
             overlay.add_overlay(self._feedback_label)
+
+            # -- the wayfinding toast (R66, rev 1.17) -----------------
+            # The TOP-center transient: the arrangement organization
+            # after `d`/`x` and the coordinate line on navigation —
+            # the R30 visual family, the TOP edge 10% down from the
+            # canvas top (the R30 mirror), 3 s auto-dismissal, a new
+            # toast replacing the text and restarting the timer (last
+            # wins). Purely cosmetic; hidden by default.
+            self._toast_label = Gtk.Label()
+            self._toast_label.add_css_class("riview-feedback")
+            self._toast_label.set_halign(Gtk.Align.CENTER)
+            self._toast_label.set_valign(Gtk.Align.START)
+            self._toast_label.set_visible(False)
+            overlay.add_overlay(self._toast_label)
 
             # -- matrix indexing line (R49, rev 1.14) -----------------
             # The background extraction's progress, bottom-RIGHT corner
@@ -4191,6 +4481,12 @@ def _gui_classes():
             self._lattice_active = True
             self._layer_push("grid")
             self._lattice_fixed.set_visible(True)
+            # R54 (rev 1.17): the sticky axis coordinates live exactly
+            # one grid session — the (re-)entry prunes the emptied
+            # coordinates (zero I/O; the rebuild is cached).
+            self._mstate.prune_axes()
+            # The hold is TRANSIENT (R65): a fresh entry starts unheld.
+            self._lattice_held = None
             # The slideshow arms at entry (R60: "it would always start
             # with cycling (after the initial 5s)") — the whole grid's
             # grace clock starts here.
@@ -4204,31 +4500,54 @@ def _gui_classes():
             sel = None
             snap = self.snapshot
             if snap is not None:
-                cell = self._mstate.cache.get(
+                pm = self._mstate.cache.get(
                     (snap.path, snap.mtime_ns, snap.size))
-                if cell is not None:
-                    self._lattice_shown[cell] = snap.path
-                    sel = lattice_pos(self._mstate.matrix,
-                                      self._lattice_transposed, cell)
+                if pm is not None:
+                    lst = self._mstate.matrix[2].get(pm)
+                    if lst and snap.path in lst:
+                        # R64: the entry selection via the (prompt,
+                        # model, k) triple — arrangement-independent.
+                        triple = (pm[0], pm[1], lst.index(snap.path))
+                        cell = lattice_cell_for_triple(
+                            self._mstate.matrix, self._lattice_arr,
+                            triple)
+                        self._lattice_shown[cell] = snap.path
+                        sel = lattice_pos_for_triple(
+                            self._mstate.matrix, self._lattice_transposed,
+                            self._lattice_arr, triple)
             if sel is None:
                 # The fallback: the newest member's cell — the cell of
                 # the member image with the greatest (mtime, path).
+                # R64: mapped through the triple (the image's k is its
+                # within-cell list position — the list's last entry).
                 newest = None
                 best = None
+                newest_cell = None
                 for cellk, lst in self._mstate.matrix[2].items():
                     p = lst[-1] if lst else None
                     if p is None:
                         continue
                     k = self._obs_key(p)
                     if best is None or k > best:
-                        best, newest = k, cellk
-                sel = (lattice_pos(self._mstate.matrix,
-                                   self._lattice_transposed, newest)
-                       if newest else (0, 0))
+                        best, newest = k, p
+                        newest_cell = cellk
+                if newest is not None:
+                    triple = (newest_cell[0], newest_cell[1],
+                              self._mstate.matrix[2][newest_cell].index(
+                                  newest))
+                    sel = lattice_pos_for_triple(
+                        self._mstate.matrix, self._lattice_transposed,
+                        self._lattice_arr, triple)
+                else:
+                    sel = (0, 0)
             self._lattice_sel = sel or (0, 0)
             self.on_rescan()
             self._lattice_refresh(center=True)
             self._grid_start_poll()
+            # R66 (rev 1.17, the owner's reversal): the ENTRY shows the
+            # current cell's navigation toast — it orients immediately
+            # (the arrangement order + the position).
+            self._lattice_toast_pos()
 
         def _obs_key(self, path):
             obs = self.observer.get(path)
@@ -4254,6 +4573,8 @@ def _gui_classes():
             self._lattice_off = (0, 0)
             self._lattice_sel_child = None
             self._lattice_shown = {}
+            self._lattice_held = None   # R65: the hold is transient
+            self._lattice_sel_k = None  # R66: the carried address
             self._lattice_info_visible = False
             self._lattice_info_label.set_visible(False)
             self._grid_hides_pip = False
@@ -4354,9 +4675,11 @@ def _gui_classes():
                 return False
             if self._lattice_slideshow and self._mstate.matrix is not None:
                 now = time.monotonic()
-                cells = self._mstate.matrix[2]
                 advanced = False
-                for cell, lst in cells.items():
+                # R64 (rev 1.17): the sweep iterates the ARRANGEMENT's
+                # stacks (the cell keys and member lists follow it).
+                for cell, lst in lattice_stacks(self._mstate.matrix,
+                                                self._lattice_arr):
                     if not lst or len(lst) < 2:
                         continue
                     touched = self._lattice_touch.get(
@@ -4411,11 +4734,15 @@ def _gui_classes():
             if matrix is None or self._lattice_sel is None:
                 return
             cell = lattice_cell_at(matrix, self._lattice_transposed,
-                                   *self._lattice_sel)
-            lst = matrix[2].get(cell) if cell else None
+                                   *self._lattice_sel, self._lattice_arr)
+            lst = lattice_members(matrix, cell, self._lattice_arr) \
+                if cell else None
             if not lst:
                 return
-            path = lattice_shown_path(lst, self._lattice_shown.get(cell))
+            # R65 (rev 1.17): the accept opens the RENDERED image — the
+            # hold's held member while held (what you see), else the
+            # state image — never the slideshow's transient (R61).
+            path = self._lattice_open_path(cell, lst)
             if path is None:
                 return
             self.pinned_path = path
@@ -4437,7 +4764,8 @@ def _gui_classes():
                 h = max(1, self._init_h - 47)
             w, h = int(w), int(h)
             matrix = self._mstate.matrix
-            x_axis, y_axis = lattice_axes(matrix, self._lattice_transposed)
+            x_axis, y_axis = lattice_axes(matrix, self._lattice_transposed,
+                                          self._lattice_arr)
             cols, rows = max(1, len(x_axis)), max(1, len(y_axis))
             tile = self._grid_tile
             self._lattice_geom = (cols, rows, tile, w, h)
@@ -4523,19 +4851,15 @@ def _gui_classes():
                 for c in range(c0, c1 + 1):
                     cell = lattice_cell_at(self._mstate.matrix,
                                            self._lattice_transposed,
-                                           c, r)
-                    lst = cells.get(cell) if cell else None
-                    # The DISPLAY path: the slideshow's visual cycle
-                    # position overrides the state image (R61 — the
-                    # render-only layer; the shown-state is untouched).
-                    cyc = self._lattice_cycle.get(cell)
-                    if (cyc is not None and cyc[0] is not None
-                            and lst and len(lst) > 1):
-                        path = lst[cyc[0] % len(lst)]
-                    else:
-                        path = (lattice_shown_path(
-                            lst, self._lattice_shown.get(cell))
-                            if lst else None)
+                                           c, r, self._lattice_arr)
+                    lst = lattice_members(self._mstate.matrix, cell,
+                                          self._lattice_arr) \
+                        if cell else None
+                    # The DISPLAY path (R61/R65): the hold's held
+                    # member wins, then the slideshow's cycle position,
+                    # then the state image (the render-only layers;
+                    # the shown-state is untouched).
+                    path = self._lattice_display_path(cell, lst)
                     obs = self.observer.get(path) if path else None
                     version = ((obs.mtime_ns, obs.size)
                                if obs else (-1, -1))
@@ -4589,6 +4913,24 @@ def _gui_classes():
             # opened on).
             if self._lattice_info_visible:
                 self._lattice_info_apply()
+            # R55/R66 (rev 1.17): the selection's stack position tracks
+            # the SHOWN image whenever there is one (arrival, steps, the
+            # hold, renewals — the refresh covers them all) and is
+            # CARRIED across empty cells (the R47 within-cell-index
+            # precedent) — the coordinate line's full address.
+            if self._lattice_sel is not None:
+                sel_cell = lattice_cell_at(
+                    self._mstate.matrix, self._lattice_transposed,
+                    *self._lattice_sel, self._lattice_arr)
+                sel_lst = lattice_members(
+                    self._mstate.matrix, sel_cell,
+                    self._lattice_arr) if sel_cell else None
+                sel_path = self._lattice_open_path(sel_cell, sel_lst) \
+                    if sel_lst else None
+                if sel_path is not None:
+                    self._lattice_sel_k = lattice_coord_of(
+                        self._mstate.matrix, self._lattice_arr,
+                        sel_cell, sel_path)
 
         def _lattice_make_child(self, cell, path, tile, lst):
             """One lattice cell widget (§12.13): a Gtk.Box wrapping a
@@ -4649,7 +4991,7 @@ def _gui_classes():
             if self._lattice_sel is not None:
                 sel_cell = lattice_cell_at(
                     self._mstate.matrix, self._lattice_transposed,
-                    *self._lattice_sel)
+                    *self._lattice_sel, self._lattice_arr)
                 for ch in self._lattice_children:
                     if getattr(ch, "_riview_cell", None) == sel_cell:
                         new_child = ch
@@ -4688,12 +5030,24 @@ def _gui_classes():
             for r in range(r0, r1 + 1):
                 for c in range(c0, c1 + 1):
                     cell = lattice_cell_at(self._mstate.matrix,
-                                           self._lattice_transposed, c, r)
-                    lst = self._mstate.matrix[2].get(cell) if cell else None
+                                           self._lattice_transposed, c, r,
+                                           self._lattice_arr)
+                    lst = lattice_members(self._mstate.matrix, cell,
+                                          self._lattice_arr) \
+                        if cell else None
                     if not lst:
                         continue
                     wanted = []
-                    if len(lst) > 1:
+                    if self._lattice_held is not None:
+                        # R65: the hold shows ONE image per cell — the
+                        # held coordinate's member (no rotation, no
+                        # lookahead; a hole decodes nothing).
+                        p = lattice_held_member(
+                            self._mstate.matrix, self._lattice_arr,
+                            cell, self._lattice_held)
+                        if p:
+                            wanted.append(p)
+                    elif len(lst) > 1:
                         # The slideshow's rotation (when cycling) — the
                         # DISPLAYED image and its NEXT one (the
                         # lookahead, so an advance never lands grey):
@@ -4732,6 +5086,253 @@ def _gui_classes():
                 self._grid_inflight.add(path)
                 self.decoder.request(self.grid_gen, path, tile, tile)
 
+        def _lattice_display_path(self, cell, lst):
+            """The image a cell RENDERS (R61/R65): the hold's held
+            member while the hold is engaged (what you see — possibly
+            None, an honest hole), else the slideshow's cycle position,
+            else the state image (lattice_shown_path). Render-only: the
+            shown-state is never touched here."""
+            if not lst:
+                return None
+            if self._lattice_held is not None:
+                return lattice_held_member(self._mstate.matrix,
+                                           self._lattice_arr, cell,
+                                           self._lattice_held)
+            cyc = self._lattice_cycle.get(cell)
+            if cyc is not None and cyc[0] is not None and len(lst) > 1:
+                return lst[cyc[0] % len(lst)]
+            return lattice_shown_path(lst, self._lattice_shown.get(cell))
+
+        def _lattice_open_path(self, cell, lst):
+            """The image Enter/the click/the header act on (R61/R65):
+            the hold's held member while held (what you see — the R65
+            amendment), else the STATE image — NEVER the slideshow's
+            transient (the R61 purity: the cycle is decorative)."""
+            if not lst:
+                return None
+            if self._lattice_held is not None:
+                return lattice_held_member(self._mstate.matrix,
+                                           self._lattice_arr, cell,
+                                           self._lattice_held)
+            return lattice_shown_path(lst, self._lattice_shown.get(cell))
+
+        def _toast_show(self, text, top=None):
+            """R66 (rev 1.17, the slide amendment): the wayfinding toast
+            — the text at the TOP-center (the top edge 10% down from
+            the canvas top, the R30 mirror — or an explicit `top` for
+            the avoidance rule), 3 s auto-dismissal; a new toast
+            replaces the text and restarts the timer (last wins).
+            SLIDES (the owner's beautification): when the toast is
+            already on screen and the new position differs, the box
+            eases to it over GRID_SCROLL_MS (the R41 speed, ease-out,
+            retargetable — a new navigation during a flight redirects
+            it); a fresh appearance shows at the final position. The
+            text swaps instantly (the R30 replace rule) — only the
+            position animates. Purely cosmetic (the R30 rule)."""
+            if top is None:
+                top = int(self._canvas.get_height()
+                          * GRID_TOAST_TOP_FRAC)
+            self._toast_label.set_text(text)
+            if self._toast_label.get_visible():
+                self._toast_slide_to(top)
+            else:
+                self._toast_slide_cancel()
+                self._toast_top = top
+                self._toast_label.set_margin_top(int(top))
+                self._toast_label.set_visible(True)
+            if self._toast_id is not None:
+                GLib.source_remove(self._toast_id)
+            self._toast_id = GLib.timeout_add(GRID_TOAST_MS,
+                                              self._toast_hide)
+
+        def _toast_slide_to(self, top):
+            """R66 (the slide): retarget the in-flight slide — or start
+            one — from the CURRENT animated position (the R41 rule:
+            durations never stack). A same-position call just settles."""
+            if self._toast_slide is not None:
+                target, start, t0 = self._toast_slide
+                self._toast_top = grid_anim_offset(
+                    start, target,
+                    time.monotonic() * 1000.0 - t0)
+                self._toast_slide_cancel()
+            if self._toast_top == top:
+                self._toast_label.set_margin_top(int(top))
+                return
+            self._toast_slide = (top, self._toast_top,
+                                 time.monotonic() * 1000.0)
+            if self._toast_slide_id is None:
+                self._toast_slide_id = GLib.timeout_add(
+                    PUMP_MS, self._toast_slide_tick)
+
+        def _toast_slide_cancel(self):
+            """R66: stop any in-flight slide (the hide path; fresh
+            appearances start at the final position)."""
+            if self._toast_slide_id is not None:
+                GLib.source_remove(self._toast_slide_id)
+            self._toast_slide_id = None
+            self._toast_slide = None
+
+        def _toast_slide_tick(self):
+            """R66: the slide's frame step — the 16 ms GLib timeout (the
+            R41 pattern). Applies the eased top, stops at the target.
+            Headless tests drive it by backdating _toast_slide's
+            clock."""
+            if self._toast_slide is None:
+                self._toast_slide_id = None
+                return False
+            target, start, t0 = self._toast_slide
+            off = grid_anim_offset(start, target,
+                                   time.monotonic() * 1000.0 - t0)
+            self._toast_top = off
+            self._toast_label.set_margin_top(int(off))
+            if off == target:
+                self._toast_slide = None
+                self._toast_slide_id = None
+                return False
+            return True
+
+        def _toast_hide(self):
+            """R66: the toast's 3 s timer callback — an in-flight slide
+            cancels with it. No-argument — the GLib timeout contract
+            (§13.2)."""
+            self._toast_slide_cancel()
+            self._toast_id = None
+            self._toast_label.set_visible(False)
+            return False
+
+        def _toast_top_for(self, default_top):
+            """R66 (the avoidance rule, the owner's): the toast's top
+            edge — pushed below the SELECTED cell (+
+            `GRID_TOAST_GAP_PX`) when the default band would cover it:
+            the toast must not cover the cells the user is looking at.
+            The test compares the VERTICAL bands in viewport coordinates
+            (full width — predictable: navigate near the top and the
+            toast drops below the row), evaluated at show time and fixed
+            for the toast's lifetime (the R30 margin precedent). Grid
+            view only — the single view has no cell to avoid."""
+            if (not self._lattice_active or self._lattice_sel is None
+                    or self._lattice_geom is None):
+                return default_top
+            _cols, _rows, tile, _w, h = self._lattice_geom
+            pitch = tile + GRID_GAP_PX
+            pad_y = self._lattice_pad[1]
+            oy = self._lattice_off[1]
+            sel_top = pad_y + self._lattice_sel[1] * pitch - oy
+            sel_bottom = sel_top + tile
+            if (sel_top < default_top + GRID_TOAST_BAND_PX
+                    and sel_bottom > default_top):
+                # The intersection: the toast moves below the cell
+                # (clamped into the canvas; the rule only fires when the
+                # cell is in the top band, so this stays clear of the
+                # bottom overlays).
+                return min(sel_bottom + GRID_TOAST_GAP_PX,
+                           max(0, h - GRID_TOAST_BAND_PX))
+            return default_top
+
+        def _lattice_toast_pos(self):
+            """R66 (rev 1.17, amended per the owner): the NAVIGATION
+            toast — the ONE toast: the coordinate line at the current
+            selection in the organization order. Fired on `d`/`Shift+D`
+            and `x` (the part order conveys the new organization AND
+            the line primes the position — the owner: "replace the
+            organisation toast just with the navigation toast"), on
+            every selection change (holes included — the two known
+            coordinates show), on `b`/`B` and `s`/`S`, and on the grid
+            ENTRY (the owner's reversal: "it should show the current
+            cell's navigation toast"). ALWAYS shown — the earlier
+            suppression while the `i` overlay is visible is RETIRED
+            (the owner: "The navigation toast should always appear.
+            It's where I will look while I am navigating" — the toast
+            is the glanceable now-position at the top, `i` the
+            persistent detail at the bottom)."""
+            if self._lattice_sel is None:
+                return
+            if not self._mstate.matrix[2]:
+                return      # no members: nothing to navigate (R66)
+            default_top = int(self._canvas.get_height()
+                              * GRID_TOAST_TOP_FRAC)
+            self._toast_show(self._lattice_coord_line(
+                *self._lattice_sel),
+                top=self._toast_top_for(default_top))
+
+        def _lattice_coord_parts(self, col, row):
+            """R57/R66 (rev 1.17, the owner's alignment ruling): the
+            coordinate line's parts in the grid's ORGANIZATION order —
+            (visual rows x visual columns x stack) — recomputed after
+            every `d`/`x`, so the line always reads in the order the
+            organization toast teaches. The stack part reflects the
+            SHOWN image (the held member under the hold). An empty cell
+            yields the two known axis coordinates."""
+            matrix = self._mstate.matrix
+            prompts, models, _cells = matrix
+            arr = self._lattice_arr
+            x_axis, y_axis = lattice_axes(matrix,
+                                          self._lattice_transposed, arr)
+            kext = lattice_stack_len(matrix, "image")
+
+            def axis_text(kind, value):
+                if kind == "prompts":
+                    return (f"prompt {prompts.index(value) + 1}"
+                            f"/{len(prompts)}")
+                if kind == "models":
+                    return (f"model {models.index(value) + 1}"
+                            f"/{len(models)}")
+                return f"image {value + 1}/{kext}"
+
+            # the axis KINDS per arrangement (y first — the rows in
+            # the NON-transposed layout); `x` swaps them just like
+            # lattice_axes swaps the axes:
+            yk, xk = (("prompts", "models") if arr == "image"
+                      else ("prompts", "image") if arr == "model"
+                      else ("image", "models"))
+            if self._lattice_transposed:
+                yk, xk = xk, yk
+            if not (0 <= col < len(x_axis) and 0 <= row < len(y_axis)):
+                # Defensive: the movement keys clamp, so an out-of-range
+                # selection is unreachable in practice — no parts.
+                return []
+            parts = [axis_text(yk, y_axis[row]),
+                     axis_text(xk, x_axis[col])]
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   col, row, arr)
+            lst = lattice_members(matrix, cell, arr) if cell else None
+            path = self._lattice_open_path(cell, lst) if lst else None
+            if path is not None:
+                triple = lattice_triple_of(matrix, arr, cell, path)
+                if triple is not None:
+                    if arr == "image":
+                        parts.append(
+                            f"image {triple[2] + 1}/{len(lst)}")
+                    elif arr == "model":
+                        parts.append(
+                            f"model {models.index(triple[1]) + 1}"
+                            f"/{len(models)}")
+                    else:
+                        parts.append(
+                            f"prompt {prompts.index(triple[0]) + 1}"
+                            f"/{len(prompts)}")
+            elif self._lattice_sel_k is not None:
+                # R66 (the owner's ruling): an EMPTY cell still has an
+                # address — the carried stack position completes it
+                # ("It's still on coordinate prompt 23, image 2, model
+                # 9"). The denominator is the stack dimension's extent
+                # (the cell's own list is empty).
+                k_len = lattice_stack_len(matrix, arr)
+                if arr == "image":
+                    parts.append(f"image {self._lattice_sel_k + 1}"
+                                 f"/{k_len}")
+                elif arr == "model":
+                    parts.append(f"model {self._lattice_sel_k + 1}"
+                                 f"/{k_len}")
+                else:
+                    parts.append(f"prompt {self._lattice_sel_k + 1}"
+                                 f"/{k_len}")
+            return parts
+
+        def _lattice_coord_line(self, col, row):
+            """R57/R66: the coordinate line — ' · '-joined parts."""
+            return " · ".join(self._lattice_coord_parts(col, row))
+
         def _lattice_move(self, dcol, drow, skip=False):
             """R56: a movement keypress — cell-by-cell (clamped, the
             selection may rest on empty cells) or, with `skip` (the
@@ -4746,13 +5347,21 @@ def _gui_classes():
             cols, rows, _t, _w, _h = self._lattice_geom
             c, r = self._lattice_sel
             old = lattice_cell_at(self._mstate.matrix,
-                                  self._lattice_transposed, c, r)
+                                  self._lattice_transposed, c, r,
+                                  self._lattice_arr)
             if skip:
                 def has_image(cc, rr):
                     cell = lattice_cell_at(self._mstate.matrix,
                                            self._lattice_transposed,
-                                           cc, rr)
-                    return bool(cell and self._mstate.matrix[2].get(cell))
+                                           cc, rr, self._lattice_arr)
+                    if not cell:
+                        return False
+                    # R65: under the hold the rule reads against what
+                    # is SHOWN — a hole under the held coordinate is
+                    # skipped like an empty cell.
+                    lst = lattice_members(self._mstate.matrix, cell,
+                                          self._lattice_arr)
+                    return bool(self._lattice_display_path(cell, lst))
                 res = lattice_skip(c, r, cols, rows, dcol, drow, has_image)
                 if res is None:
                     return              # no member that way: silent
@@ -4762,10 +5371,13 @@ def _gui_classes():
                                                  dcol, drow)
             new = lattice_cell_at(self._mstate.matrix,
                                   self._lattice_transposed,
-                                  *self._lattice_sel)
+                                  *self._lattice_sel, self._lattice_arr)
+            moved = (c, r) != self._lattice_sel
             self._lattice_touch_cell(old)    # the departure grace
             self._lattice_touch_cell(new)    # the arrival grace
             self._lattice_refresh(ensure=True)
+            if moved:
+                self._lattice_toast_pos()    # R66: the position toast
 
         def _lattice_home_end(self, to_end, ctrl=False):
             """R56: `Home`/`End` — the current VISUAL row's start/end;
@@ -4776,7 +5388,8 @@ def _gui_classes():
             cols, rows, _t, _w, _h = self._lattice_geom
             c, r = self._lattice_sel
             old = lattice_cell_at(self._mstate.matrix,
-                                  self._lattice_transposed, c, r)
+                                  self._lattice_transposed, c, r,
+                                  self._lattice_arr)
             if ctrl:
                 self._lattice_sel = ((0, 0) if to_end < 0
                                      else (cols - 1, rows - 1))
@@ -4784,10 +5397,13 @@ def _gui_classes():
                 self._lattice_sel = lattice_row_end(c, r, cols, to_end)
             new = lattice_cell_at(self._mstate.matrix,
                                   self._lattice_transposed,
-                                  *self._lattice_sel)
+                                  *self._lattice_sel, self._lattice_arr)
+            moved = (c, r) != self._lattice_sel
             self._lattice_touch_cell(old)
             self._lattice_touch_cell(new)
             self._lattice_refresh(ensure=True)
+            if moved:
+                self._lattice_toast_pos()    # R66: the position toast
 
         def _lattice_page(self, drow):
             """R56: `PgUp`/`PgDn` — page visual rows (one row less than
@@ -4799,14 +5415,18 @@ def _gui_classes():
             vis_rows = max(1, h // (tile + GRID_GAP_PX))
             c, r = self._lattice_sel
             old = lattice_cell_at(self._mstate.matrix,
-                                  self._lattice_transposed, c, r)
+                                  self._lattice_transposed, c, r,
+                                  self._lattice_arr)
             self._lattice_sel = (c, lattice_page(r, rows, vis_rows, drow))
             new = lattice_cell_at(self._mstate.matrix,
                                   self._lattice_transposed,
-                                  *self._lattice_sel)
+                                  *self._lattice_sel, self._lattice_arr)
+            moved = (c, r) != self._lattice_sel
             self._lattice_touch_cell(old)
             self._lattice_touch_cell(new)
             self._lattice_refresh(ensure=True)
+            if moved:
+                self._lattice_toast_pos()    # R66: the position toast
 
         def _lattice_cycle_step(self, step):
             """R55: `b`/`B` with the selection on a cell — cycle the
@@ -4817,11 +5437,23 @@ def _gui_classes():
             if matrix is None or self._lattice_sel is None:
                 return
             cell = lattice_cell_at(matrix, self._lattice_transposed,
-                                   *self._lattice_sel)
-            lst = matrix[2].get(cell) if cell else None
+                                   *self._lattice_sel, self._lattice_arr)
+            lst = lattice_members(matrix, cell, self._lattice_arr) \
+                if cell else None
             if not lst:
                 return
-            cur = lattice_shown_path(lst, self._lattice_shown.get(cell))
+            # R65: under the hold the step anchors on the RENDERED
+            # image (the held member — continuity, no teleport) and
+            # RELEASES the hold; otherwise the state-image anchor (the
+            # R61 re-sync rule).
+            released = self._lattice_held is not None
+            if released:
+                cur = lattice_held_member(matrix, self._lattice_arr,
+                                          cell, self._lattice_held)
+                self._lattice_held = None
+            else:
+                cur = lattice_shown_path(lst,
+                                         self._lattice_shown.get(cell))
             i = lst.index(cur) if cur in lst else len(lst) - 1
             j = max(0, min(len(lst) - 1, i + step))
             # R61: ANY b/B press on the cell is a TOUCH — even a clamped
@@ -4829,9 +5461,12 @@ def _gui_classes():
             # cycle position reset either way, rev 1.16.1).
             self._lattice_touch_cell(cell)
             if j == i:
+                if released:
+                    self._lattice_refresh(ensure=True)  # the release paints
                 return
             self._lattice_shown[cell] = lst[j]   # pin (even at the newest)
             self._lattice_refresh(ensure=True)
+            self._lattice_toast_pos()    # R66: the stack step moved
 
         def _lattice_follow(self, all_cells=False):
             """R55: `n` — the selected cell follows the newest image
@@ -4839,6 +5474,7 @@ def _gui_classes():
             (`Shift+N` touches EVERY cell — every grace re-arms)."""
             if self._mstate.matrix is None:
                 return
+            self._lattice_held = None   # R65: n/Shift+N release the hold
             if all_cells:
                 self._lattice_shown = {}
                 now = time.monotonic()
@@ -4848,7 +5484,8 @@ def _gui_classes():
             else:
                 cell = lattice_cell_at(
                     self._mstate.matrix, self._lattice_transposed,
-                    *self._lattice_sel) if self._lattice_sel else None
+                    *self._lattice_sel,
+                    self._lattice_arr) if self._lattice_sel else None
                 if cell:
                     self._lattice_shown.pop(cell, None)
                     self._lattice_touch_cell(cell)
@@ -4867,15 +5504,204 @@ def _gui_classes():
             re-anchors the eye)."""
             matrix = self._mstate.matrix
             cell = (lattice_cell_at(matrix, self._lattice_transposed,
-                                    *self._lattice_sel)
+                                    *self._lattice_sel, self._lattice_arr)
                     if (matrix and self._lattice_sel is not None) else None)
             self._lattice_transposed = not self._lattice_transposed
             if cell is not None:
-                pos = lattice_pos(matrix, self._lattice_transposed, cell)
+                pos = lattice_pos(matrix, self._lattice_transposed, cell,
+                                  self._lattice_arr)
                 if pos is not None:
                     self._lattice_sel = pos
             self._lattice_touch_cell(cell)   # R61: a touch on the cell
             self._lattice_refresh(center=True)
+
+        def _lattice_arrange(self, step):
+            """R64 (rev 1.17, amended per the owner): `d`/`Shift+D` —
+            rotate the stack dimension images → models → prompts
+            (`Shift+D` backwards), WRAPPING (a closed 3-cycle of roles
+            has no ends — D46; the stepped axes are the bounded ones).
+            NO blanket reset: the shown-state PINS REMAP (each pin
+            follows its image's triple into the new arrangement; on a
+            collision the later-processed pin wins and the SELECTED
+            cell's pin is applied last — it always wins), the selection
+            SURVIVES via its (prompt, model, k) triple (an empty-cell
+            selection has no triple and keeps its visual position,
+            clamped to the new extents), and the selected cell is
+            pinned to its shown image (the exact-combination rule).
+            R65 (amended): an ENGAGED hold CARRIES — the held
+            coordinate re-anchors to the anchor image's coordinate
+            along the NEW stack dimension (the anchor = the selected
+            cell's shown image — its held member while holding), so
+            the selected cell keeps its image and the grid re-slices
+            to the new plane through it; `d`³ while holding rotates
+            the comparison plane around one image. If the selected
+            cell is a HOLE under the hold there is no anchor and the
+            hold releases (A-r64-2). The touch and cycle maps reset
+            (the grace clock re-anchors). The arrangement attribute
+            itself is session-persistent."""
+            matrix = self._mstate.matrix
+            if matrix is None:
+                return
+            old_arr = self._lattice_arr
+            holding = self._lattice_held is not None
+            triple = None
+            triple_path = None
+            if self._lattice_sel is not None:
+                cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                       *self._lattice_sel, old_arr)
+                lst = lattice_members(matrix, cell,
+                                      old_arr) if cell else None
+                if lst:
+                    # The anchor image: the RENDERED one under the hold
+                    # (the held member — what the plane is pinned to),
+                    # else the STATE image (the open path — the R61
+                    # purity: the switch is touch-like and snaps the
+                    # cell to its state image; a mid-cycle transient is
+                    # decorative and dies with the cycle-map reset).
+                    path = (self._lattice_display_path(cell, lst)
+                            if holding
+                            else self._lattice_open_path(cell, lst))
+                    if path is not None:
+                        triple = lattice_triple_of(matrix, old_arr,
+                                                   cell, path)
+                        triple_path = path
+            i = LATTICE_ARRANGEMENTS.index(old_arr)
+            new_arr = LATTICE_ARRANGEMENTS[
+                (i + step) % len(LATTICE_ARRANGEMENTS)]
+            self._lattice_arr = new_arr
+            # The shown-state REMAP (no blanket reset): every pin
+            # follows its image's triple into the new arrangement.
+            new_shown = {}
+            for old_cell, pinned in self._lattice_shown.items():
+                t = lattice_triple_of(matrix, old_arr, old_cell, pinned)
+                if t is not None:
+                    new_shown[lattice_cell_for_triple(matrix, new_arr,
+                                                      t)] = pinned
+            # The touch/cycle reset (the grace clock re-anchors; the
+            # cycle positions are meaningless across the member-list
+            # change):
+            self._lattice_cycle = {}
+            self._lattice_touch = {}
+            self._lattice_enter_mono = time.monotonic()
+            if holding and triple is not None:
+                # R65 (amended): the hold CARRIES — re-anchored along
+                # the new stack dimension from the anchor image.
+                prompts, models, _cells = matrix
+                _p, _m, _k = triple
+                if new_arr == "model":
+                    self._lattice_held = models.index(_m)
+                elif new_arr == "prompt":
+                    self._lattice_held = prompts.index(_p)
+                else:
+                    self._lattice_held = _k
+            elif holding:
+                # A hole anchor (A-r64-2): the selected cell has no
+                # member at the held coordinate — nothing to carry;
+                # the hold releases.
+                self._lattice_held = None
+            if triple is not None:
+                pos = lattice_pos_for_triple(matrix,
+                                             self._lattice_transposed,
+                                             new_arr, triple)
+                if pos is not None:
+                    self._lattice_sel = pos
+                    # The selected cell is pinned to its shown image —
+                    # applied LAST so it wins any remap collision (the
+                    # exact-combination rule, the owner's find).
+                    new_shown[lattice_cell_for_triple(matrix, new_arr,
+                                                      triple)] = triple_path
+            self._lattice_shown = new_shown
+            if self._lattice_sel is not None:
+                # a kept visual position clamps into the new extents
+                x_axis, y_axis = lattice_axes(
+                    matrix, self._lattice_transposed, self._lattice_arr)
+                c, r = self._lattice_sel
+                self._lattice_sel = (max(0, min(len(x_axis) - 1, c)),
+                                     max(0, min(len(y_axis) - 1, r)))
+            self._lattice_refresh(center=True)
+
+        def _lattice_hold_sync(self):
+            """R65 (rev 1.17, amended): `Ctrl+S` — sync cells (hold):
+            every cell shows the coordinate of the SELECTED cell's
+            rendered member (no stepping — the selected cell's display
+            does not move); a silent no-op while held. On an EMPTY
+            selected cell the anchor is the CARRIED stack position (the
+            hole's address — the owner's ruling: the z applies to all
+            cells including the empty one). Engaging stops the
+            slideshow SILENTLY (no `pause` overlay — R30's
+            effective-only rule; the grid flipping is the feedback)."""
+            if self._lattice_held is not None:
+                return
+            matrix = self._mstate.matrix
+            if matrix is None or self._lattice_sel is None:
+                return
+            cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                   *self._lattice_sel, self._lattice_arr)
+            lst = lattice_members(matrix, cell,
+                                  self._lattice_arr) if cell else None
+            if lst:
+                coord = lattice_coord_of(
+                    matrix, self._lattice_arr, cell,
+                    self._lattice_display_path(cell, lst))
+            else:
+                # R65 (amended): the hole anchors at the CARRIED stack
+                # position — the address's z-coordinate.
+                coord = self._lattice_sel_k
+            if coord is None:
+                return
+            self._lattice_held = coord
+            self._lattice_sel_k = coord   # the carried tracks the hold
+            if self._lattice_slideshow:
+                self._lattice_slideshow = False
+                self._lattice_cycle.clear()
+            self._lattice_refresh(ensure=True)
+
+        def _lattice_hold_step(self, step):
+            """R65 (rev 1.17, amended): `s`/`S` — sync cells to older /
+            newer: step the held coordinate one along the stack
+            dimension's axis (clamped, silent no-ops at the ends),
+            ENGAGING the hold from an unheld grid — the anchor being the
+            selected cell's rendered member's coordinate, or, on an
+            EMPTY cell, the CARRIED stack position (the hole's address
+            steps the z like every other cell — the owner's ruling).
+            Engaging stops the slideshow silently. While held, a
+            clamped step is a silent no-op. The carried stack position
+            tracks the held coordinate (the invariant: while holding,
+            they are one)."""
+            matrix = self._mstate.matrix
+            if matrix is None or self._lattice_sel is None:
+                return
+            engaged = False
+            if self._lattice_held is None:
+                cell = lattice_cell_at(matrix, self._lattice_transposed,
+                                       *self._lattice_sel,
+                                       self._lattice_arr)
+                lst = lattice_members(matrix, cell,
+                                      self._lattice_arr) if cell else None
+                if lst:
+                    base = lattice_coord_of(
+                        matrix, self._lattice_arr, cell,
+                        self._lattice_display_path(cell, lst))
+                else:
+                    # R65 (amended): the hole anchors at the CARRIED
+                    # stack position — the address's z-coordinate.
+                    base = self._lattice_sel_k
+                if base is None:
+                    return
+                self._lattice_held = base
+                self._lattice_sel_k = base
+                engaged = True
+                if self._lattice_slideshow:
+                    self._lattice_slideshow = False
+                    self._lattice_cycle.clear()
+            axis = lattice_stack_len(matrix, self._lattice_arr)
+            j = max(0, min(axis - 1, self._lattice_held + step))
+            moved = j != self._lattice_held
+            self._lattice_held = j
+            self._lattice_sel_k = j   # the carried tracks the hold
+            if engaged or moved:
+                self._lattice_refresh(ensure=True)
+                self._lattice_toast_pos()    # R66: the held coordinate
 
         def _lattice_info_apply(self):
             """R57 (rev 1.15): (re)build the position overlay's text for
@@ -4894,13 +5720,35 @@ def _gui_classes():
             if matrix is None or self._lattice_sel is None:
                 return
             cell = lattice_cell_at(matrix, self._lattice_transposed,
-                                   *self._lattice_sel)
+                                   *self._lattice_sel, self._lattice_arr)
             if cell is None:
                 return
             prompts, models = matrix[0], matrix[1]
-            text = (f"model {models.index(cell[1]) + 1}/{len(models)}"
-                    f" · prompt {prompts.index(cell[0]) + 1}/{len(prompts)}"
-                    f"\n{cell[1]}\n{cell[0]}")
+            arr = self._lattice_arr
+            lst = lattice_members(matrix, cell, arr)
+            path = self._lattice_open_path(cell, lst) \
+                if lst else None
+            triple = lattice_triple_of(matrix, arr, cell, path) \
+                if path is not None else None
+            # R57 (rev 1.17, amended): the coordinate line reads in the
+            # ORGANIZATION order (rows x columns x stack) — the SHARED
+            # builder with the R66 toast (the owner's alignment
+            # ruling); the identity lines keep their stable order.
+            parts = self._lattice_coord_parts(*self._lattice_sel)
+            if triple is not None:
+                if arr == "model":
+                    id_lines = [triple[1], cell[0]]
+                elif arr == "prompt":
+                    id_lines = [cell[1], triple[0]]
+                else:
+                    id_lines = [cell[1], cell[0]]
+            elif arr == "model":
+                id_lines = [cell[0]]
+            elif arr == "prompt":
+                id_lines = [cell[1]]
+            else:
+                id_lines = [cell[1], cell[0]]
+            text = " · ".join(parts) + "\n" + "\n".join(id_lines)
             cw = self._canvas.get_width()
             ch = self._canvas.get_height()
             wrap_px = int(cw * 0.60)
@@ -4969,7 +5817,7 @@ def _gui_classes():
             self._lattice_touch_cell(
                 lattice_cell_at(self._mstate.matrix,
                                 self._lattice_transposed,
-                                *self._lattice_sel))   # R61: a touch
+                                *self._lattice_sel, self._lattice_arr))
             self._lattice_info_apply()
             self._lattice_info_label.set_visible(True)
 
@@ -5054,15 +5902,23 @@ def _gui_classes():
             c = int((x + ox - pad_x) // pitch)
             r = int((y + oy - pad_y) // pitch)
             cell = lattice_cell_at(self._mstate.matrix,
-                                   self._lattice_transposed, c, r)
+                                   self._lattice_transposed, c, r,
+                                   self._lattice_arr)
             if cell is None:
                 return
             self._lattice_sel = (c, r)
-            lst = self._mstate.matrix[2].get(cell)
+            lst = lattice_members(self._mstate.matrix, cell,
+                                  self._lattice_arr)
             if not lst:
                 self._lattice_refresh()
                 return              # an empty cell: selected, not opened
-            path = lattice_shown_path(lst, self._lattice_shown.get(cell))
+            # R65: the click opens WHAT YOU SEE — the held member under
+            # the hold (a hole selects without opening); otherwise the
+            # state image (the R61 purity — never the transient).
+            path = self._lattice_open_path(cell, lst)
+            if path is None:
+                self._lattice_refresh()
+                return              # a hold hole: selected, not opened
             if (path, -1, -1) in self.failed_versions or any(
                     v[0] == path for v in self.failed_versions):
                 return              # a failed version: nothing to show
@@ -5116,19 +5972,25 @@ def _gui_classes():
             c = int((x + ox - pad_x) // pitch)
             r = int((y + oy - pad_y) // pitch)
             cell = lattice_cell_at(self._mstate.matrix,
-                                   self._lattice_transposed, c, r)
+                                   self._lattice_transposed, c, r,
+                                   self._lattice_arr)
             if cell is not None:
+                old = self._lattice_sel
                 self._lattice_sel = (c, r)
                 self._lattice_touch_cell(cell)   # R61: a touch
                 self._lattice_refresh()
+                if old != self._lattice_sel:
+                    self._lattice_toast_pos()    # R66: a selection change
 
         def _lattice_sel_has_image(self):
             matrix = self._mstate.matrix
             if matrix is None or self._lattice_sel is None:
                 return False
             cell = lattice_cell_at(matrix, self._lattice_transposed,
-                                   *self._lattice_sel)
-            return bool(cell and matrix[2].get(cell))
+                                   *self._lattice_sel, self._lattice_arr)
+            lst = lattice_members(matrix, cell, self._lattice_arr) \
+                if cell else None
+            return bool(lst and self._lattice_open_path(cell, lst))
 
         def _lattice_header_update(self):
             """R10 pattern (§5.17): the header sources from the
@@ -5140,12 +6002,12 @@ def _gui_classes():
             if not self._lattice_active or self._mstate.matrix is None:
                 return
             matrix = self._mstate.matrix
+            arr = self._lattice_arr
             cell = lattice_cell_at(matrix, self._lattice_transposed,
-                                   *self._lattice_sel) \
+                                   *self._lattice_sel, arr) \
                 if self._lattice_sel else None
-            lst = matrix[2].get(cell) if cell else None
-            path = lattice_shown_path(lst, self._lattice_shown.get(cell)) \
-                if lst else None
+            lst = lattice_members(matrix, cell, arr) if cell else None
+            path = self._lattice_open_path(cell, lst) if lst else None
             if path is not None:
                 self.title_widget.set_title(os.path.basename(path))
                 self.set_title(os.path.basename(path))
@@ -5160,9 +6022,11 @@ def _gui_classes():
                     self.set_title("riview")
                     base = ""
                 else:
-                    c, r = self._lattice_sel
-                    text = (f"model {c + 1}/{len(models)}"
-                            f" · prompt {r + 1}/{len(prompts)}")
+                    # R57/R10 (rev 1.17, amended): the coordinate line
+                    # is the SHARED builder — the organization order
+                    # (rows x columns, then the stack), the same text
+                    # the R66 toast shows.
+                    text = self._lattice_coord_line(*self._lattice_sel)
                     self.title_widget.set_title(text)
                     self.set_title(text)
                     base = ""
@@ -7121,6 +7985,13 @@ def _gui_classes():
             is_undo = (keyval in (Gdk.KEY_z, Gdk.KEY_Z)
                        and state_i & int(Gdk.ModifierType.CONTROL_MASK)
                        and not state_i & ~self._COPY_MODS)
+            # R65 (rev 1.17): Ctrl+S — the hold's sync key (Shift
+            # tolerated). Matched before the bare-keys gate (the
+            # copy/undo pattern); it dispatches in the lattice branch
+            # only (unbound elsewhere — falls through to no handler).
+            is_hold = (keyval in (Gdk.KEY_s, Gdk.KEY_S)
+                       and state_i & int(Gdk.ModifierType.CONTROL_MASK)
+                       and not state_i & ~self._COPY_MODS)
             # R47 (rev 1.14): the matrix chords — Ctrl+←/→/↑/↓, Shift
             # + locks tolerated (the _CHORD_MODS set). Matched before
             # the bare-keys gate (the copy/undo pattern) and before the
@@ -7139,7 +8010,7 @@ def _gui_classes():
                 and state_i & int(Gdk.ModifierType.CONTROL_MASK)
                 and not state_i & ~self._CHORD_MODS)
             if not is_copy and not is_undo and not is_mat_chord \
-                    and not is_home_chord \
+                    and not is_home_chord and not is_hold \
                     and state_i & ~self._PERMITTED_MODS:
                 return False
             # Keyboard help (R32, §5.9): h / ? show the help overlay —
@@ -7215,6 +8086,25 @@ def _gui_classes():
                     self._lattice_cycle_step(
                         -1 if keyval == Gdk.KEY_b else 1)
                     return True
+                if is_hold:
+                    # R65 (rev 1.17): sync cells (hold) — BEFORE the
+                    # plain s/S match (a Ctrl+S must not step).
+                    self._lattice_hold_sync()
+                    return True
+                if keyval in (Gdk.KEY_s, Gdk.KEY_S):
+                    # R65 (rev 1.17): sync-and-step the held coordinate
+                    # (s = older, S = newer — the b/B pattern).
+                    self._lattice_hold_step(
+                        -1 if keyval == Gdk.KEY_s else 1)
+                    return True
+                if keyval in (Gdk.KEY_d, Gdk.KEY_D):
+                    # R64 (rev 1.17): rotate the stack dimension
+                    # images → models → prompts (Shift+D backwards),
+                    # wrapping. R66: the ORGANIZATION toast follows.
+                    self._lattice_arrange(
+                        1 if keyval == Gdk.KEY_d else -1)
+                    self._lattice_toast_pos()   # R66: the navigation toast
+                    return True
                 if keyval in (Gdk.KEY_n, Gdk.KEY_N):
                     # R55: n re-arms the selected cell, Shift+N every
                     # cell (the R18 Shift rule: CapsLock alone is the
@@ -7235,6 +8125,9 @@ def _gui_classes():
                         self._show_feedback(CYCLE_PAUSE_TEXT)
                     elif not self._lattice_slideshow:
                         self._lattice_slideshow = True
+                        # R65: `c` RELEASES the hold — restarting the
+                        # slideshow and holding are mutually exclusive.
+                        self._lattice_held = None
                         # R61/D45: `c` is an arm anchor for EVERY cell —
                         # touch them all so the first change lands
                         # 10–15 s out from NOW (a stale touch anchor
@@ -7257,6 +8150,7 @@ def _gui_classes():
                     return True
                 if keyval in (Gdk.KEY_x, Gdk.KEY_X):
                     self._lattice_transpose()
+                    self._lattice_toast_pos()   # R66: the navigation toast
                     return True
                 if keyval in (Gdk.KEY_i, Gdk.KEY_I):
                     self._lattice_info_toggle()
@@ -7669,6 +8563,32 @@ def _gui_classes():
                 if self._feedback_sticky:
                     self._feedback_hide()
 
+        def _toast_matrix_position(self, path):
+            """R66 (rev 1.17, amended per the owner): the single-image
+            view's navigation toast — the coordinate line when the
+            target image is a MATRIX member; nothing for non-members (no
+            coordinates). USER ACTIVITY only: the callers are the
+            navigation keys — automatic display changes (live arrivals,
+            cycle advances) never toast (the owner's ruling). The
+            position is the OLD BOTTOM PLACE (the owner: "in single
+            image mode, it needs to stay at the old bottom place" — the
+            top would cover faces and headlines): the R30 feedback slot
+            (the rev-1.14 coordinate overlay's home), with the R66 3 s
+            lifetime — one slot, last-wins, no overlap with the
+            keypress feedback."""
+            matrix = self._mstate.matrix
+            if matrix is None or path is None:
+                return
+            obs = self.observer.get(path)
+            version = ((path, obs.mtime_ns, obs.size) if obs else None)
+            cell = (self._mstate.cache.get(version)
+                    if version else None)
+            lst = matrix[2].get(cell) if cell else None
+            if not lst or path not in lst:
+                return   # a non-member: no coordinates to show
+            self._show_feedback(matrix_coord_line(
+                matrix, cell, lst.index(path)), GRID_TOAST_MS)
+
         def _matrix_move(self, axis, step):
             """R47/R50 (§5.16): a matrix keypress. While indexing: queue
             the move (a relative step — never a target) and show the
@@ -7705,11 +8625,11 @@ def _gui_classes():
             self.current_gen += 1
             self.decoder.request(self.current_gen, target,
                                  *self.decode_target())
-            if axis != "batch":
-                prompts, models = self._mstate.matrix[0], self._mstate.matrix[1]
-                self._show_feedback(
-                    f"model {models.index(m2) + 1}/{len(models)}"
-                    f" · prompt {prompts.index(p2) + 1}/{len(prompts)}")
+            # R66 (rev 1.17): the navigation toast SUPERSEDES the R51
+            # coordinate overlay (the aligned order plus the image
+            # coordinate, 3 s at the top) — for the axis AND the batch
+            # moves alike.
+            self._toast_matrix_position(target)
 
         def _nav(self, direction):
             """Left/Right: two-phase movement (rev 1.5, R23, §5.5).
@@ -7757,6 +8677,7 @@ def _gui_classes():
                 self.current_gen += 1
                 self.decoder.request(self.current_gen, target,
                                      *self.decode_target())
+                self._toast_matrix_position(target)   # R66
             else:
                 # Failed attempt (nothing on that side of the anchor, or
                 # no settled candidates): the display is unchanged — pin
@@ -7803,6 +8724,7 @@ def _gui_classes():
                 self.current_gen += 1
                 self.decoder.request(self.current_gen, target,
                                      *self.decode_target())
+                self._toast_matrix_position(target)   # R66
             else:
                 # No change (already at that end, a single settled image,
                 # or no settled candidates): pin the display anyway.
@@ -8085,7 +9007,8 @@ def _gui_classes():
                                    and self._mstate.matrix[2]),
                     sel_has_image=self._lattice_sel_has_image(),
                     preview_mode=self.preview_mode,
-                    pip_visible=self._grid_pip_visible)
+                    pip_visible=self._grid_pip_visible,
+                    held=self._lattice_held is not None)
             elif self.grid_active:
                 self._grid_sel_at(x, y)
                 items = menu_items_grid(
@@ -8175,11 +9098,15 @@ def _gui_classes():
             matrix = self._mstate.matrix
             has_cells = bool(matrix and matrix[2])
             cell = lattice_cell_at(matrix, self._lattice_transposed,
-                                   *self._lattice_sel) \
+                                   *self._lattice_sel, self._lattice_arr) \
                 if (matrix and self._lattice_sel) else None
-            sel_has_image = bool(cell and matrix[2].get(cell))
+            lst = lattice_members(matrix, cell, self._lattice_arr) \
+                if cell else None
+            sel_has_image = bool(
+                lst and self._lattice_display_path(cell, lst))
             items = menu_items_lattice(
                 fullscreen=self.fullscreen_mode,
+                held=self._lattice_held is not None,
                 info_visible=self._lattice_info_visible,
                 has_cells=has_cells, sel_has_image=sel_has_image)
             self._menu_open(items, x, y)
@@ -8223,6 +9150,16 @@ def _gui_classes():
                 self._lattice_enter()
             elif action == "transpose":
                 self._lattice_transpose()
+                self._lattice_toast_pos()   # R66: the navigation toast
+            elif action == "arrange":
+                self._lattice_arrange(1)   # R64: the d direction
+                self._lattice_toast_pos()
+            elif action == "hold":
+                self._lattice_hold_sync()  # R65: the Ctrl+S sync
+            elif action == "holdolder":
+                self._lattice_hold_step(-1)  # R65: the s step
+            elif action == "holdnewer":
+                self._lattice_hold_step(1)   # R65: the S step
             elif action == "cellinfo":
                 self._lattice_info_toggle()
             elif action == "thumb":

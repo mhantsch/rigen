@@ -364,7 +364,7 @@ class TestCliValidation(unittest.TestCase):
     def test_version(self):
         r = run_riview("--version")
         self.assertEqual(r.returncode, 0)
-        self.assertIn("riview 1.16.1", r.stdout)
+        self.assertIn("riview 1.17.0", r.stdout)
 
     def test_missing_dir_exit3(self):
         r = run_riview("--print", self.dir + "/no-such-dir")
@@ -961,6 +961,7 @@ class _FakeFeedbackLabel:
         self.halign = None
         self.valign = None
         self.margin_bottom = None
+        self.margin_top = None
         self.calls = []  # _Rec-compatible call log (the _texts helper)
         self.halign = None
         self.valign = None
@@ -981,9 +982,16 @@ class _FakeFeedbackLabel:
         self.margin_bottom = px
         self.calls.append(("set_margin_bottom", (px,)))
 
+    def set_margin_top(self, px):
+        self.margin_top = px
+        self.calls.append(("set_margin_top", (px,)))
+
     def set_visible(self, v):
         self.visible = v
         self.calls.append(("set_visible", (v,)))
+
+    def get_visible(self):
+        return self.visible
 
 
 class _FakeCanvas:
@@ -1146,6 +1154,12 @@ def make_fake_window(Window, **kw):
     w._feedback_label = _FakeFeedbackLabel()
     w._feedback_id = None
     w._feedback_sticky = False  # the R50 sticky please-wait (rev 1.14)
+    # R66 (rev 1.17): the wayfinding toast:
+    w._toast_label = _FakeFeedbackLabel()
+    w._toast_id = None
+    w._toast_slide = None
+    w._toast_slide_id = None
+    w._toast_top = None
     # Matrix navigation (rev 1.14, R45–R51): state + seams:
     w._mstate = riview.MatrixState()
     w._matrix_idle_id = None
@@ -1178,6 +1192,11 @@ def make_fake_window(Window, **kw):
     w._lattice_touch = {}
     w._lattice_enter_mono = 0.0
     w._lattice_sweep_id = None
+    # R64/R65 (rev 1.17): the arrangement + the hold:
+    w._lattice_arr = "image"
+    w._lattice_held = None
+    # R55/R66 (rev 1.17): the selection's carried stack position:
+    w._lattice_sel_k = None
     # R62 (rev 1.16.1): the pointer-drag state + the cursor seam:
     w._drag_press = None
     w._drag_cursor = None
@@ -8733,7 +8752,36 @@ class TestMatrixState(unittest.TestCase):
         self.assertTrue(st.feed([("a", 1, 0)]))    # b deleted: no pending
         self.assertTrue(st.ready)
         self.assertNotIn(("b", 2, 0), st.cache)    # pruned
+        # R54 (rev 1.17): the axes are STICKY — the emptied coordinate
+        # keeps its position until the prune (nothing shifts within a
+        # grid session).
+        self.assertEqual(st.matrix[1], ["krea", "zomg"])
+        # The grid (re-)entry prunes: the axes recompute from the
+        # survivors (zero I/O).
+        st.prune_axes()
         self.assertEqual(st.matrix[1], ["krea"])
+        # A regenerated coordinate REFILLS its old position: b returns
+        # as a candidate (a rescan feeds it), re-extracts, and the
+        # rebuild-merge appends only the genuinely new values — krea
+        # first, zomg back in its old second slot.
+        self.assertFalse(st.feed([("a", 1, 0), ("b", 2, 0)]))
+        st.put(("b", 2, 0), ("fox", "zomg"))
+        self.assertEqual(st.matrix[1], ["krea", "zomg"])
+
+    def test_sticky_refills_old_position(self):
+        st = riview.MatrixState()
+        st.feed([("a", 1, 0), ("b", 2, 0), ("c", 3, 0)])
+        st.put(("a", 1, 0), ("fox", "m1"))
+        st.put(("b", 2, 0), ("fox", "m2"))
+        st.put(("c", 3, 0), ("fox", "m3"))
+        self.assertTrue(st.feed([("a", 1, 0), ("c", 3, 0)]))
+        # R54 (rev 1.17): m2's coordinate is sticky — it keeps its
+        # middle position while empty.
+        self.assertEqual(st.matrix[1], ["m1", "m2", "m3"])
+        # Regenerated: it REFILLS the middle (not the axis end).
+        self.assertFalse(st.feed([("a", 1, 0), ("b", 4, 0), ("c", 3, 0)]))
+        st.put(("b", 4, 0), ("fox", "m2"))
+        self.assertEqual(st.matrix[1], ["m1", "m2", "m3"])
 
     def test_new_version_reindexes(self):
         st = riview.MatrixState()
@@ -8751,6 +8799,10 @@ class TestMatrixState(unittest.TestCase):
         st.put(("a", 1, 0), ("fox", "krea"))
         self.assertFalse(st.feed([("a", 2, 0)]))    # rewritten
         st.put(("a", 2, 0), ("fox", "zomg"))
+        # R54 (rev 1.17): sticky — krea keeps its coordinate until the
+        # prune (its cells are empty); the prune recomputes.
+        self.assertEqual(st.matrix[1], ["krea", "zomg"])
+        st.prune_axes()
         self.assertEqual(st.matrix[1], ["zomg"])
 
     def test_cancel_keeps_indexing(self):
@@ -8842,7 +8894,11 @@ class TestMatrixKeys(unittest.TestCase):
         self._key(w, self.Gdk.KEY_m)
         self.assertEqual(w.pinned_path, b)
         self.assertEqual([r[1] for r in self._main_reqs(w)[n:]], [b])
-        self.assertEqual(self._texts(w), ["model 2/2 · prompt 1/1"])
+        # R66 (rev 1.17): the navigation toast supersedes the R51
+        # coordinate overlay — the aligned order plus the image
+        # coordinate, 3 s in the R30 slot (the old bottom place):
+        self.assertEqual(self._texts(w),
+                         ["prompt 1/1 · model 2/2 · image 1/1"])
 
     def test_b_walks_cell_without_overlay(self):
         a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
@@ -8853,7 +8909,10 @@ class TestMatrixKeys(unittest.TestCase):
         self._snap(w, b)
         self._key(w, self.Gdk.KEY_b)
         self.assertEqual(w.pinned_path, a)   # rev 1.16.1: b = OLDER
-        self.assertEqual(self._texts(w), [])       # no overlay (R51)
+        # R66: the batch step joins the navigation toast (the image
+        # coordinate stepped) — in the R30 slot (the old bottom place):
+        self.assertEqual(self._texts(w),
+                         ["prompt 1/1 · model 1/1 · image 1/2"])
         # B steps back to the newer (the reversed pair) — the snapshot
         # must show a first (the batch step anchors on the DISPLAYED
         # image; the fake decode never lands):
@@ -8894,7 +8953,44 @@ class TestMatrixKeys(unittest.TestCase):
         self._key(w, self.Gdk.KEY_Down,
                   state=int(self.Gdk.ModifierType.CONTROL_MASK))
         self.assertEqual([r[1] for r in self._main_reqs(w)[n:]], [c])
-        self.assertEqual(self._texts(w)[-1], "model 1/2 · prompt 2/2")
+        # R66: the navigation toast (the R51 coordinate overlay is
+        # superseded):
+        self.assertEqual(self._texts(w)[-1],
+                         "prompt 2/2 · model 1/2 · image 1/1")
+
+    def test_flat_navigation_toasts(self):
+        # R66 (rev 1.17): the single-image view's navigation toast — the
+        # flat walk fires it for MATRIX members; a non-member shows
+        # nothing (no coordinates).
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        plain = self._png("plain.png", "a fox")     # no model line
+        b = self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                      mtime=self.old + 2)
+        w = self._win()
+        self._ready(w, [a, plain, b])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_Right)   # → plain: a NON-member
+        self.assertEqual(self._texts(w), [])          # no toast
+        self._key(w, self.Gdk.KEY_Right)   # → b: the toast (the R30 slot)
+        self.assertEqual(self._texts(w),
+                         ["prompt 1/1 · model 2/2 · image 1/1"])
+        self._key(w, self.Gdk.KEY_Left)    # → plain: no NEW toast
+        self.assertEqual(self._texts(w),
+                         ["prompt 1/1 · model 2/2 · image 1/1"])
+
+    def test_n_does_not_toast(self):
+        # R66 (the owner's ruling): ONLY user navigation toasts — `n`'s
+        # display change rides the live renewal path (automatic); its R30
+        # overlay is the ordinary `newest live image`, not coordinates.
+        a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        w = self._win()
+        self._ready(w, [a])
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_n)
+        # The point: no COORDINATE line appears (n's own R30 feedback
+        # is the ordinary `newest live image` when effective — here the
+        # fake's state makes n a no-op, so nothing at all):
+        self.assertNotIn("prompt 1/1 · model 1/1", self._texts(w))
 
     def test_nonmember_message(self):
         a = self._png("plain.png", "a fox")            # no model line
@@ -8957,13 +9053,15 @@ class TestMatrixKeys(unittest.TestCase):
         self.assertTrue(w._feedback_sticky)
         self.assertEqual(self._texts(w),
                          ["please wait, indexing in progress"])
-        # The completion applies the queued move and replaces the
-        # overlay with the coordinates:
+        # The completion applies the queued move — the R66 navigation
+        # toast replaces the please-wait (the R51 coordinate overlay is
+        # superseded):
         while w._mstate.pending:
             w._matrix_slice()
         self.assertEqual(w.pinned_path, b)
         self.assertFalse(w._feedback_sticky)
-        self.assertEqual(self._texts(w)[-1], "model 2/2 · prompt 1/1")
+        self.assertEqual(self._texts(w)[-1],
+                         "prompt 1/1 · model 2/2 · image 1/1")
 
     def test_cancel_then_perform(self):
         a = self._png("krea_0_0.png", "a fox", "krea.safetensors")
@@ -9477,8 +9575,11 @@ class TestLatticeStrings(unittest.TestCase):
         # The information action is DISTINCT from the single-image
         # menu's "info" (the rev-1.15 fix: the menu emitted "info" and
         # dispatched the SINGLE-IMAGE overlay — two overlays stacked on
-        # the key's one, the owner's find):
-        self.assertEqual(actions, ["open", "transpose", "cellinfo",
+        # the key's one, the owner's find). R64/R65 (rev 1.17): the
+        # arrangement and the hold items join after the transpose.
+        self.assertEqual(actions, ["open", "transpose", "arrange",
+                                   "hold", "holdolder", "holdnewer",
+                                   "cellinfo",
                                    "fullscreen", "thumb", "leave", "quit"])
         self.assertEqual([l for a, l, _h in items if a == "cellinfo"],
                          ["show cell information"])
@@ -9486,6 +9587,13 @@ class TestLatticeStrings(unittest.TestCase):
         items = riview.menu_items_lattice(has_cells=True,
                                           sel_has_image=False)
         self.assertNotIn("open", [a for a, _l, _h in items])
+        # R65: while held, `sync cells (hold)` hides (a no-op then,
+        # A1); the step items stay (they step the held coordinate):
+        items = riview.menu_items_lattice(has_cells=True, held=True)
+        actions = [a for a, _l, _h in items]
+        self.assertNotIn("hold", actions)
+        self.assertIn("holdolder", actions)
+        self.assertIn("holdnewer", actions)
 
     def test_main_menu_has_both_views(self):
         actions = [a for a, _l, _h in riview.menu_items_main()]
@@ -10736,6 +10844,964 @@ class TestInstantResize(unittest.TestCase):
                        min(sc * pitch - (cw - tile) // 2,
                            max(0, total_w - cw) + riview.GRID_OUTLINE_PX))
         self.assertEqual(w._lattice_off[0], expected)
+
+
+class TestLatticeArrangement(unittest.TestCase):
+    """R64 (rev 1.17, §11 case 94): the grid dimension arrangement —
+    `d`/`Shift+D` rotate the stack dimension (images → models →
+    prompts, wrapping), the per-arrangement cell semantics, the
+    switch reset, and the selection's survival via the triple."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-arr-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        return make_fake_window(self.Window, dir_abs=self.dir)
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def _fixture(self):
+        # 2 prompts × 2 models × 2 counts — the mtimes make the cell
+        # lists' order deterministic: m1 first-appearance before m2.
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m1_0_1.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 1)
+        c = self._png("m2_0_0.png", "a fox", "m2.safetensors",
+                      mtime=self.old + 2)
+        d = self._png("m2_0_1.png", "a fox", "m2.safetensors",
+                      mtime=self.old + 3)
+        e = self._png("m1_1_0.png", "a cat", "m1.safetensors",
+                      mtime=self.old + 4)
+        f = self._png("m1_1_1.png", "a cat", "m1.safetensors",
+                      mtime=self.old + 5)
+        g = self._png("m2_1_0.png", "a cat", "m2.safetensors",
+                      mtime=self.old + 6)
+        # ("a cat", m2) gets ONE image only — the ragged k axis: h at
+        # k=1 exists for (a cat, m1) and (a fox, *) but not for it.
+        h = self._png("m1_1_2.png", "a cat", "m1.safetensors",
+                      mtime=self.old + 7)
+        return a, b, c, d, e, f, g, h
+
+    def test_d_cycles_and_wraps(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertEqual(w._lattice_arr, "image")
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "model")
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "prompt")
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "image")   # wrapped, no clamp
+        self._key(w, self.Gdk.KEY_D)
+        self.assertEqual(w._lattice_arr, "prompt")  # backwards
+        self._key(w, self.Gdk.KEY_D)
+        self.assertEqual(w._lattice_arr, "model")
+        self._key(w, self.Gdk.KEY_D)
+        self.assertEqual(w._lattice_arr, "image")
+
+    def test_model_arrangement_cells(self):
+        a, b, c, d, e, f, g, h = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_d)                 # stack = model
+        matrix = w._mstate.matrix
+        # Cell ("a fox", 0): m1's 0th then m2's 0th (the model axis's
+        # first-appearance order):
+        self.assertEqual(riview.lattice_members(matrix, ("a fox", 0),
+                                               "model"), [a, c])
+        # Cell ("a fox", 1): [b, d]; cell ("a cat", 2): m1's third
+        # image (h) — m2 has none. The k axis extends to the greatest
+        # list length (3 — the a-cat/m1 list has three):
+        self.assertEqual(riview.lattice_members(matrix, ("a fox", 1),
+                                               "model"), [b, d])
+        self.assertEqual(riview.lattice_members(matrix, ("a cat", 2),
+                                               "model"), [h])
+        # The image-index axis extends to the greatest list length (3);
+        # the STACK axis (the hold's range) is the models axis (2):
+        self.assertEqual(riview.lattice_stack_len(matrix, "image"), 3)
+        self.assertEqual(riview.lattice_stack_len(matrix, "model"), 2)
+        self.assertEqual(
+            len(riview.lattice_axes(matrix, False, "model")[0]), 3)
+        self.assertEqual(riview.lattice_members(matrix, ("a fox", 2),
+                                               "model"), [])
+        # The cell keys are transpose-invariant:
+        self.assertEqual(
+            riview.lattice_cell_at(matrix, False, 0, 1, "model"),
+            riview.lattice_cell_at(matrix, True, 1, 0, "model"))
+
+    def test_switch_resets_and_selection_survives(self):
+        a, b, c, d, e, f, g, h = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, b)          # the entry image: (a fox, m1, k=1)
+        self._key(w, self.Gdk.KEY_g)
+        cell = ("a fox", "m1.safetensors")
+        w._lattice_shown[cell] = b          # pin the k=1 image — the
+        # triple below carries ("a fox", m1, 1) across the switch
+        w._lattice_cycle[cell] = (0, time.monotonic() + 999)
+        w._lattice_touch[cell] = 123.0
+        self._key(w, self.Gdk.KEY_d)        # → stack = model
+        # The reset (the grid-re-entry precedent) — with the ENTRY-CELL
+        # PIN (the owner's find): every cell follows newest EXCEPT the
+        # selected cell, which is pinned to the triple's image (the
+        # exact combination carries across the switch):
+        self.assertEqual(w._lattice_shown, {("a fox", 1): b})
+        self.assertEqual(w._lattice_cycle, {})
+        self.assertEqual(w._lattice_touch, {})
+        self.assertIsNone(w._lattice_held)
+        # The selection SURVIVES via the triple (a fox, m1, k=1) — the
+        # cell ("a fox", 1) under stack = model:
+        pos = riview.lattice_pos(w._mstate.matrix,
+                                 w._lattice_transposed, ("a fox", 1),
+                                 "model")
+        self.assertEqual(w._lattice_sel, pos)
+        # The session-persistent attribute survives a leave/re-enter:
+        self._key(w, self.Gdk.KEY_Escape)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertEqual(w._lattice_arr, "model")
+        # Back to image for the other tests:
+        self._key(w, self.Gdk.KEY_D)
+        self.assertEqual(w._lattice_arr, "image")
+
+    def test_switch_keeps_empty_selection_position(self):
+        a, b, c, d, e, f, g, h = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        # Under stack = model the image-index axis runs 0..2 (the
+        # greatest list length); column 3 does not exist — an empty
+        # slot selection with no triple:
+        self._key(w, self.Gdk.KEY_d)                 # stack = model
+        w._lattice_sel = (3, 0)
+        self._key(w, self.Gdk.KEY_d)                 # → stack = prompt
+        # No triple (an empty cell): the visual position is kept and
+        # clamped into the new extents (models on x: 2 columns → 0..1):
+        self.assertEqual(w._lattice_sel, (1, 0))
+
+    def test_sweep_cycles_under_arrangement(self):
+        a, b, c, d, e, f, g, h = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_d)                 # stack = model
+        w._lattice_slideshow = True
+        cell = ("a fox", 1)                          # members [b, d]
+        touch = time.monotonic() - (riview.LATTICE_CYCLE_GRACE_S + 1)
+        w._lattice_touch[cell] = touch
+        w._lattice_cycle[cell] = (None, 0.0)         # armed, due now
+        w._lattice_sweep()
+        idx, _n = w._lattice_cycle[cell]
+        # The fire resolved from the LIVE state image (d — the newest
+        # of [b, d]) and advanced, wrapping to the list's start (b):
+        self.assertEqual(idx, 0)
+        lid = next(ch._riview_lid for ch in w._lattice_children
+                   if getattr(ch, "_riview_cell", None) == cell
+                   and getattr(ch, "_riview_lid", None)[1] != "badge")
+        self.assertEqual(lid[1], b)                  # the rotation shows b
+
+    def test_switch_keeps_the_exact_combination(self):
+        # R64, the owner's find (rev 1.17): entering on the newest
+        # model's cell, stepping LEFT to an earlier model's cell, then
+        # `d`ing must keep the EXACT (prompt, model, k) combination —
+        # the landed cell shows the image that was shown, not the
+        # landed stack's top (a plain reset showed the LAST model's
+        # image instead).
+        a, b, c, d, e, f, g, h = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, d)          # the entry image: (a fox, m2, k=1)
+        self._key(w, self.Gdk.KEY_g)
+        entry_cell = ("a fox", "m2.safetensors")
+        self.assertEqual(w._lattice_shown.get(entry_cell), d)
+        self._key(w, self.Gdk.KEY_Left)   # → (a fox, m1): follows newest
+        left_cell = ("a fox", "m1.safetensors")
+        self.assertEqual(w._lattice_open_path(
+            left_cell, w._mstate.matrix[2][left_cell]), b)   # k=1, newest
+        self._key(w, self.Gdk.KEY_d)              # → stack = model
+        # The landed cell ("a fox", 1) holds BOTH models' k=1 images
+        # ([b, d]) — it must show b (model m1's, the exact combination
+        # that was on screen), NOT the stack's top d (model m2's):
+        self.assertEqual(w._lattice_shown.get(("a fox", 1)), b)
+        cell = riview.lattice_cell_at(w._mstate.matrix,
+                                      w._lattice_transposed,
+                                      *w._lattice_sel, w._lattice_arr)
+        self.assertEqual(cell, ("a fox", 1))
+        # `d`ing THROUGH keeps the identity sticky (each switch
+        # re-derives the triple from the pinned image):
+        self._key(w, self.Gdk.KEY_d)              # → stack = prompt
+        self.assertEqual(w._lattice_shown.get((1, "m1.safetensors")), b)
+        self._key(w, self.Gdk.KEY_d)              # → wraps to image
+        self.assertEqual(w._lattice_shown.get(left_cell), b)
+
+    def test_x_transposes_within_arrangement(self):
+        a, b, c, d, e, f, g, h = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_d)                 # stack = model
+        sel0 = w._lattice_sel
+        cell0 = riview.lattice_cell_at(w._mstate.matrix,
+                                       w._lattice_transposed,
+                                       *sel0, "model")
+        self._key(w, self.Gdk.KEY_x)
+        self.assertTrue(w._lattice_transposed)
+        cell1 = riview.lattice_cell_at(w._mstate.matrix,
+                                       w._lattice_transposed,
+                                       *w._lattice_sel, "model")
+        self.assertEqual(cell0, cell1)               # the cell is kept
+
+
+class TestLatticeHold(unittest.TestCase):
+    """R65 (rev 1.17, §11 case 96): the hold — `Ctrl+S` syncs without
+    stepping, `s`/`S` sync-and-step (clamped), the honest holes, the
+    release paths, and the Enter-opens-what-you-see amendment."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-hold-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        return make_fake_window(self.Window, dir_abs=self.dir)
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def _ctrl_s(self, w):
+        return self._key(w, self.Gdk.KEY_s,
+                         int(self.Gdk.ModifierType.CONTROL_MASK))
+
+    def _fixture(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m1_0_1.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 1)
+        c = self._png("m2_0_0.png", "a fox", "m2.safetensors",
+                      mtime=self.old + 2)
+        d = self._png("m2_0_1.png", "a fox", "m2.safetensors",
+                      mtime=self.old + 3)
+        e = self._png("m1_1_0.png", "a cat", "m1.safetensors",
+                      mtime=self.old + 4)
+        f = self._png("m1_1_1.png", "a cat", "m1.safetensors",
+                      mtime=self.old + 5)
+        return a, b, c, d, e, f
+
+    def _shown_lids(self, w):
+        """The rendered path of every realized tile child, keyed by
+        the cell."""
+        out = {}
+        for ch in w._lattice_children:
+            lid = getattr(ch, "_riview_lid", None)
+            if lid and lid[1] != "badge":
+                out[lid[0]] = lid[1]
+        return out
+
+    def test_sync_engages_at_selected_coordinate(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, b)          # the entry image: (a fox, m1) k=1
+        self._key(w, self.Gdk.KEY_g)
+        # The state image of the OTHER (a fox, m2) cell is d (newest);
+        # the selected cell (a fox, m1) shows b (the entry pin).
+        self._ctrl_s(w)
+        self.assertEqual(w._lattice_held, 1)   # b's k within the cell
+        # The slideshow stopped SILENTLY (no `pause` overlay):
+        self.assertFalse(w._lattice_slideshow)
+        self.assertEqual(w._feedback_label.text, "")
+        # Every (a fox, k) cell now shows its k=1 member — b for m1,
+        # d for m2 — while (a cat, *) shows e/f (their k=1 = f for m1;
+        # m2 has no k=1 → the cell shows the k=1 hole → empty):
+        shown = self._shown_lids(w)
+        self.assertEqual(shown[("a fox", "m1.safetensors")], b)
+        self.assertEqual(shown[("a fox", "m2.safetensors")], d)
+
+    def test_ctrl_s_while_held_is_silent_noop(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, b)
+        self._key(w, self.Gdk.KEY_g)
+        self._ctrl_s(w)
+        self.assertEqual(w._lattice_held, 1)
+        self._key(w, self.Gdk.KEY_s)      # plain s would step to 0
+        self.assertEqual(w._lattice_held, 0)
+        self._ctrl_s(w)                   # held: a silent no-op
+        self.assertEqual(w._lattice_held, 0)
+
+    def test_s_S_engage_and_step_clamped(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)          # the entry image: (a fox, m1) k=0
+        self._key(w, self.Gdk.KEY_g)
+        self.assertIsNone(w._lattice_held)
+        self._key(w, self.Gdk.KEY_S)      # engage-and-step newer: 0+1
+        self.assertEqual(w._lattice_held, 1)
+        self._key(w, self.Gdk.KEY_S)      # the axis end (k = 2 max): clamp
+        self.assertEqual(w._lattice_held, 1)
+        self._key(w, self.Gdk.KEY_s)
+        self.assertEqual(w._lattice_held, 0)
+        self._key(w, self.Gdk.KEY_s)      # clamped at 0
+        self.assertEqual(w._lattice_held, 0)
+
+    def test_enter_opens_the_held_image(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)          # the entry pin: a (k=0)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_S)      # hold at k=1
+        self._key(w, self.Gdk.KEY_Return)  # Enter on the SELECTED cell
+        # The selected cell is (a fox, m1); its held (k=1) member is b:
+        self.assertEqual(w.pinned_path, b)
+
+    def test_b_releases_and_steps_from_shown(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_S)      # hold at k=1 (the selected
+        # cell (a fox, m1) shows b — the held member)
+        self._key(w, self.Gdk.KEY_b)      # release + step older
+        self.assertIsNone(w._lattice_held)
+        # The step anchored on the SHOWN (held) image b → lands on a,
+        # PINNED (the shown-state map holds it):
+        self.assertEqual(w._lattice_shown.get(
+            ("a fox", "m1.safetensors")), a)
+
+    def test_n_and_c_release(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_s)      # engage-and-step older → 0
+        self.assertEqual(w._lattice_held, 0)
+        self._key(w, self.Gdk.KEY_n)      # release + re-arm the cell
+        self.assertIsNone(w._lattice_held)
+        self._key(w, self.Gdk.KEY_s)
+        self.assertEqual(w._lattice_held, 0)
+        self._key(w, self.Gdk.KEY_c)      # release + START the slideshow
+        self.assertIsNone(w._lattice_held)
+        self.assertTrue(w._lattice_slideshow)
+        self._key(w, self.Gdk.KEY_p)      # stop the slideshow again
+        self._key(w, self.Gdk.KEY_s)
+        self.assertEqual(w._lattice_held, 0)
+        self._key(w, self.Gdk.KEY_p)      # held: a silent no-op (the
+        # slideshow is already off) — the hold is untouched:
+        self.assertEqual(w._lattice_held, 0)
+        # R65 (amended per the owner): `d` CARRIES the hold — the held
+        # coordinate re-anchors along the new stack dimension (the
+        # anchor image is the selected cell's held member, a = m1's
+        # k=0 → the m1 model index 0):
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "model")
+        self.assertEqual(w._lattice_held, 0)
+        self._key(w, self.Gdk.KEY_D)
+        self.assertEqual(w._lattice_arr, "image")
+        self.assertEqual(w._lattice_held, 0)   # carried back (a's k=0)
+
+    def test_shift_n_releases(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_S)
+        self.assertEqual(w._lattice_held, 1)
+        self._key(w, self.Gdk.KEY_N,
+                  int(self.Gdk.ModifierType.SHIFT_MASK))
+        self.assertIsNone(w._lattice_held)
+
+    def test_hole_anchors_the_hold(self):
+        # R65 (amended per the owner): an EMPTY selected cell anchors at
+        # the CARRIED stack position — stepping the z on a hole steps
+        # the grid like on every other cell ("If I am moving through
+        # the coordinate z, then that happens for all cells including
+        # the empty cell").
+        a, b, c, d, e, f = self._fixture()
+        # A third cat/m1 image extends the k axis to 3 — making the
+        # (fox, k=2) cell an in-range HOLE under stack = model:
+        self._png("m1_1_2.png", "a cat", "m1.safetensors",
+                  mtime=self.old + 7)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_d)      # stack = model; the k axis = 3
+        self._key(w, self.Gdk.KEY_Right)  # (fox, 1): the shown d → the
+        # carried model = m2's index 1:
+        self._key(w, self.Gdk.KEY_Right)  # (fox, 2): the HOLE
+        self._key(w, self.Gdk.KEY_s)      # engage-and-step at the carried
+        self.assertEqual(w._lattice_held, 0)     # 1 - 1 = 0 (m1)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 3/3 · model 1/2")
+        self._key(w, self.Gdk.KEY_S)      # the hole steps back to m2
+        self.assertEqual(w._lattice_held, 1)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 3/3 · model 2/2")
+        # Ctrl+S on the hole: engage at the carried coordinate:
+        self._key(w, self.Gdk.KEY_N,
+                  int(self.Gdk.ModifierType.SHIFT_MASK))   # release
+        self.assertIsNone(w._lattice_held)
+        self._ctrl_s(w)
+        self.assertEqual(w._lattice_held, 1)     # the carried address
+
+    def test_pinned_selected_keeps_pin_on_arrival(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        cell = ("a fox", "m1.safetensors")
+        self._key(w, self.Gdk.KEY_b)      # pin the cell to a (already
+        # the shown image — the pin state is what matters)
+        self.assertIn(cell, w._lattice_shown)
+        # A new image lands in the pinned SELECTED cell — the pin
+        # holds (the shown image unchanged; the badge grows):
+        g = self._png("m1_0_2.png", "a fox", "m1.safetensors",
+                      mtime=self.old + 20)
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertEqual(w._lattice_shown[cell], a)
+        self.assertEqual(len(w._mstate.matrix[2][cell]), 3)
+
+    def test_selected_following_tracks_arrival(self):
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, b)          # the entry cell pins to b (k=1)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_Right)  # → (a fox, m2): shows d (k=1)
+        sel_cell = riview.lattice_cell_at(
+            w._mstate.matrix, w._lattice_transposed,
+            *w._lattice_sel, w._lattice_arr)
+        self.assertEqual(sel_cell, ("a fox", "m2.safetensors"))
+        # A new image lands in the FOLLOWING selected cell — it becomes
+        # the shown one (the follow-newest renewal; the shown map only
+        # records pins, so the rendered image is the assertion):
+        g = self._png("m2_0_2.png", "a fox", "m2.safetensors",
+                      mtime=self.old + 20)
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertIsNone(w._lattice_shown.get(sel_cell))
+        self.assertEqual(w._lattice_open_path(
+            sel_cell, w._mstate.matrix[2][sel_cell]), g)
+        # And an arrival NEVER moves the selection:
+        self.assertEqual(riview.lattice_cell_at(
+            w._mstate.matrix, w._lattice_transposed,
+            *w._lattice_sel, w._lattice_arr), sel_cell)
+
+
+    def test_d_carries_the_hold_plane(self):
+        # R65 (amended per the owner): `d` while holding rotates the
+        # comparison plane around the ANCHOR image — the selected cell
+        # keeps showing the same image through all three arrangements.
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)          # the entry cell (a fox, m1) pinned to a
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_S)      # hold at k=1 (anchor a's k+1)
+        self.assertEqual(w._lattice_held, 1)
+        sel_cell = lambda: riview.lattice_cell_at(
+            w._mstate.matrix, w._lattice_transposed,
+            *w._lattice_sel, w._lattice_arr)
+        shown = lambda: w._lattice_open_path(
+            sel_cell(), riview.lattice_members(w._mstate.matrix,
+                                               sel_cell(),
+                                               w._lattice_arr))
+        # d → stack = model: the anchor a = (fox, m1, 0) → the held
+        # coordinate = the m1 model index 0. The selected cell is now
+        # (a fox, 1) and STILL shows b?? no — the held member at model
+        # index 0 for (fox, 1) is b (m1's k=1)... the ANCHOR was the
+        # held member a? — the selected cell showed its k=1 member b;
+        # the anchor is b = (fox, m1, 1) → held = model index 0:
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "model")
+        self.assertEqual(w._lattice_held, 0)
+        self.assertEqual(sel_cell(), ("a fox", 1))
+        self.assertEqual(shown(), b)      # the SAME image as before
+        # d → stack = prompt: the anchor b's prompt coordinate = 0:
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "prompt")
+        self.assertEqual(w._lattice_held, 0)
+        self.assertEqual(shown(), b)      # still b
+        # d → wraps to image: the anchor b's k = 1:
+        self._key(w, self.Gdk.KEY_d)
+        self.assertEqual(w._lattice_arr, "image")
+        self.assertEqual(w._lattice_held, 1)
+        self.assertEqual(shown(), b)      # the plane came full circle
+
+    def test_d_releases_on_a_hole_anchor(self):
+        # A-r64-2: holding with the SELECTED cell a hole under the
+        # held coordinate — no anchor image exists, so the hold
+        # releases on `d`.
+        a, b, c, d, e, f = self._fixture()
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_S)      # hold at k=1
+        # Move to the (a cat, m2) cell — it does not exist in this
+        # fixture (no cat/m2 images): under stack = image it is the
+        # empty slot at (col 1, row 1):
+        self._key(w, self.Gdk.KEY_Down)
+        self._key(w, self.Gdk.KEY_Right)
+        hole = riview.lattice_cell_at(w._mstate.matrix,
+                                      w._lattice_transposed,
+                                      *w._lattice_sel, w._lattice_arr)
+        self.assertEqual(hole, ("a cat", "m2.safetensors"))
+        self.assertEqual(riview.lattice_members(w._mstate.matrix, hole,
+                                               "image"), None)
+        self._key(w, self.Gdk.KEY_d)      # no anchor → the hold releases
+        self.assertIsNone(w._lattice_held)
+
+
+
+class TestLatticeToast(unittest.TestCase):
+    """R66 (rev 1.17): the wayfinding toast — the ORGANIZATION text on
+    `d`/`x` ('rows x columns x stacks'), the POSITION text (the
+    coordinate line in the organization order) on selection movements,
+    `s`/`S` and `b`/`B`; suppressed while the `i` overlay is visible;
+    no toast on `g` entry (the owner's rulings)."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-toast-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        return make_fake_window(self.Window, dir_abs=self.dir)
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def test_d_x_show_the_navigation_toast(self):
+        # R66 (amended per the owner): ONE toast — `d`/`x` show the
+        # NAVIGATION toast (the coordinate line at the current
+        # selection, in the new organization order); the separate
+        # organization text is retired.
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                  mtime=self.old + 2)
+        self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                  mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        # The ENTRY shows the current cell's navigation toast (the
+        # owner's reversal):
+        self.assertTrue(w._toast_label.visible)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 1/1")
+        self._key(w, self.Gdk.KEY_d)
+        # The line reads in the NEW organization order (rows = prompts,
+        # columns = image index, stack = model) at the mapped cell:
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 1/1 · model 1/2")
+        self._key(w, self.Gdk.KEY_x)
+        # Transposed: rows = models, columns = prompts:
+        self.assertEqual(w._toast_label.text,
+                         "image 1/1 · prompt 1/2 · model 1/2")
+
+    def test_hole_carries_the_address(self):
+        # R66 (the owner's ruling): the toast describes the FULL
+        # coordinate on all axes — an empty cell is a vacant address,
+        # not an unknown one. The stack coordinate carries from the
+        # last-shown image (the R47 within-cell-index precedent).
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        z0 = self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                       mtime=self.old + 1)
+        c0 = self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                       mtime=self.old + 2)
+        c1 = self._png("krea_1_1.png", "a cat", "krea.safetensors",
+                       mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_d)      # stack = model; the anchor's
+        # cell (fox, k=0) shows k0 → the carried model = krea (1/2):
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 1/2 · model 1/2")
+        self._key(w, self.Gdk.KEY_Right)  # (fox, k=1): a HOLE (no model
+        # has a 2nd fox image) — the carried model completes the address:
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 2/2 · model 1/2")
+        # The same under the hold: the held coordinate IS the address
+        # (the owner's example: prompt 23, image 2, model 9):
+        self._key(w, self.Gdk.KEY_Left)
+        self._key(w, self.Gdk.KEY_s)      # engage at the shown model
+        self.assertEqual(w._lattice_held, 0)
+        self._key(w, self.Gdk.KEY_Right)  # the hole under the hold
+        self.assertEqual(w._lattice_held, 0)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 2/2 · model 1/2")
+
+    def test_navigation_position_toast(self):
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        z0 = self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                       mtime=self.old + 2)
+        k10 = self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                        mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        # R66 (the owner's reversal): the ENTRY shows the current
+        # cell's navigation toast:
+        self.assertTrue(w._toast_label.visible)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 1/1")
+        # Right → (fox, zomg): a member — the line in the ORGANIZATION
+        # order (rows x columns x stack):
+        self._key(w, self.Gdk.KEY_Right)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 2/2 · image 1/1")
+        # Down → (cat, zomg): a HOLE — the full address with the
+        # CARRIED stack coordinate (the last-shown k=0; the owner's
+        # ruling: the empty cell still has an address):
+        self._key(w, self.Gdk.KEY_Down)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 2/2 · model 2/2 · image 1/1")
+        # Left → (cat, krea):
+        self._key(w, self.Gdk.KEY_Left)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 2/2 · model 1/2 · image 1/1")
+
+    def test_b_steps_toast(self):
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        k1 = self._png("krea_0_1.png", "a fox", "krea.safetensors",
+                       mtime=self.old + 1)
+        self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                  mtime=self.old + 2)
+        self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                  mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_B)      # the shown → k1: the toast
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 2/2")
+        self._key(w, self.Gdk.KEY_B)      # clamped: NO new toast
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 2/2")
+        self._key(w, self.Gdk.KEY_b)      # back to k0
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 1/2")
+
+    def test_s_S_toast(self):
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        k1 = self._png("krea_0_1.png", "a fox", "krea.safetensors",
+                       mtime=self.old + 1)
+        self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                  mtime=self.old + 2)
+        self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                  mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_s)      # engage-and-step older: held 0
+        self.assertEqual(w._lattice_held, 0)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 1/2")
+        self._key(w, self.Gdk.KEY_S)      # held 1 → the shown k1
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 1/2 · image 2/2")
+
+    def test_toast_default_position(self):
+        # A small (non-scrolling) lattice: the selection is always
+        # centred — the toast stays at the default 10% position.
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                  mtime=self.old + 2)
+        self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                  mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_Right)
+        self.assertEqual(w._toast_label.margin_top, int(720 * 0.10))
+
+    def test_toast_avoids_the_selection(self):
+        # R66 (the avoidance rule): the toast's top edge pushes below
+        # the selected cell (+ 10 px) when the default band would cover
+        # it — a tall (scrolling) lattice puts the entry selection at
+        # the viewport top.
+        default_top = lambda: int(720 * 0.10)
+        for i in range(7):
+            p = self._png(f"krea_{i}_0.png", f"p{i}", "krea.safetensors",
+                          mtime=self.old + i)
+            if i == 0:
+                first = p
+        self._png("zomg_0_0.png", "p0", "zomg.safetensors",
+                  mtime=self.old + 10)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, first)
+        self._key(w, self.Gdk.KEY_g)
+        _cols, _rows, tile, _cw, _ch = w._lattice_geom
+        pitch = tile + riview.GRID_GAP_PX
+        # The entry selection sits at the viewport top (the centring
+        # clamps on a scrolling axis) — the toast dodges below it:
+        sel_top = (w._lattice_pad[1] + 0 * pitch
+                   - w._lattice_off[1])
+        self.assertLess(sel_top, default_top() + riview.GRID_TOAST_BAND_PX)
+        self.assertEqual(w._toast_label.margin_top,
+                         sel_top + tile + riview.GRID_TOAST_GAP_PX)
+        # One Down: the selection drops below the band — the target is
+        # the default, reached by the SLIDE (the R41 pattern: the
+        # headless test drives the tick with a backdated clock — the
+        # margin does not teleport any more):
+        self._key(w, self.Gdk.KEY_Down)
+        self.assertEqual(w._toast_slide[0], default_top())   # the target
+        self.assertEqual(w._toast_label.margin_top, 157)     # pre-tick
+        w._toast_slide = (w._toast_slide[0], w._toast_slide[1],
+                          time.monotonic() * 1000.0 - 10000)
+        w._toast_slide_tick()
+        self.assertEqual(w._toast_label.margin_top, default_top())
+        self.assertIsNone(w._toast_slide)                    # finished
+
+    def test_toast_fires_while_i_open(self):
+        # R66 (amended per the owner): the navigation toast ALWAYS
+        # appears — the earlier suppression while the `i` overlay was
+        # visible is retired ("It's where I will look while I am
+        # navigating").
+        k0 = self._png("krea_0_0.png", "a fox", "krea.safetensors")
+        self._png("zomg_0_0.png", "a fox", "zomg.safetensors",
+                  mtime=self.old + 2)
+        self._png("krea_1_0.png", "a cat", "krea.safetensors",
+                  mtime=self.old + 3)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, k0)
+        self._key(w, self.Gdk.KEY_g)
+        self._key(w, self.Gdk.KEY_i)
+        self.assertTrue(w._lattice_info_visible)
+        self._key(w, self.Gdk.KEY_Right)  # the toast fires WITH i open
+        self.assertTrue(w._toast_label.visible)
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · model 2/2 · image 1/1")
+        self._key(w, self.Gdk.KEY_d)      # the arrangement switch too
+        self.assertTrue(w._toast_label.visible)
+        # The line at the mapped cell — the shown image was zomg's (the
+        # selected cell before the switch), so the stack coordinate is
+        # model 2/2:
+        self.assertEqual(w._toast_label.text,
+                         "prompt 1/2 · image 1/1 · model 2/2")
+
+
+class TestLatticeStickySession(unittest.TestCase):
+    """R54 amended (rev 1.17, §11 case 95): the sticky axis
+    coordinates at the WINDOW level — a mid-session deletion empties
+    the cells but shifts nothing; the prune happens at re-entry."""
+
+    @classmethod
+    def setUpClass(cls):
+        for var in ("DISPLAY", "WAYLAND_DISPLAY"):
+            os.environ.pop(var, None)
+        try:
+            _D, _W, cls.Window, _A = riview._gui_classes()
+        except Exception as e:
+            raise unittest.SkipTest(f"GTK not importable headless: {e}")
+        import gi
+        gi.require_version("Gdk", "4.0")
+        from gi.repository import Gdk
+        cls.Gdk = Gdk
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="riview-sticky-")
+        self.old = time.time() - 10000
+
+    def tearDown(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _png(self, name, prompt, model, mtime=None):
+        val = (f"{prompt}\nSteps: 8, Sampler: Euler,"
+               f" Model: {model}, Seed: 42")
+        p = os.path.join(self.dir, name)
+        write(p, _pc_png(_pc_ihdr(), _pc_chunk(
+            b"tEXt", b"parameters\x00" + val.encode())),
+            mtime=mtime if mtime is not None else self.old)
+        return p
+
+    def _win(self):
+        return make_fake_window(self.Window, dir_abs=self.dir)
+
+    def _key(self, w, keyval, state=0):
+        return w._on_key(None, keyval, 0, state)
+
+    def _ready(self, w):
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        self.assertTrue(w._mstate.ready)
+
+    def _snap(self, w, path):
+        w.snapshot = riview.Snapshot(path, os.stat(path).st_mtime_ns,
+                                     os.path.getsize(path), 10, 10)
+        w._dims = (10, 10)
+
+    def test_deletion_keeps_positions_until_reentry(self):
+        a = self._png("m1_0_0.png", "a fox", "m1.safetensors")
+        b = self._png("m2_0_0.png", "a fox", "m2.safetensors",
+                      mtime=self.old + 1)
+        c = self._png("m1_1_0.png", "a cat", "m1.safetensors",
+                      mtime=self.old + 2)
+        w = self._win()
+        self._ready(w)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        cols0 = len(riview.lattice_axes(w._mstate.matrix, False,
+                                        "image")[0])
+        self.assertEqual(cols0, 2)                    # m1, m2
+        # Delete every m2 image while the grid shows:
+        os.unlink(b)
+        w.on_rescan()
+        while w._mstate.pending:
+            w._matrix_slice()
+        # The axis is STICKY — m2 keeps its column (nothing shifts):
+        self.assertEqual(
+            len(riview.lattice_axes(w._mstate.matrix, False,
+                                    "image")[0]), 2)
+        self.assertEqual(w._mstate.matrix[2].get(
+            ("a fox", "m2.safetensors")), None)       # the cell emptied
+        # The (a cat, m2) coordinate is empty too — a hole column (the
+        # cells dict only ever holds coordinates WITH members):
+        self.assertEqual(riview.lattice_members(
+            w._mstate.matrix, ("a cat", "m2.safetensors"), "image"), None)
+        # Re-enter: the prune runs — m2 drops off the axis:
+        self._key(w, self.Gdk.KEY_Escape)
+        self._snap(w, a)
+        self._key(w, self.Gdk.KEY_g)
+        self.assertEqual(
+            len(riview.lattice_axes(w._mstate.matrix, False,
+                                    "image")[0]), 1)
 
 
 if __name__ == "__main__":
